@@ -184,8 +184,12 @@ impl RtcPeer {
     }
 
     async fn wait_gathered(&self) -> Result<String> {
-        for _ in 0..160 {
+        // Wait for gathering, but stop early once a TURN relay candidate is in; cap 3 s.
+        for _ in 0..60 {
             if self.pc.ice_gathering_state() == RtcIceGatheringState::Complete {
+                break;
+            }
+            if self.pc.local_description().map(|d| d.sdp().contains(" typ relay")).unwrap_or(false) {
                 break;
             }
             sleep(Duration::from_millis(50)).await;

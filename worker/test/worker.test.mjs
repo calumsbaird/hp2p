@@ -247,6 +247,34 @@ test("pairing mailbox passes messages and records the outcome", async () => {
   assert.equal(opened, false, "a used code can't be joined again");
 });
 
+test("pairing mailbox works over HTTPS polling (WebSocket on the other side)", async () => {
+  const { nameplate } = await (await fetch(`${BASE}/pair/allocate`, { method: "POST" })).json();
+  const ws = new WebSocket(`${WS_BASE}/pair/${nameplate}`);
+  const q = new Queue();
+  ws.onmessage = (ev) => q.push(JSON.parse(ev.data));
+  await new Promise((res, rej) => {
+    ws.onopen = res;
+    ws.onerror = rej;
+  });
+  assert.equal((await q.next()).side, 0);
+  const j = await (await fetch(`${BASE}/pair/${nameplate}/join`, { method: "POST" })).json();
+  assert.equal(j.side, 1);
+  assert.ok(j.token);
+  const send = (m) =>
+    fetch(`${BASE}/pair/${nameplate}/send?token=${j.token}`, { method: "POST", body: JSON.stringify(m) });
+  const recv = async () =>
+    (await (await fetch(`${BASE}/pair/${nameplate}/recv?token=${j.token}&wait=5000`)).json()).map((x) => JSON.parse(x));
+  ws.send(JSON.stringify({ type: "msg", phase: "pake", body: "aa" }));
+  assert.equal((await q.next()).type, "peer_joined");
+  const got = await recv();
+  assert.deepEqual(got.find((m) => m.type === "msg"), { type: "msg", phase: "pake", body: "aa" });
+  assert.equal((await send({ type: "msg", phase: "pake", body: "bb" })).status < 300, true);
+  assert.deepEqual(await q.next(), { type: "msg", phase: "pake", body: "bb" });
+  const bad = await fetch(`${BASE}/pair/${nameplate}/recv?token=wrong&wait=10`);
+  assert.ok(bad.status >= 400, "a wrong token is refused");
+  ws.close();
+});
+
 test("connection report is sanitised and summarised", async () => {
   const room = randHex(16);
   const r = await fetch(`${BASE}/p/${room}/report`, {

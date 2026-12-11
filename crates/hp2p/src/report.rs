@@ -19,6 +19,8 @@ pub enum RouteState {
     Skipped,
     /// Still being tried.
     Pending,
+    /// Tried, but this side can't see how it went (the peer's report may say).
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

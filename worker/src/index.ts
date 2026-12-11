@@ -128,7 +128,7 @@ async function report(request: Request, env: Env): Promise<Response> {
   }
   const str = (v: unknown, n = 40) => (typeof v === "string" ? v.slice(0, n) : undefined);
   const num = (v: unknown) => (typeof v === "number" && isFinite(v) ? Math.round(v) : undefined);
-  const states = new Set(["ok", "selected", "blocked", "failed", "skipped", "pending"]);
+  const states = new Set(["ok", "selected", "blocked", "failed", "skipped", "pending", "unknown"]);
   const clean = {
     pairing: str(r.pairing, 8), // "b2b" | "b2w" | "w2w"
     side: str(r.side, 8), // "binary" | "browser"
