@@ -3,7 +3,7 @@ name = "hp2p"
 version = "0.1.0"
 edition = "2024"
 description = "HP2P (Happy 2P Eyeballs): iroh sessions that start on a Worker relay and upgrade to the best path"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [lib]
