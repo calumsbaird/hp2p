@@ -67,7 +67,14 @@ pub struct PeerLink {
     pub peer: EndpointId,
     pub outgoing: mpsc::Receiver<Bytes>,
     pub incoming: IncomingSink,
+    /// Identifies this link, so a channel that closes late can't unlink its replacement.
+    pub token: LinkToken,
 }
+
+/// Which link a data channel owns. Holds no sender, so the outgoing queue still closes
+/// when the link is replaced.
+#[derive(Clone, Debug)]
+pub struct LinkToken(mpsc::WeakSender<Bytes>);
 
 #[derive(Clone, Debug)]
 pub struct IncomingSink {
@@ -97,14 +104,22 @@ impl DataChannelTransport {
     /// Register a peer whose data channel is open. Replaces any earlier link to it.
     pub fn link(&self, peer: EndpointId) -> PeerLink {
         let (tx, rx) = mpsc::channel(PEER_QUEUE);
+        let token = LinkToken(tx.downgrade());
         self.peers.lock().unwrap().out.insert(peer, tx);
-        PeerLink { peer, outgoing: rx, incoming: IncomingSink { peer, tx: self.in_tx.clone() } }
+        PeerLink { peer, outgoing: rx, incoming: IncomingSink { peer, tx: self.in_tx.clone() }, token }
     }
 
-    /// Forget a peer (its data channel closed). iroh's path to it then fails and the
-    /// connection falls back to the relay.
-    pub fn unlink(&self, peer: &EndpointId) {
-        self.peers.lock().unwrap().out.remove(peer);
+    /// Forget a peer's link (its data channel closed). iroh's path to it then fails and the
+    /// connection falls back to the relay. Does nothing if a newer link has replaced it.
+    pub fn unlink(&self, peer: &EndpointId, token: &LinkToken) {
+        let mut g = self.peers.lock().unwrap();
+        let mine = match (g.out.get(peer), token.0.upgrade()) {
+            (Some(cur), Some(t)) => cur.same_channel(&t),
+            _ => false,
+        };
+        if mine {
+            g.out.remove(peer);
+        }
     }
 
     pub fn is_linked(&self, peer: &EndpointId) -> bool {

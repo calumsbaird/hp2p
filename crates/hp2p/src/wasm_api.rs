@@ -206,8 +206,19 @@ impl Hp2pSession {
     }
 
     pub async fn close(&self) {
-        self.s.conn.close(0u32.into(), b"bye");
-        self.s.endpoint.close().await;
+        self.s.close().await;
+    }
+
+    /// The connection state: "relay", "upgrading", "direct", "turn", "relay-only" or
+    /// "closed". The report's `history` says how it got there.
+    pub fn state(&self) -> String {
+        self.s.state().as_str().to_string()
+    }
+
+    /// Try the direct route again now (call it when the page comes back to the foreground
+    /// or the network changes). Does nothing while a direct path is up or being tried.
+    pub async fn retry_direct(&self) {
+        self.s.retry_direct().await;
     }
 }
 

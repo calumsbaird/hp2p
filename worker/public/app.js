@@ -118,10 +118,37 @@ function log(m) {
   $("eventCount").textContent = `(${events.length})`;
 }
 
+// The badge in the top bar. `state` is the library's connection state ("relay",
+// "upgrading", "direct", "turn", "relay-only", "closed") or one of this page's own
+// ("idle", "pairing", "connecting", "error").
 function setStatus(state, text) {
   $("status").dataset.state = state;
   $("statusText").textContent = text;
+  const step = (k, s) => (document.querySelector(`#steps [data-k=${k}]`).dataset.s = s);
+  const pre = { idle: "doing", pairing: "doing", connecting: "doing", error: "fail" };
+  if (state in pre) {
+    step("pair", state === "connecting" ? "done" : pre[state]);
+    step("relay", state === "connecting" ? "doing" : "todo");
+    step("direct", "todo");
+    return;
+  }
+  step("pair", "done");
+  step("relay", state === "closed" ? "todo" : "done");
+  step(
+    "direct",
+    !options.webrtc ? "skip" : { upgrading: "doing", direct: "done", turn: "done", "relay-only": "fail" }[state] ?? "todo",
+  );
 }
+
+const STATE_TEXT = {
+  relay: "On the relay",
+  upgrading: "On the relay · trying direct",
+  direct: "Direct",
+  turn: "Via TURN",
+  "relay-only": "Relay only",
+  closed: "Disconnected",
+};
+const STATE_SHORT = { relay: "relay", upgrading: "trying direct", direct: "direct", turn: "TURN", "relay-only": "relay only", closed: "closed" };
 
 // ---------- the ladder view ----------
 
@@ -140,6 +167,7 @@ function rungEl(def) {
   const why = el("div", "why");
   why.hidden = true;
   li.append(head, meta, what, why);
+  li.onclick = () => li.classList.toggle("open");
   rungEls[def.id] = { li, metaText, state, why };
   return li;
 }
@@ -226,8 +254,35 @@ function updateStats(report, route, rtt) {
   $("kx").textContent = kx
     ? `Encrypted end to end with TLS 1.3, key exchange ${kx}${/MLKEM/i.test(kx) ? " (post-quantum hybrid)" : ""}.`
     : "";
-  const direct = route && route !== "none" && !route.startsWith("relay");
-  if (session) setStatus(direct ? "direct" : "relay", `Connected · ${routeName(report, route)}`);
+}
+
+// The state badge, the steps so far, and what ICE found.
+function updateState(report, route) {
+  const state = (session.state?.() ?? report.state) || "relay";
+  let text = STATE_TEXT[state] ?? state;
+  if (state === "direct") text = `Direct · ${routeName(report, route)}`;
+  if (state === "relay-only" && report.webrtc_attempts) text += ` · ${report.webrtc_attempts} tr${report.webrtc_attempts > 1 ? "ies" : "y"}`;
+  setStatus(state, text);
+  const h = report.history ?? [];
+  $("statesWrap").hidden = h.length === 0;
+  const ol = $("history");
+  if (ol.dataset.n !== String(h.length)) {
+    ol.dataset.n = String(h.length);
+    ol.textContent = "";
+    for (const x of h.slice(-8)) {
+      const li = el("li", null, `${STATE_SHORT[x.state] ?? x.state} ${ms(x.at_ms)}`);
+      li.dataset.s = x.state;
+      if (x.why) li.title = x.why;
+      ol.append(li);
+    }
+  }
+  $("retryBtn").hidden = !options.webrtc || !(state === "relay-only" || state === "relay");
+  const ice = report.ice;
+  $("ice").hidden = !ice;
+  if (ice) {
+    const list = (v) => (v.length ? v.join(" ") : "none");
+    $("ice").textContent = `ICE · TURN ${ice.turn} · this device: ${list(ice.local)} · other device: ${list(ice.remote)}`;
+  }
 }
 
 function refresh() {
@@ -244,7 +299,21 @@ function refresh() {
   updateLadder(report, route, rtt);
   updateTimeline(report);
   updateStats(report, route, rtt);
+  updateState(report, route);
 }
+
+// Coming back to the page, or a network change, is a good moment to try direct again.
+function retryDirect(why) {
+  if (!session?.retry_direct) return;
+  log(`asking to try direct again (${why})`);
+  session.retry_direct().catch(() => {});
+}
+addEventListener("online", () => retryDirect("network came back"));
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") retryDirect("page came back");
+});
+navigator.connection?.addEventListener?.("change", () => retryDirect("network changed"));
+$("retryBtn").onclick = () => retryDirect("button");
 
 // ---------- ping ----------
 
@@ -318,7 +387,7 @@ async function start(connect, name) {
   busy(true);
   $("pairError").hidden = true;
   t0 = performance.now();
-  setStatus("connecting", "Connecting");
+  setStatus("connecting", "Connecting to the relay");
   // Before the library reports anything, show the first rung as being tried.
   rungEls["relay-websocket"].li.dataset.s = "pending";
   rungEls["relay-websocket"].state.textContent = STATE_LABEL.pending;
@@ -345,6 +414,7 @@ async function start(connect, name) {
   $("peer").textContent = session.peer().slice(0, 16);
   $("closeBtn").hidden = false;
   $("tryCard").dataset.live = "true";
+  document.body.classList.add("live");
   session.serve(onChat, onFile);
   pingLoop(session);
   refresh();
@@ -364,7 +434,7 @@ $("hostBtn").onclick = () =>
         $("copyLink").onclick = () => copy(link, "Link copied");
         $("pairStart").hidden = true;
         $("hosting").hidden = false;
-        setStatus("connecting", "Waiting for the other device");
+        setStatus("pairing", "Waiting for the other device");
         log("showing a pairing code");
       },
       log,
@@ -537,6 +607,7 @@ function debugReport() {
     user_agent: navigator.userAgent,
     options,
     connected: !!session,
+    state: session?.state?.() ?? null,
     role: session?.role() ?? null,
     peer: session ? session.peer().slice(0, 8) : null, // a prefix only
     route_now: session?.route() ?? null,

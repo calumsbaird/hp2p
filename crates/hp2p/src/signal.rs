@@ -19,6 +19,9 @@ pub enum SignalMsg {
     Answer { sdp: String },
     /// The other side couldn't set up WebRTC at all; carries a short reason.
     Unavailable { reason: String },
+    /// From the answering side: please try WebRTC again (it came back from the background,
+    /// or its network changed). Only the dialing side offers, so the two never offer at once.
+    Retry,
 }
 
 pub fn encode(msg: &SignalMsg) -> Vec<u8> {
@@ -40,7 +43,9 @@ pub async fn read(r: &mut iroh::endpoint::RecvStream) -> Result<SignalMsg> {
     Ok(serde_json::from_slice(&buf)?)
 }
 
-/// Candidate types ("host", "srflx", "prflx", "relay") with their protocol, from an SDP.
+/// Candidate types with their protocol, from an SDP: "host", "srflx", "prflx", "relay",
+/// and "host-mdns" for a host candidate whose address is hidden behind a `.local` name
+/// (the peer can only use it if it can resolve that name on the same network).
 pub fn candidate_types(sdp: &str) -> Vec<(String, String)> {
     let mut out = vec![];
     for line in sdp.lines() {
@@ -52,7 +57,11 @@ pub fn candidate_types(sdp: &str) -> Vec<(String, String)> {
             if let Some(i) = f.iter().position(|x| *x == "tcptype") {
                 proto = format!("tcp-{}", f.get(i + 1).unwrap_or(&""));
             }
-            out.push((f[7].to_string(), proto));
+            let mut ty = f[7].to_string();
+            if ty == "host" && f[4].ends_with(".local") {
+                ty = "host-mdns".into();
+            }
+            out.push((ty, proto));
         }
     }
     out
@@ -65,5 +74,7 @@ mod tests {
         let sdp = "v=0\r\na=candidate:1 1 udp 2130706431 192.168.1.2 5000 typ host\r\na=candidate:2 1 UDP 1694498815 1.2.3.4 6000 typ srflx raddr 0.0.0.0 rport 0\r\n";
         let c = super::candidate_types(sdp);
         assert_eq!(c, vec![("host".into(), "udp".into()), ("srflx".into(), "udp".into())]);
+        let m = super::candidate_types("a=candidate:3 1 udp 2113937151 3f1c0b2e-1d.local 5000 typ host\r\n");
+        assert_eq!(m, vec![("host-mdns".into(), "udp".into())]);
     }
 }

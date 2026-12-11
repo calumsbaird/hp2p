@@ -128,7 +128,7 @@ async function route(request: Request, env: Env): Promise<Response> {
 async function report(request: Request, env: Env): Promise<Response> {
   if (!telemetry(env)) return new Response(null, { status: 204 });
   const text = await request.text();
-  if (text.length > 8192) return new Response("report too large", { status: 413 });
+  if (text.length > 16384) return new Response("report too large", { status: 413 });
   let r: any;
   try {
     r = JSON.parse(text);
@@ -138,6 +138,7 @@ async function report(request: Request, env: Env): Promise<Response> {
   const str = (v: unknown, n = 40) => (typeof v === "string" ? v.slice(0, n) : undefined);
   const num = (v: unknown) => (typeof v === "number" && isFinite(v) ? Math.round(v) : undefined);
   const states = new Set(["ok", "selected", "blocked", "failed", "skipped", "pending", "unknown"]);
+  const conn = new Set(["relay", "upgrading", "direct", "turn", "relay-only", "closed"]);
   const clean = {
     pairing: str(r.pairing, 8), // "b2b" | "b2w" | "w2w"
     side: str(r.side, 8), // "binary" | "browser"
@@ -155,9 +156,46 @@ async function report(request: Request, env: Env): Promise<Response> {
           rtt_ms: num(x?.rtt_ms),
         }))
       : [],
+    // The connection state machine: where it ended up and how it got there.
+    state: conn.has(r.state) ? r.state : undefined,
+    history: Array.isArray(r.history)
+      ? r.history.slice(-24).map((x: any) => ({
+          state: conn.has(x?.state) ? x.state : "unknown",
+          at_ms: num(x?.at_ms),
+          why: str(x?.why, 80),
+        }))
+      : [],
+    webrtc_attempts: num(r.webrtc_attempts),
+    // Candidate kinds each side gathered ("host/udp", "host-mdns/udp", "srflx/udp", "relay/udp").
+    ice:
+      r.ice && typeof r.ice === "object"
+        ? {
+            turn: str(r.ice.turn, 16),
+            local: Array.isArray(r.ice.local) ? r.ice.local.slice(0, 12).map((x: unknown) => str(x, 24)) : [],
+            remote: Array.isArray(r.ice.remote) ? r.ice.remote.slice(0, 12).map((x: unknown) => str(x, 24)) : [],
+          }
+        : undefined,
     country: (request as any).cf?.country,
     asn: (request as any).cf?.asn,
   };
+  // One line in Workers Logs per report, so a test can be read there too. Metadata only:
+  // route names, states, timings and candidate kinds, never addresses or keys.
+  console.log(
+    JSON.stringify({
+      hp2p_report: {
+        side: clean.side,
+        role: clean.role,
+        pairing: clean.pairing,
+        state: clean.state,
+        selected: clean.selected,
+        upgrade_ms: clean.upgrade_ms,
+        webrtc_attempts: clean.webrtc_attempts,
+        routes: clean.routes.map((x: any) => `${x.route}:${x.state}${x.reason ? ` (${x.reason})` : ""}`),
+        steps: clean.history.map((x: any) => `${x.state}@${x.at_ms}`),
+        ice: clean.ice,
+      },
+    }),
+  );
   await telemetry(env)?.record("connection_report", clean);
   return new Response(null, { status: 204 });
 }
