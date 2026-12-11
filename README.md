@@ -17,24 +17,32 @@ Like [Happy Eyeballs](https://www.rfc-editor.org/rfc/rfc8305), HP2P races every 
 - **Built on iroh.** iroh's QUIC connections carry every session. HP2P adds the Worker relay, a WebRTC transport for browsers and HTTPS polling for strict proxies as iroh transports.
 - **Self-hostable.** Works on your own domain, with or without Cloudflare.
 
-## Install the Linux binary
+## The hp2p command
 
-`hp2p-node` is the command-line side of HP2P. Static builds for x86_64 and aarch64 Linux come with each release:
+`hp2p` is one binary that is both a background daemon and its client, like Tailscale or Syncthing. The daemon keeps every paired device's pinned keys and a warm connection to each, so the move from the relay to a direct path happens once. Each command opens a new stream on that connection.
+
+Install it on Linux (static x86_64 and aarch64 builds come with each release; the download's SHA-256 is checked):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/calumsbaird/hp2p/main/install.sh | sh
 ```
 
-It installs to `~/.local/bin` (set `HP2P_INSTALL_DIR` to change that) and checks the download's SHA-256. Or build from source with `cargo install --git https://github.com/calumsbaird/hp2p hp2p --bin hp2p-node`.
-
-Point it at a running Worker with `--worker URL` or `HP2P_WORKER`:
+It installs to `~/.local/bin` (set `HP2P_INSTALL_DIR` to change that). Or build it from source with `cargo install --git https://github.com/calumsbaird/hp2p hp2p --bin hp2p`.
 
 ```sh
-export HP2P_WORKER=https://your-worker.example.com
-hp2p-node host --save home.json        # prints a code and an invite link
-hp2p-node join 42-maple-otter --save laptop.json   # on the other machine
-hp2p-node connect laptop.json          # later, reconnect with no code
+hp2p up --worker https://your-worker.example.com   # start the daemon (or set HP2P_WORKER)
+hp2p pair --name laptop       # shows a code and a QR code; on the other device: hp2p pair CODE
+hp2p status                   # peers, the route each one uses, and the full route ladder
+hp2p send laptop notes.pdf    # lands in the other device's inbox
+hp2p recv --dir ~/Downloads   # follow incoming files (and change where they go)
+hp2p forward 9222             # let paired devices reach 127.0.0.1:9222 here
+hp2p open desktop 9222        # on the other device: 127.0.0.1:9222 now reaches it
+hp2p service install          # keep the daemon running across reboots (systemd user unit)
 ```
+
+Any command starts the daemon if it isn't running. A browser can pair with a daemon too: open the invite link `hp2p pair` prints. Pairings live in `~/.local/share/hp2p` (or `$HP2P_HOME`) and hold private keys, so they are readable by you only.
+
+`hp2p-node` is the older one-shot tool that the tests and the network bench use.
 
 ## Try it locally
 

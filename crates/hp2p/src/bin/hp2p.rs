@@ -1,0 +1,1047 @@
+//! hp2p: one binary that is both a background daemon and its client, like Tailscale or
+//! Syncthing.
+//!
+//! `hp2p up` starts the daemon. It keeps the pinned pairings of every paired peer and holds
+//! a warm connection to each, so the move from the relay to a direct path happens once, not
+//! per command. Every other command talks to the daemon over a Unix socket in the hp2p home
+//! directory and starts it first if it isn't running. Each command opens a new stream on the
+//! existing connection, so nothing has to reconnect.
+//!
+//! Streams between daemons start with one byte: `p` ping and `c` chat (as in the demo page,
+//! so a browser can pair with a daemon), `h` hello (the sender's host name), `f` a file and
+//! `t` a TCP forward.
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use hp2p::{
+    Options, PairRecord, Session,
+    demo::{self, ChatOut},
+};
+use iroh::endpoint::{RecvStream, SendStream};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
+    sync::broadcast,
+};
+
+const USAGE: &str = "hp2p: pair devices once, then send files, forward ports and chat over a warm peer-to-peer link.
+
+  hp2p up [--worker URL] [--foreground]   start the daemon (other commands start it too)
+  hp2p down                               stop the daemon
+  hp2p pair [--name NAME]                 show a code and QR code for another device to join
+  hp2p pair CODE [--name NAME]            join with a code shown on another device
+  hp2p status                             peers, which route each one uses, and the route ladder
+  hp2p send PEER FILE                     send a file over the existing connection
+  hp2p recv [--dir DIR] [--once]          wait for incoming files (they are always accepted into
+                                          the inbox; --dir changes the inbox for good)
+  hp2p chat PEER TEXT                     send a chat line (shows up on the demo page)
+  hp2p forward PORT [--remove]            let paired peers reach 127.0.0.1:PORT on this device
+  hp2p open PEER PORT [--listen ADDR]     reach a peer's forwarded PORT at ADDR here
+                                          (default 127.0.0.1:PORT) until you press Ctrl-C
+  hp2p forget PEER                        drop a pairing
+  hp2p service install|uninstall          run the daemon at login with a systemd user unit
+
+PEER is a peer's name, its host name or the start of its id.
+State lives in $HP2P_HOME (default ~/.local/share/hp2p). The Worker URL comes from
+--worker on `hp2p up`, or $HP2P_WORKER.";
+
+const HELLO: u8 = b'h';
+const FILE: u8 = b'f';
+const TCP: u8 = b't';
+const MAX_NAME: usize = 255;
+
+// ---------- paths and config ----------
+
+fn home() -> PathBuf {
+    if let Some(h) = std::env::var_os("HP2P_HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(h);
+    }
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(".local/share"));
+    base.join("hp2p")
+}
+
+fn socket_path() -> PathBuf {
+    home().join("hp2p.sock")
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Config {
+    #[serde(default)]
+    worker: String,
+    #[serde(default)]
+    inbox: Option<PathBuf>,
+    #[serde(default)]
+    forwarded: Vec<u16>,
+}
+
+impl Config {
+    fn load() -> Config {
+        std::fs::read(home().join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self) -> Result<()> {
+        write_private(&home().join("config.json"), &serde_json::to_vec_pretty(self)?)
+    }
+    fn inbox(&self) -> PathBuf {
+        self.inbox.clone().unwrap_or_else(|| home().join("inbox"))
+    }
+}
+
+/// A saved pairing plus what this device calls the peer.
+#[derive(Clone, Serialize, Deserialize)]
+struct PeerFile {
+    name: String,
+    #[serde(default)]
+    hostname: Option<String>,
+    record: PairRecord,
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        make_private_dir(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    std::io::Write::write_all(&mut f, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn make_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("creating {}", dir.display()))
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "device".into())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// ---------- daemon state ----------
+
+struct Peer {
+    file: PeerFile,
+    session: Option<Arc<Session>>,
+    state: String,
+    since: Instant,
+    last_error: Option<String>,
+    connects: u32,
+}
+
+struct Daemon {
+    cfg: Mutex<Config>,
+    peers: Mutex<HashMap<String, Peer>>,
+    events: broadcast::Sender<Value>,
+    stop: tokio::sync::Notify,
+    stopped: Mutex<HashSet<String>>,
+}
+
+type D = Arc<Daemon>;
+
+impl Daemon {
+    fn emit(&self, v: Value) {
+        println!("{v}");
+        let _ = self.events.send(v);
+    }
+
+    fn opts(&self) -> Result<Options> {
+        let worker = self.cfg.lock().unwrap().worker.clone();
+        if worker.is_empty() {
+            bail!("no Worker set: run `hp2p up --worker URL` or set HP2P_WORKER");
+        }
+        Ok(Options::new(worker))
+    }
+
+    /// Find a peer by name, host name or the start of its id.
+    fn resolve(&self, q: &str) -> Result<String> {
+        let peers = self.peers.lock().unwrap();
+        if peers.contains_key(q) {
+            return Ok(q.into());
+        }
+        let hits: Vec<&String> = peers
+            .iter()
+            .filter(|(_, p)| p.file.hostname.as_deref() == Some(q) || (q.len() >= 4 && p.file.record.peer.starts_with(q)))
+            .map(|(n, _)| n)
+            .collect();
+        match hits.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => bail!("no peer called {q} (see `hp2p status`)"),
+            _ => bail!("{q} matches more than one peer; use its name"),
+        }
+    }
+
+    fn session(&self, name: &str) -> Result<Arc<Session>> {
+        let peers = self.peers.lock().unwrap();
+        let p = peers.get(name).ok_or_else(|| anyhow!("no peer called {name}"))?;
+        p.session.clone().ok_or_else(|| anyhow!("{name} isn't connected right now ({})", p.state))
+    }
+
+    fn save_peer(&self, name: &str) -> Result<()> {
+        let file = self.peers.lock().unwrap().get(name).map(|p| p.file.clone());
+        if let Some(f) = file {
+            write_private(&home().join("peers").join(format!("{name}.json")), &serde_json::to_vec_pretty(&f)?)?;
+        }
+        Ok(())
+    }
+
+    fn set_state(&self, name: &str, state: &str, err: Option<String>) {
+        if let Some(p) = self.peers.lock().unwrap().get_mut(name) {
+            if p.state != state {
+                p.since = Instant::now();
+            }
+            p.state = state.into();
+            if err.is_some() {
+                p.last_error = err;
+            }
+        }
+    }
+}
+
+fn unique_name(peers: &HashMap<String, Peer>, want: &str) -> String {
+    let clean: String = want
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
+        .collect();
+    let base = if clean.is_empty() || clean.starts_with('.') { "peer".to_string() } else { clean };
+    if !peers.contains_key(&base) {
+        return base;
+    }
+    (2..).map(|i| format!("{base}-{i}")).find(|n| !peers.contains_key(n)).unwrap()
+}
+
+/// Keep one peer connected: reconnect whenever the connection drops, with backoff.
+async fn peer_loop(d: D, name: String, mut first: Option<Session>) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        if d.stopped.lock().unwrap().contains(&name) {
+            return;
+        }
+        let s = match first.take() {
+            Some(s) => Ok(s),
+            None => {
+                let (rec, waiting) = match d.peers.lock().unwrap().get(&name) {
+                    Some(p) => (p.file.record.clone(), p.file.record.role == "host"),
+                    None => return,
+                };
+                d.set_state(&name, if waiting { "waiting for the peer" } else { "connecting" }, None);
+                // An empty Worker means: the one the pair was made on.
+                let opts = Options::new(String::new());
+                hp2p::reconnect(opts, &rec).await
+            }
+        };
+        match s {
+            Ok(s) => {
+                backoff = Duration::from_secs(1);
+                let s = Arc::new(s);
+                {
+                    let mut peers = d.peers.lock().unwrap();
+                    let Some(p) = peers.get_mut(&name) else { return };
+                    p.session = Some(s.clone());
+                    p.connects += 1;
+                }
+                d.set_state(&name, "connected", None);
+                d.emit(json!({"event": "connected", "peer": name}));
+                serve_session(d.clone(), name.clone(), s.clone());
+                let reason = s.conn.closed().await;
+                if let Some(p) = d.peers.lock().unwrap().get_mut(&name) {
+                    p.session = None;
+                }
+                s.endpoint.close().await;
+                d.set_state(&name, "disconnected", Some(reason.to_string()));
+                d.emit(json!({"event": "disconnected", "peer": name, "reason": reason.to_string()}));
+            }
+            Err(e) => {
+                d.set_state(&name, "retrying", Some(format!("{e:#}")));
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
+/// Handle the streams a connected peer opens, and say hello.
+fn serve_session(d: D, name: String, s: Arc<Session>) {
+    let ev = s.clone();
+    let (d2, n2) = (d.clone(), name.clone());
+    tokio::spawn(async move {
+        while let Some(e) = ev.next_event().await {
+            d2.emit(json!({"event": "route", "peer": n2, "text": e}));
+        }
+    });
+    let hs = s.clone();
+    tokio::spawn(async move {
+        let host = hostname();
+        if let Ok((mut send, _recv)) = hs.open().await {
+            let mut buf = vec![HELLO];
+            buf.extend_from_slice(&(host.len() as u16).to_be_bytes());
+            buf.extend_from_slice(host.as_bytes());
+            let _ = send.write_all(&buf).await;
+            let _ = send.finish();
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((send, recv)) = s.accept().await {
+            let (d, name) = (d.clone(), name.clone());
+            tokio::spawn(async move {
+                if let Err(e) = on_stream(d.clone(), &name, send, recv).await {
+                    d.emit(json!({"event": "stream_error", "peer": name, "error": format!("{e:#}")}));
+                }
+            });
+        }
+    });
+}
+
+async fn read_name(recv: &mut RecvStream) -> Result<String> {
+    let mut len = [0u8; 2];
+    recv.read_exact(&mut len).await?;
+    let n = u16::from_be_bytes(len) as usize;
+    if n > MAX_NAME {
+        bail!("name too long");
+    }
+    let mut b = vec![0u8; n];
+    recv.read_exact(&mut b).await?;
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
+async fn on_stream(d: D, peer: &str, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+    let mut kind = [0u8; 1];
+    recv.read_exact(&mut kind).await?;
+    match kind[0] {
+        demo::PING => {
+            demo::echo(send, recv).await;
+        }
+        demo::CHAT => {
+            while let Some(m) = demo::read_chat(&mut recv).await {
+                d.emit(json!({"event": "chat", "peer": peer, "text": m}));
+            }
+        }
+        HELLO => {
+            let host = read_name(&mut recv).await?;
+            let changed = {
+                let mut peers = d.peers.lock().unwrap();
+                match peers.get_mut(peer) {
+                    Some(p) if p.file.hostname.as_deref() != Some(host.as_str()) => {
+                        p.file.hostname = Some(host.clone());
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if changed {
+                d.save_peer(peer)?;
+            }
+        }
+        FILE => receive_file(d, peer, send, recv).await?,
+        TCP => {
+            let mut port = [0u8; 2];
+            recv.read_exact(&mut port).await?;
+            let port = u16::from_be_bytes(port);
+            if !d.cfg.lock().unwrap().forwarded.contains(&port) {
+                send.write_all(&[1]).await?;
+                let _ = send.finish();
+                d.emit(json!({"event": "forward_refused", "peer": peer, "port": port}));
+                return Ok(());
+            }
+            let tcp = match TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(t) => t,
+                Err(e) => {
+                    send.write_all(&[2]).await?;
+                    let _ = send.finish();
+                    bail!("connecting to local port {port}: {e}");
+                }
+            };
+            send.write_all(&[0]).await?;
+            pipe(tcp, send, recv).await;
+        }
+        k => bail!("unknown stream kind {k}"),
+    }
+    Ok(())
+}
+
+/// Copy a TCP connection to a stream pair and back until both sides finish.
+async fn pipe(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) {
+    let (mut tr, mut tw) = tcp.into_split();
+    let up = async {
+        let _ = tokio::io::copy(&mut tr, &mut send).await;
+        let _ = send.finish();
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut recv, &mut tw).await;
+        let _ = tw.shutdown().await;
+    };
+    tokio::join!(up, down);
+}
+
+fn safe_file_name(name: &str) -> String {
+    let base = Path::new(name).file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let clean: String = base.chars().filter(|c| !c.is_control() && *c != '/' && *c != '\\').collect();
+    if clean.is_empty() || clean == "." || clean == ".." { "file".into() } else { clean }
+}
+
+fn free_path(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.to_string(), String::new()),
+    };
+    (1..).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|p| !p.exists()).unwrap()
+}
+
+async fn receive_file(d: D, peer: &str, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+    let name = safe_file_name(&read_name(&mut recv).await?);
+    let mut size = [0u8; 8];
+    recv.read_exact(&mut size).await?;
+    let size = u64::from_be_bytes(size);
+    let dir = d.cfg.lock().unwrap().inbox();
+    make_private_dir(&dir)?;
+    let part = dir.join(format!(".{name}.{}.partial", now_secs()));
+    let started = Instant::now();
+    let mut f = tokio::fs::File::create(&part).await?;
+    let got = tokio::io::copy(&mut (&mut recv).take(size), &mut f).await?;
+    f.flush().await?;
+    drop(f);
+    if got != size {
+        let _ = tokio::fs::remove_file(&part).await;
+        bail!("{name}: got {got} of {size} bytes");
+    }
+    let path = free_path(&dir, &name);
+    tokio::fs::rename(&part, &path).await?;
+    send.write_all(&got.to_be_bytes()).await?;
+    let _ = send.finish();
+    let _ = send.stopped().await;
+    d.emit(json!({"event": "received", "peer": peer, "path": path, "bytes": got, "ms": started.elapsed().as_millis() as u64}));
+    Ok(())
+}
+
+// ---------- the daemon's command socket ----------
+
+struct Reply {
+    w: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl Reply {
+    async fn send(&mut self, v: Value) -> Result<()> {
+        let mut line = serde_json::to_vec(&v)?;
+        line.push(b'\n');
+        self.w.write_all(&line).await?;
+        Ok(())
+    }
+    async fn msg(&mut self, text: impl Into<String>) -> Result<()> {
+        self.send(json!({"msg": text.into()})).await
+    }
+}
+
+async fn daemon(worker: Option<String>) -> Result<()> {
+    let dir = home();
+    make_private_dir(&dir)?;
+    let sock = socket_path();
+    if UnixStream::connect(&sock).await.is_ok() {
+        bail!("the daemon is already running");
+    }
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).with_context(|| format!("binding {}", sock.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut cfg = Config::load();
+    if let Some(w) = worker.or_else(|| std::env::var("HP2P_WORKER").ok()).filter(|w| !w.is_empty()) {
+        cfg.worker = w.trim_end_matches('/').to_string();
+        cfg.save()?;
+    }
+    let (events, _) = broadcast::channel(256);
+    let d: D = Arc::new(Daemon {
+        cfg: Mutex::new(cfg),
+        peers: Mutex::new(HashMap::new()),
+        events,
+        stop: tokio::sync::Notify::new(),
+        stopped: Mutex::new(HashSet::new()),
+    });
+    // Load saved pairings and keep each one connected.
+    let peers_dir = dir.join("peers");
+    if let Ok(rd) = std::fs::read_dir(&peers_dir) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            match std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<PeerFile>(&b).ok()) {
+                Some(f) => {
+                    let name = f.name.clone();
+                    d.peers.lock().unwrap().insert(
+                        name.clone(),
+                        Peer { file: f, session: None, state: "starting".into(), since: Instant::now(), last_error: None, connects: 0 },
+                    );
+                    tokio::spawn(peer_loop(d.clone(), name, None));
+                }
+                None => eprintln!("skipping unreadable pairing {}", path.display()),
+            }
+        }
+    }
+    d.emit(json!({"event": "up", "home": dir, "worker": d.cfg.lock().unwrap().worker, "peers": d.peers.lock().unwrap().len()}));
+    loop {
+        tokio::select! {
+            a = listener.accept() => {
+                let (stream, _) = a?;
+                let d = d.clone();
+                tokio::spawn(async move {
+                    let (r, w) = stream.into_split();
+                    let mut reply = Reply { w };
+                    let mut lines = BufReader::new(r).lines();
+                    let req = match lines.next_line().await {
+                        Ok(Some(l)) => l,
+                        _ => return,
+                    };
+                    let res = match serde_json::from_str::<Value>(&req) {
+                        Ok(v) => handle(d, v, &mut reply, lines).await,
+                        Err(e) => Err(anyhow!("bad request: {e}")),
+                    };
+                    let last = match res {
+                        Ok(()) => json!({"done": true}),
+                        Err(e) => json!({"error": format!("{e:#}")}),
+                    };
+                    let _ = reply.send(last).await;
+                });
+            }
+            _ = d.stop.notified() => break,
+        }
+    }
+    let _ = std::fs::remove_file(&sock);
+    let sessions: Vec<Arc<Session>> = d.peers.lock().unwrap().values().filter_map(|p| p.session.clone()).collect();
+    for s in sessions {
+        s.conn.close(0u32.into(), b"daemon stopping");
+        s.endpoint.close().await;
+    }
+    Ok(())
+}
+
+fn str_arg<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(|x| x.as_str()).filter(|s| !s.is_empty())
+}
+
+async fn handle(
+    d: D,
+    req: Value,
+    reply: &mut Reply,
+    mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+) -> Result<()> {
+    match str_arg(&req, "cmd").unwrap_or("") {
+        "ping" => reply.send(json!({"pong": true})).await,
+        "down" => {
+            reply.msg("hp2p daemon stopping").await?;
+            d.stop.notify_one();
+            Ok(())
+        }
+        "pair" => pair(d, &req, reply).await,
+        "status" => {
+            let cfg = d.cfg.lock().unwrap().clone();
+            let mut peers: Vec<Value> = d
+                .peers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, p)| {
+                    let (route, rtt, report) = match &p.session {
+                        Some(s) => {
+                            let (r, rtt) = s.current_route();
+                            (r, rtt.map(|d| d.as_secs_f64() * 1000.0), serde_json::to_value(s.report()).ok())
+                        }
+                        None => ("none".into(), None, None),
+                    };
+                    json!({
+                        "name": name, "hostname": p.file.hostname, "id": p.file.record.peer,
+                        "browser": p.file.record.peer_is_browser, "role": p.file.record.role,
+                        "state": p.state, "for_secs": p.since.elapsed().as_secs(), "connects": p.connects,
+                        "route": route, "rtt_ms": rtt, "report": report, "last_error": p.last_error,
+                    })
+                })
+                .collect();
+            peers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            reply
+                .send(json!({"status": {"home": home(), "worker": cfg.worker, "inbox": cfg.inbox(), "forwarded": cfg.forwarded, "peers": peers}}))
+                .await
+        }
+        "send" => {
+            let name = d.resolve(str_arg(&req, "peer").ok_or_else(|| anyhow!("which peer?"))?)?;
+            let path = PathBuf::from(str_arg(&req, "path").ok_or_else(|| anyhow!("which file?"))?);
+            let s = d.session(&name)?;
+            let meta = tokio::fs::metadata(&path).await.with_context(|| format!("reading {}", path.display()))?;
+            if !meta.is_file() {
+                bail!("{} isn't a file", path.display());
+            }
+            let fname = safe_file_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            let fname: String = fname.chars().take(MAX_NAME / 4).collect();
+            let started = Instant::now();
+            let (mut send, mut recv) = s.open().await?;
+            let mut head = vec![FILE];
+            head.extend_from_slice(&(fname.len() as u16).to_be_bytes());
+            head.extend_from_slice(fname.as_bytes());
+            head.extend_from_slice(&meta.len().to_be_bytes());
+            send.write_all(&head).await?;
+            let mut f = tokio::fs::File::open(&path).await?;
+            let sent = tokio::io::copy(&mut f, &mut send).await?;
+            send.finish()?;
+            let mut ack = [0u8; 8];
+            recv.read_exact(&mut ack).await.context("the peer didn't confirm the file")?;
+            let ms = started.elapsed().as_millis() as u64;
+            let (route, _) = s.current_route();
+            let mbps = if ms > 0 { sent as f64 * 8.0 / 1000.0 / ms as f64 } else { 0.0 };
+            reply
+                .send(json!({"msg": format!("sent {fname} ({sent} bytes) to {name} in {ms} ms over {route} ({mbps:.1} Mbit/s)"),
+                    "bytes": sent, "ms": ms, "route": route, "confirmed": u64::from_be_bytes(ack)}))
+                .await
+        }
+        "chat" => {
+            let name = d.resolve(str_arg(&req, "peer").ok_or_else(|| anyhow!("which peer?"))?)?;
+            let text = str_arg(&req, "text").ok_or_else(|| anyhow!("no text"))?;
+            let s = d.session(&name)?;
+            let mut c = ChatOut::open(&s).await?;
+            c.send(text).await?;
+            reply.msg(format!("sent to {name}")).await
+        }
+        "recv" => {
+            if let Some(dir) = str_arg(&req, "dir") {
+                let dir = PathBuf::from(dir);
+                make_private_dir(&dir)?;
+                let cfg = {
+                    let mut c = d.cfg.lock().unwrap();
+                    c.inbox = Some(dir);
+                    c.clone()
+                };
+                cfg.save()?;
+            }
+            let once = req.get("once").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut rx = d.events.subscribe();
+            let inbox = d.cfg.lock().unwrap().inbox();
+            reply.msg(format!("waiting for files from paired peers; they go into {}", inbox.display())).await?;
+            loop {
+                tokio::select! {
+                    e = rx.recv() => match e {
+                        Ok(v) if v["event"] == "received" => {
+                            reply.send(json!({"msg": format!("received {} ({} bytes) from {}", v["path"].as_str().unwrap_or("?"), v["bytes"], v["peer"].as_str().unwrap_or("?")), "file": v})).await?;
+                            if once { return Ok(()); }
+                        }
+                        Ok(v) if v["event"] == "chat" => {
+                            reply.msg(format!("{}: {}", v["peer"].as_str().unwrap_or("?"), v["text"].as_str().unwrap_or(""))).await?;
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => return Ok(()),
+                    },
+                    l = lines.next_line() => if !matches!(l, Ok(Some(_))) { return Ok(()); },
+                }
+            }
+        }
+        "forward" => {
+            let port = req.get("port").and_then(|p| p.as_u64()).filter(|p| *p > 0 && *p < 65536).ok_or_else(|| anyhow!("which port?"))? as u16;
+            let remove = req.get("remove").and_then(|v| v.as_bool()).unwrap_or(false);
+            let cfg = {
+                let mut c = d.cfg.lock().unwrap();
+                c.forwarded.retain(|p| *p != port);
+                if !remove {
+                    c.forwarded.push(port);
+                    c.forwarded.sort();
+                }
+                c.clone()
+            };
+            cfg.save()?;
+            reply
+                .msg(if remove {
+                    format!("paired peers can no longer reach port {port}")
+                } else {
+                    format!("paired peers can now reach 127.0.0.1:{port} here with `hp2p open {} {port}`", hostname())
+                })
+                .await
+        }
+        "open" => {
+            let name = d.resolve(str_arg(&req, "peer").ok_or_else(|| anyhow!("which peer?"))?)?;
+            let port = req.get("port").and_then(|p| p.as_u64()).filter(|p| *p > 0 && *p < 65536).ok_or_else(|| anyhow!("which port?"))? as u16;
+            let listen = str_arg(&req, "listen").map(String::from).unwrap_or_else(|| format!("127.0.0.1:{port}"));
+            d.session(&name)?; // fail early when the peer isn't connected
+            let l = TcpListener::bind(&listen).await.with_context(|| format!("listening on {listen}"))?;
+            reply.send(json!({"msg": format!("{listen} now reaches port {port} on {name}; press Ctrl-C to stop"), "listen": l.local_addr()?.to_string()})).await?;
+            loop {
+                tokio::select! {
+                    a = l.accept() => {
+                        let (tcp, _) = a?;
+                        let (d, name) = (d.clone(), name.clone());
+                        tokio::spawn(async move {
+                            if let Err(e) = open_one(&d, &name, port, tcp).await {
+                                d.emit(json!({"event": "forward_error", "peer": name, "port": port, "error": format!("{e:#}")}));
+                            }
+                        });
+                    }
+                    l = lines.next_line() => if !matches!(l, Ok(Some(_))) { return Ok(()); },
+                }
+            }
+        }
+        "forget" => {
+            let name = d.resolve(str_arg(&req, "peer").ok_or_else(|| anyhow!("which peer?"))?)?;
+            d.stopped.lock().unwrap().insert(name.clone());
+            let p = d.peers.lock().unwrap().remove(&name);
+            if let Some(s) = p.and_then(|p| p.session) {
+                s.conn.close(0u32.into(), b"forgotten");
+            }
+            let _ = std::fs::remove_file(home().join("peers").join(format!("{name}.json")));
+            reply.msg(format!("forgot {name}")).await
+        }
+        c => bail!("unknown command {c}"),
+    }
+}
+
+async fn open_one(d: &D, name: &str, port: u16, tcp: TcpStream) -> Result<()> {
+    let s = d.session(name)?;
+    let (mut send, mut recv) = s.open().await?;
+    let mut head = vec![TCP];
+    head.extend_from_slice(&port.to_be_bytes());
+    send.write_all(&head).await?;
+    let mut ok = [0u8; 1];
+    recv.read_exact(&mut ok).await?;
+    match ok[0] {
+        0 => {}
+        1 => bail!("{name} hasn't forwarded port {port} (run `hp2p forward {port}` there)"),
+        _ => bail!("nothing is listening on port {port} on {name}"),
+    }
+    pipe(tcp, send, recv).await;
+    Ok(())
+}
+
+async fn pair(d: D, req: &Value, reply: &mut Reply) -> Result<()> {
+    let opts = d.opts()?;
+    let session = match str_arg(req, "code") {
+        Some(code) => {
+            reply.msg(format!("joining with {code}...")).await?;
+            hp2p::join(opts, code).await?
+        }
+        None => {
+            let base = opts.base();
+            let hosting = hp2p::host(opts).await?;
+            let code = hosting.code.to_string();
+            let link = format!("{base}/#{code}");
+            let qr = qrcode::QrCode::new(link.as_bytes())
+                .map(|q| q.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build())
+                .unwrap_or_default();
+            reply
+                .send(json!({"msg": format!("{qr}\nOn the other device run:  hp2p pair {code}\nor open:  {link}\nWaiting..."), "code": code, "link": link}))
+                .await?;
+            hosting.wait().await?
+        }
+    };
+    let record = session.pair_record();
+    let name = {
+        let mut peers = d.peers.lock().unwrap();
+        let want = str_arg(req, "name").map(String::from).unwrap_or_else(|| {
+            if record.peer_is_browser { format!("browser-{}", &record.peer[..6]) } else { format!("peer-{}", &record.peer[..6]) }
+        });
+        let name = unique_name(&peers, &want);
+        peers.insert(
+            name.clone(),
+            Peer {
+                file: PeerFile { name: name.clone(), hostname: None, record: record.clone() },
+                session: None,
+                state: "connected".into(),
+                since: Instant::now(),
+                last_error: None,
+                connects: 0,
+            },
+        );
+        name
+    };
+    d.save_peer(&name)?;
+    let (route, _) = session.current_route();
+    tokio::spawn(peer_loop(d.clone(), name.clone(), Some(session)));
+    reply.send(json!({"msg": format!("paired with {name} (now on {route}); it reconnects by itself from now on"), "peer": name})).await
+}
+
+// ---------- the client side ----------
+
+fn start_daemon(worker: Option<&str>) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let dir = home();
+    make_private_dir(&dir)?;
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("daemon.log"))?;
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.arg("up").arg("--foreground");
+    if let Some(w) = worker {
+        cmd.arg("--worker").arg(w);
+    }
+    cmd.stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log).process_group(0);
+    cmd.spawn().context("starting the daemon")?;
+    Ok(())
+}
+
+async fn connect(autostart: bool) -> Result<UnixStream> {
+    if let Ok(s) = UnixStream::connect(socket_path()).await {
+        return Ok(s);
+    }
+    if !autostart {
+        bail!("the daemon isn't running (start it with `hp2p up`)");
+    }
+    start_daemon(None)?;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(s) = UnixStream::connect(socket_path()).await {
+            return Ok(s);
+        }
+    }
+    bail!("the daemon didn't start; see {}", home().join("daemon.log").display())
+}
+
+/// Send one request and print what comes back. Returns the replies that carried data.
+async fn request(req: Value, autostart: bool) -> Result<Vec<Value>> {
+    let s = connect(autostart).await?;
+    let (r, mut w) = s.into_split();
+    let mut line = serde_json::to_vec(&req)?;
+    line.push(b'\n');
+    w.write_all(&line).await?;
+    let mut lines = BufReader::new(r).lines();
+    let mut out = vec![];
+    // Keep the write half open: a long-running command stops when this process goes away.
+    while let Some(l) = lines.next_line().await? {
+        let v: Value = serde_json::from_str(&l)?;
+        if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+            bail!("{e}");
+        }
+        if v.get("done").is_some() {
+            return Ok(out);
+        }
+        if let Some(m) = v.get("msg").and_then(|m| m.as_str()) {
+            println!("{m}");
+        }
+        out.push(v);
+    }
+    bail!("the daemon closed the connection")
+}
+
+fn print_status(v: &Value) {
+    let s = &v["status"];
+    println!("worker  {}", s["worker"].as_str().filter(|w| !w.is_empty()).unwrap_or("(not set)"));
+    println!("inbox   {}", s["inbox"].as_str().unwrap_or("?"));
+    let fwd: Vec<String> = s["forwarded"].as_array().into_iter().flatten().map(|p| p.to_string()).collect();
+    println!("ports   {}", if fwd.is_empty() { "none forwarded".into() } else { fwd.join(", ") });
+    let peers = s["peers"].as_array().cloned().unwrap_or_default();
+    if peers.is_empty() {
+        println!("\nNo peers yet. Pair one with `hp2p pair`.");
+        return;
+    }
+    for p in peers {
+        let host = p["hostname"].as_str().map(|h| format!(" ({h})")).unwrap_or_default();
+        let kind = if p["browser"].as_bool() == Some(true) { " [browser]" } else { "" };
+        let rtt = p["rtt_ms"].as_f64().map(|r| format!(", {r:.1} ms")).unwrap_or_default();
+        println!(
+            "\n{}{host}{kind}: {} for {}s, route {}{rtt}",
+            p["name"].as_str().unwrap_or("?"),
+            p["state"].as_str().unwrap_or("?"),
+            p["for_secs"],
+            p["route"].as_str().unwrap_or("none")
+        );
+        if let Some(r) = p["report"].as_object() {
+            let started = r.get("started_on").and_then(|v| v.as_str()).unwrap_or("?");
+            let sel = r.get("selected").and_then(|v| v.as_str()).unwrap_or("?");
+            let up = r.get("upgrade_ms").and_then(|v| v.as_f64()).map(|m| format!(" after {m:.0} ms")).unwrap_or_default();
+            println!("  started on {started}, moved to {sel}{up}");
+            for route in r.get("routes").and_then(|v| v.as_array()).into_iter().flatten() {
+                let why = route["reason"].as_str().map(|w| format!(" ({w})")).unwrap_or_default();
+                let rtt = route["rtt_ms"].as_f64().map(|r| format!(" {r:.1} ms")).unwrap_or_default();
+                println!("  {:<16} {}{rtt}{why}", route["route"].as_str().unwrap_or("?"), route["state"].as_str().unwrap_or("?"));
+            }
+        } else if let Some(e) = p["last_error"].as_str() {
+            println!("  last error: {e}");
+        }
+    }
+}
+
+fn flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+fn opt(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+/// Positional arguments after the command, skipping options and their values.
+fn positional(args: &[String]) -> Vec<String> {
+    let with_value = ["--worker", "--name", "--dir", "--listen"];
+    let mut out = vec![];
+    let mut i = 2;
+    while i < args.len() {
+        if with_value.contains(&args[i].as_str()) {
+            i += 2;
+        } else if args[i].starts_with("--") {
+            i += 1;
+        } else {
+            out.push(args[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+fn service(action: &str) -> Result<()> {
+    let unit_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .join("systemd/user");
+    let unit = unit_dir.join("hp2p.service");
+    let systemctl = |args: &[&str]| -> bool {
+        std::process::Command::new("systemctl").arg("--user").args(args).status().map(|s| s.success()).unwrap_or(false)
+    };
+    match action {
+        "install" => {
+            let exe = std::env::current_exe()?;
+            let mut env = String::new();
+            for k in ["HP2P_HOME", "HP2P_WORKER"] {
+                if let Ok(v) = std::env::var(k) {
+                    if !v.is_empty() {
+                        env.push_str(&format!("Environment={k}={v}\n"));
+                    }
+                }
+            }
+            let text = format!(
+                "[Unit]\nDescription=hp2p peer-to-peer daemon\n\n\
+                 [Service]\nExecStart={} up --foreground\n{env}Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
+                exe.display()
+            );
+            std::fs::create_dir_all(&unit_dir)?;
+            std::fs::write(&unit, text)?;
+            println!("wrote {}", unit.display());
+            // A daemon started by hand would hold the socket.
+            if std::os::unix::net::UnixStream::connect(socket_path()).is_ok() {
+                let rt = tokio::runtime::Runtime::new()?;
+                let _ = rt.block_on(request(json!({"cmd": "down"}), false));
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if systemctl(&["daemon-reload"]) && systemctl(&["enable", "--now", "hp2p.service"]) {
+                println!("hp2p now starts at login. To keep it running while you're logged out: loginctl enable-linger $USER");
+            } else {
+                println!("couldn't reach systemd; run: systemctl --user daemon-reload && systemctl --user enable --now hp2p.service");
+            }
+        }
+        "uninstall" => {
+            systemctl(&["disable", "--now", "hp2p.service"]);
+            let _ = std::fs::remove_file(&unit);
+            systemctl(&["daemon-reload"]);
+            println!("removed {}", unit.display());
+        }
+        _ => bail!("usage: hp2p service install|uninstall"),
+    }
+    Ok(())
+}
+
+async fn run(args: Vec<String>) -> Result<()> {
+    let cmd = args.get(1).map(String::as_str).unwrap_or("help");
+    let pos = positional(&args);
+    match cmd {
+        "-h" | "--help" | "help" => println!("{USAGE}"),
+        "-V" | "--version" => println!("hp2p {}", env!("CARGO_PKG_VERSION")),
+        "up" => {
+            let worker = opt(&args, "--worker");
+            if flag(&args, "--foreground") {
+                tracing_subscriber::fmt()
+                    .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+                    .with_writer(std::io::stderr)
+                    .init();
+                return daemon(worker).await;
+            }
+            if UnixStream::connect(socket_path()).await.is_ok() {
+                if let Some(w) = worker {
+                    bail!("the daemon is already running; stop it with `hp2p down` to change the Worker to {w}");
+                }
+                println!("hp2p daemon already running");
+                return Ok(());
+            }
+            start_daemon(worker.as_deref())?;
+            request(json!({"cmd": "ping"}), false).await.or_else(|_| {
+                std::thread::sleep(Duration::from_millis(500));
+                Ok::<_, anyhow::Error>(vec![])
+            })?;
+            println!("hp2p daemon started (state in {})", home().display());
+        }
+        "down" => {
+            request(json!({"cmd": "down"}), false).await?;
+        }
+        "pair" => {
+            request(json!({"cmd": "pair", "code": pos.first(), "name": opt(&args, "--name")}), true).await?;
+        }
+        "status" => {
+            let out = request(json!({"cmd": "status"}), true).await?;
+            if flag(&args, "--json") {
+                println!("{}", serde_json::to_string_pretty(&out.first().cloned().unwrap_or_default())?);
+            } else if let Some(v) = out.first() {
+                print_status(v);
+            }
+        }
+        "send" => {
+            let [peer, file] = pos.as_slice() else { bail!("usage: hp2p send PEER FILE") };
+            let path = std::fs::canonicalize(file).with_context(|| format!("can't find {file}"))?;
+            request(json!({"cmd": "send", "peer": peer, "path": path}), true).await?;
+        }
+        "recv" => {
+            let dir = opt(&args, "--dir").map(|d| std::path::absolute(d)).transpose()?;
+            request(json!({"cmd": "recv", "dir": dir, "once": flag(&args, "--once")}), true).await?;
+        }
+        "chat" => {
+            let Some((peer, words)) = pos.split_first() else { bail!("usage: hp2p chat PEER TEXT") };
+            request(json!({"cmd": "chat", "peer": peer, "text": words.join(" ")}), true).await?;
+        }
+        "forward" => {
+            let [port] = pos.as_slice() else { bail!("usage: hp2p forward PORT [--remove]") };
+            request(json!({"cmd": "forward", "port": port.parse::<u16>()?, "remove": flag(&args, "--remove")}), true).await?;
+        }
+        "open" => {
+            let [peer, port] = pos.as_slice() else { bail!("usage: hp2p open PEER PORT [--listen ADDR]") };
+            request(json!({"cmd": "open", "peer": peer, "port": port.parse::<u16>()?, "listen": opt(&args, "--listen")}), true).await?;
+        }
+        "forget" => {
+            let [peer] = pos.as_slice() else { bail!("usage: hp2p forget PEER") };
+            request(json!({"cmd": "forget", "peer": peer}), true).await?;
+        }
+        "service" => service(pos.first().map(String::as_str).unwrap_or(""))?,
+        c => bail!("unknown command {c}\n\n{USAGE}"),
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("service") {
+        if let Err(e) = service(args.get(2).map(String::as_str).unwrap_or("")) {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let code = match rt.block_on(run(args)) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
