@@ -17,6 +17,25 @@ Like [Happy Eyeballs](https://www.rfc-editor.org/rfc/rfc8305), HP2P races every 
 - **Built on iroh.** iroh's QUIC connections carry every session. HP2P adds the Worker relay, a WebRTC transport for browsers and HTTPS polling for strict proxies as iroh transports.
 - **Self-hostable.** Works on your own domain, with or without Cloudflare.
 
+## Install the Linux binary
+
+`hp2p-node` is the command-line side of HP2P. Static builds for x86_64 and aarch64 Linux come with each release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/calumsbaird/hp2p/main/install.sh | sh
+```
+
+It installs to `~/.local/bin` (set `HP2P_INSTALL_DIR` to change that) and checks the download's SHA-256. Or build from source with `cargo install --git https://github.com/calumsbaird/hp2p hp2p --bin hp2p-node`.
+
+Point it at a running Worker with `--worker URL` or `HP2P_WORKER`:
+
+```sh
+export HP2P_WORKER=https://your-worker.example.com
+hp2p-node host --save home.json        # prints a code and an invite link
+hp2p-node join 42-maple-otter --save laptop.json   # on the other machine
+hp2p-node connect laptop.json          # later, reconnect with no code
+```
+
 ## Try it locally
 
 Needs Rust, Node 22, `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version 0.2.130`.
