@@ -8,7 +8,7 @@
 //!   hp2p-node connect FILE [--secs N]
 //!       Reconnects to a device paired earlier (a file written by --save), with no code.
 //!
-//! Common options: --worker URL (default http://127.0.0.1:8787), --no-webrtc,
+//! Common options: --worker URL (default $HP2P_WORKER, else http://127.0.0.1:8787), --no-webrtc,
 //! --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS.
 use std::{sync::Arc, time::Duration};
 
@@ -18,6 +18,15 @@ use hp2p::{
     demo::{self, ChatOut, Incoming, Pinger},
 };
 use tokio::io::AsyncBufReadExt;
+
+const USAGE: &str = "hp2p-node: pair with another device through an HP2P Worker and talk to it directly.
+
+  hp2p-node host [--save FILE]             print a pairing code and wait
+  hp2p-node join CODE [--save FILE] [--secs N]
+  hp2p-node connect FILE [--secs N]        reconnect to a saved pairing, no code
+
+Options: --worker URL (or set HP2P_WORKER; default http://127.0.0.1:8787),
+         --no-webrtc, --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS";
 
 fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
@@ -129,7 +138,21 @@ async fn run() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args: Vec<String> = std::env::args().collect();
-    let mut opts = Options::new(arg_value(&args, "--worker").unwrap_or("http://127.0.0.1:8787".into()));
+    match args.get(1).map(String::as_str) {
+        None | Some("-h" | "--help" | "help") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Some("-V" | "--version") => {
+            println!("hp2p-node {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
+    let worker = arg_value(&args, "--worker")
+        .or_else(|| std::env::var("HP2P_WORKER").ok().filter(|w| !w.is_empty()))
+        .unwrap_or("http://127.0.0.1:8787".into());
+    let mut opts = Options::new(worker);
     opts.webrtc = !args.iter().any(|a| a == "--no-webrtc");
     opts.iroh_direct = !args.iter().any(|a| a == "--no-iroh-direct");
     opts.proxy = arg_value(&args, "--proxy");
@@ -164,6 +187,6 @@ async fn run() -> Result<()> {
             let s = hp2p::reconnect(opts, &rec).await?;
             run_session(s, secs).await
         }
-        _ => bail!("usage: hp2p-node host|join CODE|connect FILE  (see the source for options)"),
+        _ => bail!("unknown command\n\n{USAGE}"),
     }
 }
