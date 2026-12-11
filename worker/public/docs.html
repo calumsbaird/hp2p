@@ -25,6 +25,8 @@
   .doc th, .doc td { text-align: left; padding: .3rem .4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
   .doc th { color: var(--muted); font-weight: 500; }
   .scroll { overflow-x: auto; }
+  .alt { min-width: 860px; } .alt tbody th { color: var(--text); font-weight: 600; white-space: nowrap; }
+  .alt tbody tr:first-child { background: var(--accent-soft); }
   /* diagram colours follow the page theme */
   svg .t { fill: var(--text); font: 13px system-ui, sans-serif; }
   svg .ts { fill: var(--muted); font: 11.5px system-ui, sans-serif; }
@@ -62,6 +64,7 @@
     <li><a href="#staying">Staying connected</a></li>
     <li><a href="#corporate">Strict networks</a></li>
     <li><a href="#clients">Linux and other clients</a></li>
+    <li><a href="#alternatives">Alternatives</a></li>
     <li><a href="#reading">Reading the page</a></li>
   </ul>
 
@@ -260,6 +263,26 @@ await s.send_file("notes.txt", bytes, (sent) =&gt; {});   // bytes: a Uint8Array
 s.state();        // "relay", "upgrading", "direct", "turn", "relay-only"
 s.path_detail();  // the winning WebRTC pair, as JSON
 localStorage.pairing = s.pair_record(); // reconnect(worker, record, onEvent, true) later</code></pre>
+
+
+  <h2 id="alternatives">Alternatives, and why HP2P exists</h2>
+  <p>Each of these is good at what it was built for. None covers a plain browser tab, a direct path when the network allows it, a relay that gets through strict networks, and a pairing that lasts, all at once.</p>
+  <div class="scroll">
+  <table class="alt">
+    <thead><tr><th></th><th>Browser tab, no install</th><th>Direct path</th><th>Relay fallback</th><th>Lasting pairing</th><th>Needs</th><th>Main limit</th></tr></thead>
+    <tbody>
+      <tr><th>HP2P</th><td>Yes</td><td>Yes: WebRTC in a browser, UDP between apps</td><td>Worker over WebSocket or HTTPS polling on 443, plus TURN on UDP, TCP and TLS</td><td>Yes, pinned keys</td><td>A Worker on your domain; no accounts</td><td>Young; apps don't yet punch hard NATs the way Tailscale does</td></tr>
+      <tr><th>Tailscale</th><td>Only through its WebAssembly client</td><td>Yes in the app, with strong hard-NAT tricks</td><td>DERP, also over 443</td><td>Yes</td><td>An account and the app on each device</td><td>A web page can't send UDP, so the browser client always goes through DERP relays</td></tr>
+      <tr><th>Headscale or plain WireGuard</th><td>No</td><td>Headscale: as Tailscale. WireGuard alone: only when one end is reachable</td><td>Headscale: DERP. WireGuard alone: none</td><td>Yes</td><td>Your own server and a client install</td><td>No browser path at all</td></tr>
+      <tr><th>iroh on its own</th><td>Yes</td><td>Between apps only</td><td>iroh relays</td><td>Keys yes, pairing is yours to build</td><td>Relay servers</td><td>In a browser every connection goes through a relay. HP2P is built on iroh and adds the WebRTC path</td></tr>
+      <tr><th>Magic Wormhole</th><td>Not the original (command line)</td><td>Tries direct first</td><td>Transit relay</td><td>No, each code works once for one transfer</td><td>Its mailbox and relay servers</td><td>One-off transfers. HP2P borrowed its short code and SPAKE2</td></tr>
+      <tr><th>libp2p</th><td>Yes, with its WebRTC transport</td><td>Yes, after setup</td><td>Circuit relay</td><td>Peer ids yes, pairing is yours to build</td><td>A publicly reachable relay peer, plus STUN</td><td>Large to adopt; browser to browser needs a relay peer for signaling</td></tr>
+      <tr><th>Plain WebRTC</th><td>Yes</td><td>Yes</td><td>TURN only</td><td>No</td><td>Your own signaling, TURN and identity</td><td>No relay over WebSocket for proxies that block TURN, and the session can't move between paths</td></tr>
+      <tr><th>WebTransport</th><td>Yes, in Chrome, Edge and Safari 26.4 and later</td><td>Only to a reachable server</td><td>None of its own</td><td>No</td><td>A server with a certificate the page accepts</td><td>Browser to server only, with no NAT traversal, so two browsers can't use it</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="small muted">Sources: each project's own docs (<a href="https://docs.iroh.computer/deployment/wasm-browser-support">iroh in the browser</a>, <a href="https://tailscale.com/blog/ssh-console">Tailscale's browser client</a>, <a href="https://magic-wormhole.readthedocs.io/en/latest/welcome.html">Magic Wormhole</a>, <a href="https://docs.libp2p.io/docs/webrtc-browser-connectivity/">libp2p browser WebRTC</a>), checked Dec 11, 2026.</p>
 
   <h2 id="reading">Reading the page</h2>
   <ul>
