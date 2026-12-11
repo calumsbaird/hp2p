@@ -1,0 +1,31 @@
+//! HP2P (Happy 2P Eyeballs): peer to peer sessions for binaries and browsers.
+//!
+//! Every session starts over HTTPS through a Cloudflare Worker (an iroh relay per room,
+//! WebSocket first), then upgrades to the best direct route it can find (a WebRTC data
+//! channel, or iroh's own UDP hole punching natively) without interrupting the session,
+//! and reports which routes worked and which were blocked.
+pub mod pairing;
+pub mod poll;
+pub mod report;
+pub mod session;
+pub mod signal;
+pub mod transport;
+
+#[cfg(not(target_family = "wasm"))]
+#[path = "native.rs"]
+pub mod platform;
+#[cfg(target_family = "wasm")]
+#[path = "web.rs"]
+pub mod platform;
+#[cfg(target_family = "wasm")]
+pub mod wasm_api;
+
+pub mod demo;
+
+pub use session::{Hosting, IceServer, Options, PairRecord, Session, host, join, reconnect};
+
+/// An SVG QR code for an invite link.
+pub fn qr_svg(text: &str) -> anyhow::Result<String> {
+    let code = qrcode::QrCode::new(text.as_bytes())?;
+    Ok(code.render::<qrcode::render::svg::Color>().min_dimensions(200, 200).quiet_zone(true).build())
+}

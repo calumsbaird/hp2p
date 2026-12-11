@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["crates/hp2p"]
+
+[patch.crates-io]
+# Patched iroh 1.7.0: adds Endpoint::add_remote_addrs and opens custom paths learned on
+# a live connection. See vendor/README.md.
+iroh = { path = "vendor/iroh" }
+
+[profile.release]
+opt-level = "s"

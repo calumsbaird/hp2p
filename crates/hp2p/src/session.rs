@@ -1,0 +1,686 @@
+//! A session between two paired devices: start on the Worker relay, then upgrade.
+//!
+//! 1. Pair with a short code (see [`crate::pairing`]). Both sides derive the room.
+//! 2. Both sides use `<worker>/p/<room>/` as their only iroh relay. The joiner dials the
+//!    host through it, so the session is up as soon as the relay is reachable (WebSocket).
+//! 3. In the background the joiner offers WebRTC over a stream on the session. When the
+//!    data channel opens, the joiner tells iroh about the new path and QUIC multipath moves
+//!    the traffic over; streams keep going without interruption. If WebRTC fails the
+//!    session simply stays on the relay.
+//! 4. Each side posts a connection report to the Worker: routes tried and what happened.
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr,
+    endpoint::{Connection, RecvStream, SendStream, presets},
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use web_time::Instant;
+
+use crate::{
+    pairing::{self, AnyMailbox, Code, Paired, PollMailbox},
+    poll::{POLL_TRANSPORT_ID, PollRelay, poll_transport_addr},
+    platform::{self, RtcPeer},
+    report::{ConnectionReport, RouteState},
+    signal::{self, STREAM_APP, STREAM_SIGNAL, SignalMsg},
+    transport::{DataChannelTransport, WEBRTC_TRANSPORT_ID, webrtc_transport_addr},
+};
+
+pub const ALPN: &[u8] = b"hp2p/session/0";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IceServer {
+    #[serde(deserialize_with = "one_or_many")]
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum V {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match V::deserialize(d)? {
+        V::One(s) => vec![s],
+        V::Many(v) => v,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Base URL of the connection manager Worker, e.g. `https://hp2p.example.com`.
+    pub worker: String,
+    /// Try to upgrade to a WebRTC data channel.
+    pub webrtc: bool,
+    /// Native only: let iroh also try its own direct UDP paths (hole punching).
+    pub iroh_direct: bool,
+    /// How long to give WebRTC before reporting it as failed.
+    pub webrtc_timeout: Duration,
+    /// How long to wait for the relay WebSocket before falling back to HTTPS polling.
+    pub websocket_timeout: Duration,
+    /// Native only: send all Worker traffic through this HTTP proxy (`http://host:port`).
+    pub proxy: Option<String>,
+    /// This device's long-term key. Pass the same key to keep the same identity across
+    /// sessions; a fresh one is made when this is `None`.
+    pub secret_key: Option<SecretKey>,
+}
+
+impl Options {
+    pub fn new(worker: impl Into<String>) -> Self {
+        Self { worker: worker.into(), webrtc: true, iroh_direct: true, webrtc_timeout: Duration::from_secs(15), websocket_timeout: Duration::from_secs(3), proxy: None, secret_key: None }
+    }
+    fn base(&self) -> String {
+        self.worker.trim_end_matches('/').to_string()
+    }
+    fn ws_base(&self) -> String {
+        let b = self.base();
+        if let Some(r) = b.strip_prefix("https://") { format!("wss://{r}") }
+        else if let Some(r) = b.strip_prefix("http://") { format!("ws://{r}") }
+        else { b }
+    }
+}
+
+const IS_BROWSER: bool = cfg!(target_family = "wasm");
+
+/// Host side, after the code is known and before the other side has typed it.
+pub struct Hosting {
+    pub code: Code,
+    mailbox: AnyMailbox,
+    sk: SecretKey,
+    opts: Options,
+}
+
+/// The pairing mailbox: WebSocket first, HTTPS polling if that doesn't open in time.
+async fn open_mailbox(opts: &Options, nameplate: u32) -> Result<AnyMailbox> {
+    let url = format!("{}/pair/{nameplate}", opts.ws_base());
+    let ws = platform::mailbox_connect(&url);
+    match n0_future_timeout(opts.websocket_timeout, ws).await {
+        Some(Ok(m)) => return Ok(AnyMailbox::WebSocket(m)),
+        Some(Err(e)) => tracing::info!("pairing mailbox WebSocket failed, polling instead: {e:#}"),
+        None => tracing::info!("pairing mailbox WebSocket timed out, polling instead"),
+    }
+    Ok(AnyMailbox::Polling(PollMailbox::join(&format!("{}/pair/{nameplate}", opts.base())).await?))
+}
+
+/// Reserve a code on the Worker. Show `code` to the user, then call [`Hosting::wait`].
+pub async fn host(opts: Options) -> Result<Hosting> {
+    let v = platform::http_post_json(&format!("{}/pair/allocate", opts.base()), &serde_json::json!({})).await?;
+    let n: u32 = v["nameplate"].as_str().ok_or_else(|| anyhow!("no nameplate"))?.parse()?;
+    let code = Code::random(n);
+    let mailbox = open_mailbox(&opts, n).await?;
+    let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
+    Ok(Hosting { code, mailbox, sk, opts })
+}
+
+impl Hosting {
+    pub async fn wait(mut self) -> Result<Session> {
+        let paired = pairing::run(&mut self.mailbox, &self.code, true, self.sk.public(), IS_BROWSER).await?;
+        drop(self.mailbox);
+        Session::establish(self.opts, self.sk, paired).await
+    }
+}
+
+/// Join with a code the other side shows.
+pub async fn join(opts: Options, code: &str) -> Result<Session> {
+    let code = Code::parse(code)?;
+    let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
+    let mut mb = open_mailbox(&opts, code.nameplate).await?;
+    let paired = pairing::run(&mut mb, &code, false, sk.public(), IS_BROWSER).await?;
+    drop(mb);
+    Session::establish(opts, sk, paired).await
+}
+
+/// A pairing to keep: enough to reconnect later with no code. Both sides pin each other's
+/// key, and the room id came from the pairing secret, so the Worker can't join or swap in
+/// another device. It holds this device's secret key: store it like a password.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairRecord {
+    /// Connection manager the pair uses.
+    pub worker: String,
+    /// Room id (hex) derived at pairing.
+    pub room: String,
+    /// This device's secret key (hex).
+    pub secret_key: String,
+    /// The other device's endpoint id (hex), pinned at pairing.
+    pub peer: String,
+    pub peer_is_browser: bool,
+    /// "host" listens for the other side, "join" dials it.
+    pub role: String,
+    /// Unix seconds when the pair was made.
+    pub paired_at: u64,
+}
+
+impl PairRecord {
+    fn paired(&self) -> Result<Paired> {
+        let role = match self.role.as_str() {
+            "host" => "host",
+            "join" => "join",
+            r => bail!("unknown role {r}"),
+        };
+        Ok(Paired { room: self.room.clone(), peer: self.peer.parse()?, role, peer_is_browser: self.peer_is_browser })
+    }
+    fn secret(&self) -> Result<SecretKey> {
+        let b: [u8; 32] = data_encoding::HEXLOWER
+            .decode(self.secret_key.as_bytes())?
+            .try_into()
+            .map_err(|_| anyhow!("bad secret key"))?;
+        Ok(SecretKey::from_bytes(&b))
+    }
+}
+
+/// Reconnect to a device paired earlier, with no code. The side that hosted the pairing
+/// waits; the side that joined dials. Only the pinned peer is accepted.
+pub async fn reconnect(mut opts: Options, record: &PairRecord) -> Result<Session> {
+    if opts.worker.is_empty() {
+        opts.worker = record.worker.clone();
+    }
+    let sk = record.secret()?;
+    let mut s = Session::establish(opts, sk, record.paired()?).await?;
+    s.saved = true;
+    Ok(s)
+}
+
+/// A live session.
+pub struct Session {
+    pub endpoint: Endpoint,
+    pub conn: Connection,
+    pub peer: EndpointId,
+    pub room_url: RelayUrl,
+    pub role: &'static str,
+    /// True when this session came from a saved pairing rather than a code.
+    pub saved: bool,
+    record: PairRecord,
+    report: Arc<Mutex<ConnectionReport>>,
+    app_streams: tokio::sync::Mutex<mpsc::Receiver<(SendStream, RecvStream)>>,
+    events: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
+}
+
+#[derive(Clone)]
+struct Ctx {
+    opts: Options,
+    endpoint: Endpoint,
+    conn: Connection,
+    sk: SecretKey,
+    peer: EndpointId,
+    room_url: RelayUrl,
+    transport: DataChannelTransport,
+    report: Arc<Mutex<ConnectionReport>>,
+    events: mpsc::UnboundedSender<String>,
+    started: Instant,
+}
+
+impl Ctx {
+    fn event(&self, s: impl Into<String>) {
+        let s = s.into();
+        tracing::info!("{s}");
+        let _ = self.events.send(s);
+    }
+}
+
+/// The room's relay, without QUIC address discovery: the Worker speaks the relay protocol
+/// over HTTPS only, and a QAD probe would just time out and hold up the first connection.
+fn relay_map(url: &RelayUrl) -> iroh::RelayMap {
+    let mut cfg = iroh::RelayConfig::from(url.clone());
+    cfg.quic = None;
+    iroh::RelayMap::from(cfg)
+}
+
+async fn n0_future_timeout<F: std::future::Future>(d: Duration, f: F) -> Option<F::Output> {
+    use futures::future::{Either, select};
+    let f = std::pin::pin!(f);
+    let t = std::pin::pin!(platform::sleep(d));
+    match select(f, t).await {
+        Either::Left((v, _)) => Some(v),
+        Either::Right(_) => None,
+    }
+}
+
+fn route_of(addr: &TransportAddr) -> String {
+    match addr {
+        TransportAddr::Relay(_) => "relay-websocket".into(),
+        TransportAddr::Ip(_) => "iroh-direct-udp".into(),
+        TransportAddr::Custom(c) if c.id() == WEBRTC_TRANSPORT_ID => "webrtc".into(),
+        TransportAddr::Custom(c) if c.id() == POLL_TRANSPORT_ID => "relay-polling".into(),
+        TransportAddr::Custom(c) => format!("custom-{:x}", c.id()),
+        _ => "other".into(),
+    }
+}
+
+impl Session {
+    async fn establish(opts: Options, sk: SecretKey, paired: Paired) -> Result<Session> {
+        let room_url: RelayUrl = format!("{}/p/{}/", opts.base(), paired.room).parse()?;
+        let record = PairRecord {
+            worker: opts.base(),
+            room: paired.room.clone(),
+            secret_key: data_encoding::HEXLOWER.encode(&sk.to_bytes()),
+            peer: paired.peer.to_string(),
+            peer_is_browser: paired.peer_is_browser,
+            role: paired.role.to_string(),
+            paired_at: web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        let me = sk.public();
+        let transport = DataChannelTransport::new(me);
+        let poll = PollRelay::new(me);
+        #[allow(unused_mut)]
+        let mut b = Endpoint::builder(presets::Minimal)
+            .secret_key(sk.clone())
+            .relay_mode(RelayMode::Custom(relay_map(&room_url)))
+            .add_custom_transport(Arc::new(transport.clone()))
+            .add_custom_transport(Arc::new(poll.clone()))
+            .alpns(vec![ALPN.to_vec()]);
+        #[cfg(not(target_family = "wasm"))]
+        if !opts.iroh_direct {
+            b = b.clear_ip_transports();
+        }
+        // An explicit HTTP proxy for everything that goes to the Worker.
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(p) = &opts.proxy {
+            b = b.proxy_url(p.parse()?);
+            platform::set_proxy(p);
+        }
+        let endpoint = b.bind().await.context("binding endpoint")?;
+
+        let mut report = ConnectionReport {
+            pairing: match (IS_BROWSER, paired.peer_is_browser) {
+                (false, false) => "b2b",
+                (true, true) => "w2w",
+                _ => "b2w",
+            }
+            .into(),
+            side: if IS_BROWSER { "browser" } else { "binary" }.into(),
+            role: paired.role.into(),
+            started_on: "relay-websocket".into(),
+            selected: "none".into(),
+            ..Default::default()
+        };
+
+        let started = Instant::now();
+        // The relay WebSocket normally comes up in a few ms. If it doesn't, the network is
+        // probably breaking WebSockets (a strict proxy): fall back to HTTPS long-polling.
+        let ws_ok = n0_future_timeout(opts.websocket_timeout, endpoint.online()).await.is_some();
+        let mut polling = false;
+        if ws_ok {
+            report.set("relay-websocket", RouteState::Ok, None, None);
+        } else {
+            report.set(
+                "relay-websocket",
+                RouteState::Blocked,
+                Some(format!("no WebSocket to the Worker within {} ms", opts.websocket_timeout.as_millis())),
+                None,
+            );
+            match poll.start(&room_url, &sk).await {
+                Ok(()) => {
+                    polling = true;
+                    report.started_on = "relay-polling".into();
+                    report.set("relay-polling", RouteState::Ok, None, None);
+                }
+                Err(e) => {
+                    report.set("relay-polling", RouteState::Failed, Some(format!("{e:#}")), None);
+                    bail!("couldn't reach the Worker by WebSocket or HTTPS polling: {e:#}");
+                }
+            }
+        }
+        if !polling {
+            report.set("relay-polling", RouteState::Skipped, Some("WebSocket worked".into()), None);
+        }
+        let conn = if paired.role == "join" {
+            let via = if polling { poll_transport_addr(paired.peer) } else { TransportAddr::Relay(room_url.clone()) };
+            let addr = EndpointAddr::from_parts(paired.peer, [via]);
+            endpoint.connect(addr, ALPN).await.context("connecting through the relay")?
+        } else {
+            loop {
+                let inc = endpoint.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
+                let c = match inc.await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!("incoming failed: {e}");
+                        continue;
+                    }
+                };
+                if c.remote_id() == paired.peer {
+                    break c;
+                }
+                // Only the device we paired with may connect.
+                c.close(1u32.into(), b"not paired");
+            }
+        };
+        let first_byte = started.elapsed().as_secs_f64() * 1000.0;
+        report.first_byte_ms = Some(first_byte);
+
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (app_tx, app_rx) = mpsc::channel(16);
+        let ctx = Ctx {
+            opts: opts.clone(),
+            endpoint: endpoint.clone(),
+            conn: conn.clone(),
+            sk,
+            peer: paired.peer,
+            room_url: room_url.clone(),
+            transport,
+            report: Arc::new(Mutex::new(report)),
+            events: ev_tx,
+            started,
+        };
+        ctx.event(format!(
+            "connected through the relay ({}) in {first_byte:.0} ms",
+            if polling { "HTTPS polling" } else { "WebSocket" }
+        ));
+
+        // Accept loop: signal streams and app streams.
+        {
+            let ctx = ctx.clone();
+            platform::spawn(async move {
+                loop {
+                    let Ok((send, mut recv)) = ctx.conn.accept_bi().await else { break };
+                    let mut tag = [0u8; 1];
+                    if recv.read_exact(&mut tag).await.is_err() {
+                        continue;
+                    }
+                    match tag[0] {
+                        STREAM_SIGNAL => {
+                            let ctx = ctx.clone();
+                            platform::spawn(async move {
+                                if let Err(e) = answer_webrtc(&ctx, send, recv).await {
+                                    ctx.event(format!("webrtc: {e:#}"));
+                                }
+                            });
+                        }
+                        STREAM_APP => {
+                            if app_tx.send((send, recv)).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+        // Path watcher: record the route in use, and when the upgrade happened.
+        {
+            let ctx = ctx.clone();
+            platform::spawn(async move { watch_paths(ctx).await });
+        }
+        // The joiner drives the WebRTC upgrade.
+        if paired.role == "join" && opts.webrtc {
+            let ctx = ctx.clone();
+            platform::spawn(async move {
+                if let Err(e) = offer_webrtc(&ctx).await {
+                    ctx.event(format!("webrtc: {e:#}"));
+                }
+            });
+        } else if !opts.webrtc {
+            ctx.report.lock().unwrap().set("webrtc", RouteState::Skipped, Some("disabled".into()), None);
+        }
+        // Report once things have settled.
+        {
+            let ctx = ctx.clone();
+            platform::spawn(async move {
+                platform::sleep(ctx.opts.webrtc_timeout + Duration::from_secs(3)).await;
+                let r = ctx.report.lock().unwrap().clone();
+                ctx.event(r.pretty());
+                let url = format!("{}report", ctx.room_url);
+                if let Err(e) = platform::http_post_json(&url, &serde_json::to_value(&r).unwrap()).await {
+                    ctx.event(format!("couldn't send the connection report: {e:#}"));
+                }
+            });
+        }
+
+        Ok(Session {
+            endpoint,
+            conn,
+            peer: paired.peer,
+            room_url,
+            role: paired.role,
+            saved: false,
+            record,
+            report: ctx.report.clone(),
+            app_streams: tokio::sync::Mutex::new(app_rx),
+            events: tokio::sync::Mutex::new(ev_rx),
+        })
+    }
+
+    /// The pairing to save, so the two devices can reconnect later without a code.
+    pub fn pair_record(&self) -> PairRecord {
+        self.record.clone()
+    }
+
+    /// Open an application stream to the peer.
+    pub async fn open(&self) -> Result<(SendStream, RecvStream)> {
+        let (mut s, r) = self.conn.open_bi().await?;
+        s.write_all(&[STREAM_APP]).await?;
+        Ok((s, r))
+    }
+
+    /// Accept the next application stream from the peer.
+    pub async fn accept(&self) -> Option<(SendStream, RecvStream)> {
+        self.app_streams.lock().await.recv().await
+    }
+
+    /// Next human-readable event (connected, upgraded, path changes, the report).
+    pub async fn next_event(&self) -> Option<String> {
+        self.events.lock().await.recv().await
+    }
+
+    pub fn report(&self) -> ConnectionReport {
+        self.report.lock().unwrap().clone()
+    }
+
+    /// The route carrying the session right now, and its RTT.
+    pub fn current_route(&self) -> (String, Option<Duration>) {
+        for p in self.conn.paths().iter() {
+            if p.is_selected() {
+                return (route_of(&p.remote_addr()), Some(p.rtt()));
+            }
+        }
+        ("none".into(), None)
+    }
+}
+
+async fn watch_paths(ctx: Ctx) {
+    let mut last = String::new();
+    loop {
+        if ctx.conn.close_reason().is_some() {
+            break;
+        }
+        let mut sel = None;
+        for p in ctx.conn.paths().iter() {
+            if p.is_selected() {
+                sel = Some((route_of(&p.remote_addr()), Some(p.rtt())));
+            }
+        }
+        if let Some((route, rtt)) = sel {
+            if route != last {
+                let ms = ctx.started.elapsed().as_secs_f64() * 1000.0;
+                let rtt_ms = rtt.map(|r| r.as_secs_f64() * 1000.0);
+                ctx.event(format!("session now on {route} (rtt {:.1} ms) at t+{ms:.0} ms", rtt_ms.unwrap_or(0.0)));
+                let mut r = ctx.report.lock().unwrap();
+                if !last.is_empty() {
+                    let prev = last.clone();
+                    if let Some(e) = r.routes.iter_mut().find(|x| x.route == prev) {
+                        e.state = RouteState::Ok;
+                    }
+                }
+                if !route.starts_with("relay-") && r.upgrade_ms.is_none() {
+                    r.upgrade_ms = Some(ms);
+                }
+                r.selected = route.clone();
+                let detail = r.routes.iter().find(|x| x.route == route).and_then(|x| x.reason.clone());
+                r.set(&route, RouteState::Selected, detail, rtt_ms);
+                last = route;
+            }
+        }
+        platform::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn fetch_ice(ctx: &Ctx) -> Result<(Vec<IceServer>, String)> {
+    let ts = (web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH)?.as_secs()).to_string();
+    let msg = format!("hp2p-ice:{}:{ts}", ctx.room_url);
+    let sig = ctx.sk.sign(msg.as_bytes());
+    let url = format!(
+        "{}ice?id={}&ts={ts}&sig={}",
+        ctx.room_url,
+        hex::encode(ctx.sk.public().as_bytes()),
+        hex::encode(sig.to_bytes())
+    );
+    let v = platform::http_get_json(&url).await?;
+    let servers: Vec<IceServer> = serde_json::from_value(v["iceServers"].clone())?;
+    Ok((servers, v["turn"].as_str().unwrap_or("none").to_string()))
+}
+
+async fn ice_or_default(ctx: &Ctx) -> (Vec<IceServer>, String) {
+    match fetch_ice(ctx).await {
+        Ok(x) => x,
+        Err(e) => {
+            ctx.event(format!("couldn't get ICE servers, trying with host candidates only: {e:#}"));
+            (vec![], "unavailable".into())
+        }
+    }
+}
+
+async fn offer_webrtc(ctx: &Ctx) -> Result<()> {
+    let (ice, turn) = ice_or_default(ctx).await;
+    let mut pc = RtcPeer::new(&ice).await?;
+    let offer = pc.offer().await?;
+    let (mut send, mut recv) = ctx.conn.open_bi().await?;
+    send.write_all(&[STREAM_SIGNAL]).await?;
+    send.write_all(&signal::encode(&SignalMsg::Offer { sdp: offer.clone() })).await?;
+    let answer = match signal::read(&mut recv).await? {
+        SignalMsg::Answer { sdp } => sdp,
+        SignalMsg::Unavailable { reason } => {
+            note_webrtc(ctx, &ice, &turn, &offer, "", Err(anyhow!("peer: {reason}")), None);
+            return Ok(());
+        }
+        _ => bail!("unexpected signal message"),
+    };
+    pc.accept_answer(answer.clone()).await?;
+    let res = pc.run_channel(ctx.transport.clone(), ctx.peer, ctx.opts.webrtc_timeout).await;
+    let pair = if res.is_ok() { pc.selected_pair().await } else { None };
+    let ok = res.is_ok();
+    note_webrtc(ctx, &ice, &turn, &offer, &answer, res, pair);
+    if ok {
+        // Tell iroh about the new path; QUIC multipath validates and moves over to it.
+        let added = ctx
+            .endpoint
+            .add_remote_addrs(EndpointAddr::from_parts(ctx.peer, [webrtc_transport_addr(ctx.peer)]))
+            .await;
+        ctx.event(format!("webrtc data channel open; path added: {added}"));
+    }
+    std::mem::forget(pc); // keep the peer connection alive for the session's lifetime
+    Ok(())
+}
+
+async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+    let offer = match signal::read(&mut recv).await? {
+        SignalMsg::Offer { sdp } => sdp,
+        _ => bail!("expected an offer"),
+    };
+    if !ctx.opts.webrtc {
+        send.write_all(&signal::encode(&SignalMsg::Unavailable { reason: "disabled".into() })).await?;
+        return Ok(());
+    }
+    let (ice, turn) = ice_or_default(ctx).await;
+    let mut pc = match RtcPeer::new(&ice).await {
+        Ok(pc) => pc,
+        Err(e) => {
+            send.write_all(&signal::encode(&SignalMsg::Unavailable { reason: format!("{e}") })).await?;
+            return Err(e);
+        }
+    };
+    let answer = pc.answer(offer.clone()).await?;
+    send.write_all(&signal::encode(&SignalMsg::Answer { sdp: answer.clone() })).await?;
+    let _ = send.finish();
+    let res = pc.run_channel(ctx.transport.clone(), ctx.peer, ctx.opts.webrtc_timeout).await;
+    let pair = if res.is_ok() { pc.selected_pair().await } else { None };
+    if res.is_ok() {
+        ctx.event("webrtc data channel open");
+    }
+    note_webrtc(ctx, &ice, &turn, &answer, &offer, res, pair);
+    std::mem::forget(pc);
+    Ok(())
+}
+
+/// Turn what ICE gathered and what happened into report rows.
+fn note_webrtc(
+    ctx: &Ctx,
+    ice: &[IceServer],
+    turn: &str,
+    local_sdp: &str,
+    remote_sdp: &str,
+    res: Result<()>,
+    pair: Option<(String, String)>,
+) {
+    let local = signal::candidate_types(local_sdp);
+    let remote = signal::candidate_types(remote_sdp);
+    let has = |v: &[(String, String)], t: &str| v.iter().any(|(ty, _)| ty == t);
+    let stun_configured = ice.iter().any(|s| s.urls.iter().any(|u| u.starts_with("stun:")));
+    let turn_configured = ice.iter().any(|s| s.urls.iter().any(|u| u.starts_with("turn:") || u.starts_with("turns:")));
+    let mut r = ctx.report.lock().unwrap();
+
+    // STUN: did we learn our public address?
+    if !stun_configured {
+        r.set("stun", RouteState::Skipped, Some("no STUN server configured".into()), None);
+    } else if has(&local, "srflx") {
+        r.set("stun", RouteState::Ok, None, None);
+    } else {
+        r.set("stun", RouteState::Blocked, Some("no reflexive address: UDP to STUN blocked".into()), None);
+    }
+    // TURN: did we get a relay candidate?
+    if !turn_configured {
+        r.set("webrtc-turn", RouteState::Skipped, Some(format!("no TURN credentials ({turn})")), None);
+    } else if has(&local, "relay") {
+        r.set("webrtc-turn", RouteState::Ok, None, None);
+    } else {
+        r.set("webrtc-turn", RouteState::Blocked, Some("TURN server unreachable".into()), None);
+    }
+    match res {
+        Ok(()) => {
+            let (lt, rt) = pair.clone().unwrap_or_default();
+            let via_turn = lt == "relay" || rt == "relay";
+            let detail = pair.as_ref().map(|_| format!("{lt} to {rt} candidates"));
+            if via_turn {
+                r.set("webrtc-turn", RouteState::Ok, detail.clone(), None);
+                r.set(
+                    "webrtc-direct",
+                    RouteState::Blocked,
+                    Some("no direct pair worked; TURN carried it".into()),
+                    None,
+                );
+            } else {
+                r.set("webrtc-direct", RouteState::Ok, detail.clone(), None);
+            }
+            // The route iroh sees is just "webrtc"; this row says which kind.
+            r.set("webrtc", RouteState::Ok, detail, None);
+        }
+        Err(e) => {
+            let why = if local.is_empty() {
+                "no ICE candidates gathered".to_string()
+            } else if remote.is_empty() {
+                "peer gathered no ICE candidates".to_string()
+            } else {
+                format!("{e}")
+            };
+            r.set("webrtc", RouteState::Failed, Some(why.clone()), None);
+            r.set("webrtc-direct", RouteState::Failed, Some(why), None);
+        }
+    }
+    drop(r);
+    ctx.event(format!(
+        "webrtc candidates: local [{}], remote [{}]",
+        local.iter().map(|(t, p)| format!("{t}/{p}")).collect::<Vec<_>>().join(" "),
+        remote.iter().map(|(t, p)| format!("{t}/{p}")).collect::<Vec<_>>().join(" ")
+    ));
+}

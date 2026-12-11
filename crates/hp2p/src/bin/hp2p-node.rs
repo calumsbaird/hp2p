@@ -1,0 +1,169 @@
+//! hp2p-node: the binary side of HP2P, for demos and tests.
+//!
+//!   hp2p-node host [--save FILE]
+//!       Prints a code and an invite link, waits for the other side, then answers pings
+//!       and chat. Lines typed on stdin are sent as chat.
+//!   hp2p-node join CODE [--save FILE] [--secs N]
+//!       Joins, then pings every 250 ms for N seconds (0 = forever) and prints the route.
+//!   hp2p-node connect FILE [--secs N]
+//!       Reconnects to a device paired earlier (a file written by --save), with no code.
+//!
+//! Common options: --worker URL (default http://127.0.0.1:8787), --no-webrtc,
+//! --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS.
+use std::{sync::Arc, time::Duration};
+
+use anyhow::{Context, Result, bail};
+use hp2p::{
+    Options, PairRecord, Session,
+    demo::{self, ChatOut, Incoming, Pinger},
+};
+use tokio::io::AsyncBufReadExt;
+
+fn arg_value(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn save(path: &Option<String>, s: &Session) -> Result<()> {
+    if let Some(p) = path {
+        let json = serde_json::to_string_pretty(&s.pair_record())?;
+        std::fs::write(p, json).with_context(|| format!("writing {p}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+        }
+        println!("SAVED {p} (reconnect later with: hp2p-node connect {p})");
+    }
+    Ok(())
+}
+
+/// Print events, answer pings, print chat, and send stdin lines as chat.
+fn serve(s: Arc<Session>) {
+    let ev = s.clone();
+    tokio::spawn(async move {
+        while let Some(e) = ev.next_event().await {
+            println!("[{}] {e}", ev.role);
+        }
+    });
+    let acc = s.clone();
+    tokio::spawn(async move {
+        while let Some((send, recv)) = acc.accept().await {
+            tokio::spawn(async move {
+                match demo::classify(send, recv).await {
+                    Ok(Incoming::Ping(send, recv)) => demo::echo(send, recv).await,
+                    Ok(Incoming::Chat(mut recv)) => {
+                        while let Some(m) = demo::read_chat(&mut recv).await {
+                            println!("CHAT {m}");
+                        }
+                    }
+                    Err(e) => eprintln!("stream: {e:#}"),
+                }
+            });
+        }
+    });
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        let mut out: Option<ChatOut> = None;
+        while let Ok(Some(line)) = lines.next_line().await {
+            if out.is_none() {
+                out = ChatOut::open(&s).await.ok();
+            }
+            if let Some(o) = out.as_mut() {
+                if o.send(&line).await.is_err() {
+                    out = None;
+                }
+            }
+        }
+    });
+}
+
+async fn ping_loop(s: &Session, secs: u64) -> Result<()> {
+    let mut p = Pinger::open(s).await?;
+    let start = std::time::Instant::now();
+    while secs == 0 || start.elapsed() < Duration::from_secs(secs) {
+        let rtt = p.ping().await?;
+        let i = p.count() - 1;
+        if i % 8 == 0 {
+            let (route, path_rtt) = s.current_route();
+            println!(
+                "[join] ping {i}: {:.1} ms round trip, route {route}, path rtt {:?}",
+                rtt.as_secs_f64() * 1000.0,
+                path_rtt
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    println!("RESULT pings={} route={} report={}", p.count(), s.current_route().0, serde_json::to_string(&s.report())?);
+    Ok(())
+}
+
+async fn run_session(s: Session, secs: u64) -> Result<()> {
+    let s = Arc::new(s);
+    serve(s.clone());
+    if s.role == "join" {
+        ping_loop(&s, secs).await
+    } else {
+        // The host stays up until the other side closes.
+        let _ = s.conn.closed().await;
+        println!("CLOSED");
+        Ok(())
+    }
+}
+
+fn main() {
+    // Exit straight away when done: the stdin reader would otherwise keep the runtime up.
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let code = match rt.block_on(run()) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn run() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .with_writer(std::io::stderr)
+        .init();
+    let args: Vec<String> = std::env::args().collect();
+    let mut opts = Options::new(arg_value(&args, "--worker").unwrap_or("http://127.0.0.1:8787".into()));
+    opts.webrtc = !args.iter().any(|a| a == "--no-webrtc");
+    opts.iroh_direct = !args.iter().any(|a| a == "--no-iroh-direct");
+    opts.proxy = arg_value(&args, "--proxy");
+    if let Some(t) = arg_value(&args, "--webrtc-timeout") {
+        opts.webrtc_timeout = Duration::from_secs(t.parse()?);
+    }
+    let save_to = arg_value(&args, "--save");
+    let secs: u64 = arg_value(&args, "--secs").unwrap_or("25".into()).parse()?;
+    match args.get(1).map(String::as_str) {
+        Some("host") => {
+            let base = opts.worker.trim_end_matches('/').to_string();
+            let h = hp2p::host(opts).await?;
+            println!("CODE {}", h.code);
+            println!("LINK {base}/#{}", h.code);
+            let s = h.wait().await?;
+            save(&save_to, &s)?;
+            run_session(s, secs).await
+        }
+        Some("join") => {
+            let Some(code) = args.get(2) else { bail!("usage: hp2p-node join CODE") };
+            let s = hp2p::join(opts, code).await?;
+            save(&save_to, &s)?;
+            run_session(s, secs).await
+        }
+        Some("connect") => {
+            let Some(path) = args.get(2) else { bail!("usage: hp2p-node connect FILE") };
+            let rec: PairRecord = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+            if arg_value(&args, "--worker").is_none() {
+                opts.worker = rec.worker.clone();
+            }
+            println!("RECONNECTING as {} to {}", rec.role, &rec.peer[..8]);
+            let s = hp2p::reconnect(opts, &rec).await?;
+            run_session(s, secs).await
+        }
+        _ => bail!("usage: hp2p-node host|join CODE|connect FILE  (see the source for options)"),
+    }
+}

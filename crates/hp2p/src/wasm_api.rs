@@ -1,0 +1,169 @@
+//! JavaScript API for the browser (and Node, for tests). Everything is in Rust; the page
+//! only calls these functions and stores the pairing it gets back.
+//!
+//! ```js
+//! import init, { host, join, reconnect } from "./pkg/hp2p.js";
+//! await init();
+//! const s = await join(location.origin, "42-maple-otter", (e) => log(e));
+//! s.serve((msg) => log("peer: " + msg)); // answer pings, receive chat
+//! await s.ping();                       // ms, over one long-lived stream
+//! await s.chat("hello");
+//! s.route();                            // "relay-websocket" | "webrtc" | ...
+//! localStorage.pair = s.pair_record();  // reconnect later: reconnect("", localStorage.pair, ...)
+//! ```
+use std::{cell::RefCell, rc::Rc};
+
+use js_sys::Function;
+use wasm_bindgen::prelude::*;
+
+use crate::{
+    Options, PairRecord, Session,
+    demo::{self, ChatOut, Incoming, Pinger},
+};
+
+#[wasm_bindgen(start)]
+pub fn start() {
+    console_error_panic_hook::set_once();
+}
+
+fn err(e: anyhow::Error) -> JsError {
+    JsError::new(&format!("{e:#}"))
+}
+
+#[wasm_bindgen]
+pub struct Hp2pSession {
+    s: Rc<Session>,
+    pinger: Rc<tokio::sync::Mutex<Option<Pinger>>>,
+    chat: Rc<tokio::sync::Mutex<Option<ChatOut>>>,
+    serving: RefCell<bool>,
+}
+
+fn wrap(s: Session, on_event: Function) -> Hp2pSession {
+    let s = Rc::new(s);
+    let ev = s.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        while let Some(e) = ev.next_event().await {
+            let _ = on_event.call1(&JsValue::NULL, &e.into());
+        }
+    });
+    Hp2pSession { s, pinger: Default::default(), chat: Default::default(), serving: RefCell::new(false) }
+}
+
+fn opts(worker: String, webrtc: Option<bool>) -> Options {
+    let mut o = Options::new(worker);
+    o.webrtc = webrtc.unwrap_or(true);
+    o
+}
+
+/// Join with the code the other side shows (`42-maple-otter`).
+#[wasm_bindgen]
+pub async fn join(worker: String, code: String, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
+    let s = crate::join(opts(worker, webrtc), &code).await.map_err(err)?;
+    Ok(wrap(s, on_event))
+}
+
+/// Host: `on_code` gets the code to show, then this resolves when the other side joins.
+#[wasm_bindgen]
+pub async fn host(worker: String, on_code: Function, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
+    let h = crate::host(opts(worker, webrtc)).await.map_err(err)?;
+    let _ = on_code.call1(&JsValue::NULL, &h.code.to_string().into());
+    let s = h.wait().await.map_err(err)?;
+    Ok(wrap(s, on_event))
+}
+
+/// Reconnect to a device paired earlier, using the JSON from `pair_record()`. An empty
+/// `worker` uses the one saved in the record.
+#[wasm_bindgen]
+pub async fn reconnect(worker: String, record_json: String, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
+    let rec: PairRecord = serde_json::from_str(&record_json).map_err(|e| JsError::new(&e.to_string()))?;
+    let s = crate::reconnect(opts(worker, webrtc), &rec).await.map_err(err)?;
+    Ok(wrap(s, on_event))
+}
+
+#[wasm_bindgen]
+impl Hp2pSession {
+    /// Answer the other side's pings and pass its chat messages to `on_chat`.
+    pub fn serve(&self, on_chat: Function) {
+        if self.serving.replace(true) {
+            return;
+        }
+        let s = self.s.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            while let Some((send, recv)) = s.accept().await {
+                let on_chat = on_chat.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    match demo::classify(send, recv).await {
+                        Ok(Incoming::Ping(send, recv)) => demo::echo(send, recv).await,
+                        Ok(Incoming::Chat(mut recv)) => {
+                            while let Some(m) = demo::read_chat(&mut recv).await {
+                                let _ = on_chat.call1(&JsValue::NULL, &m.into());
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                });
+            }
+        });
+    }
+
+    /// Round trip to the other side in milliseconds, over one long-lived stream.
+    pub async fn ping(&self) -> Result<f64, JsError> {
+        let mut g = self.pinger.lock().await;
+        if g.is_none() {
+            *g = Some(Pinger::open(&self.s).await.map_err(err)?);
+        }
+        let d = g.as_mut().unwrap().ping().await.map_err(err)?;
+        Ok(d.as_secs_f64() * 1000.0)
+    }
+
+    /// Send a chat message.
+    pub async fn chat(&self, text: String) -> Result<(), JsError> {
+        let mut g = self.chat.lock().await;
+        if g.is_none() {
+            *g = Some(ChatOut::open(&self.s).await.map_err(err)?);
+        }
+        g.as_mut().unwrap().send(&text).await.map_err(err)
+    }
+
+    /// The route carrying the session now.
+    pub fn route(&self) -> String {
+        self.s.current_route().0
+    }
+
+    /// RTT of the route in use, in milliseconds.
+    pub fn route_rtt_ms(&self) -> Option<f64> {
+        self.s.current_route().1.map(|d| d.as_secs_f64() * 1000.0)
+    }
+
+    /// "host" or "join".
+    pub fn role(&self) -> String {
+        self.s.role.to_string()
+    }
+
+    /// The other device's endpoint id.
+    pub fn peer(&self) -> String {
+        self.s.peer.to_string()
+    }
+
+    /// The connection report as JSON.
+    pub fn report_json(&self) -> String {
+        serde_json::to_string(&self.s.report()).unwrap_or_default()
+    }
+
+    /// The pairing as JSON, to keep (for example in localStorage) and pass to
+    /// `reconnect` later. It holds this device's secret key.
+    pub fn pair_record(&self) -> String {
+        serde_json::to_string(&self.s.pair_record()).unwrap_or_default()
+    }
+
+    pub async fn close(&self) {
+        self.s.conn.close(0u32.into(), b"bye");
+        self.s.endpoint.close().await;
+    }
+}
+
+/// An SVG QR code for `text` (an invite link), so a phone can scan it.
+#[wasm_bindgen]
+pub fn qr_svg(text: String) -> Result<String, JsError> {
+    crate::qr_svg(&text).map_err(err)
+}
