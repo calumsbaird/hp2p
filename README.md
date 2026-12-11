@@ -70,4 +70,4 @@ See [INTENT.md](INTENT.md).
 
 ## Licence
 
-Not chosen yet. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The vendored iroh in `vendor/iroh` keeps its own licence (MIT OR Apache-2.0); see [vendor/README.md](vendor/README.md).
