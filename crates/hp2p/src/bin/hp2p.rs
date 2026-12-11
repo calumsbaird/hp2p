@@ -1024,7 +1024,10 @@ async fn run(args: Vec<String>) -> Result<()> {
     let pos = positional(&args);
     match cmd {
         "-h" | "--help" | "help" => println!("{USAGE}"),
-        "-V" | "--version" => println!("hp2p {}", env!("CARGO_PKG_VERSION")),
+        "-V" | "--version" => match option_env!("HP2P_COMMIT") {
+            Some(c) => println!("hp2p {} ({c})", env!("CARGO_PKG_VERSION")),
+            None => println!("hp2p {}", env!("CARGO_PKG_VERSION")),
+        },
         "up" => {
             let worker = opt(&args, "--worker");
             if flag(&args, "--foreground") {

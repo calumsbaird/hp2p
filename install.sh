@@ -1,11 +1,13 @@
 #!/bin/sh
-# Installs the latest hp2p release for Linux (x86_64 or aarch64).
-#   curl -fsSL https://raw.githubusercontent.com/calumsbaird/hp2p/main/install.sh | sh
-# Set HP2P_INSTALL_DIR to choose where it goes (default ~/.local/bin),
-# and HP2P_VERSION to pick a release tag such as v0.1.0 (default: latest).
+# Installs the latest hp2p build for Linux (x86_64 or aarch64).
+#   curl -fsSL https://get.csbaird.com/hp2p/install.sh | sh
+# Set HP2P_INSTALL_DIR to choose where it goes (default ~/.local/bin), and HP2P_VERSION to pick
+# the build of one commit by its first 12 characters (default: the latest). HP2P_DIST sets where
+# builds are downloaded from.
 set -eu
 
 repo="calumsbaird/hp2p"
+dist="${HP2P_DIST:-https://get.csbaird.com/hp2p}"
 dir="${HP2P_INSTALL_DIR:-$HOME/.local/bin}"
 
 [ "$(uname -s)" = "Linux" ] || { echo "hp2p: only Linux binaries are published; build from source elsewhere" >&2; exit 1; }
@@ -16,11 +18,7 @@ case "$(uname -m)" in
 esac
 
 name="hp2p-$arch-linux.tar.gz"
-if [ -n "${HP2P_VERSION:-}" ]; then
-  base="https://github.com/$repo/releases/download/$HP2P_VERSION"
-else
-  base="https://github.com/$repo/releases/latest/download"
-fi
+base="$dist/${HP2P_VERSION:-latest}"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
