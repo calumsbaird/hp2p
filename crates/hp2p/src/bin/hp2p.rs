@@ -926,6 +926,10 @@ fn print_status(v: &Value) {
             let sel = r.get("selected").and_then(|v| v.as_str()).unwrap_or("?");
             let up = r.get("upgrade_ms").and_then(|v| v.as_f64()).map(|m| format!(" after {m:.0} ms")).unwrap_or_default();
             println!("  started on {started}, moved to {sel}{up}");
+            if let Some(kx) = r.get("key_exchange").and_then(|v| v.as_str()) {
+                let pq = if kx.contains("MLKEM") { " (post-quantum hybrid)" } else { " (classical)" };
+                println!("  key exchange {kx}{pq}");
+            }
             for route in r.get("routes").and_then(|v| v.as_array()).into_iter().flatten() {
                 let why = route["reason"].as_str().map(|w| format!(" ({w})")).unwrap_or_default();
                 let rtt = route["rtt_ms"].as_f64().map(|r| format!(" {r:.1} ms")).unwrap_or_default();
