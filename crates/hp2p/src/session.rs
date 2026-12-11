@@ -79,7 +79,7 @@ impl Options {
     pub fn new(worker: impl Into<String>) -> Self {
         Self { worker: worker.into(), webrtc: true, iroh_direct: true, webrtc_timeout: Duration::from_secs(15), websocket_timeout: Duration::from_secs(3), proxy: None, secret_key: None }
     }
-    fn base(&self) -> String {
+    pub fn base(&self) -> String {
         self.worker.trim_end_matches('/').to_string()
     }
     fn ws_base(&self) -> String {

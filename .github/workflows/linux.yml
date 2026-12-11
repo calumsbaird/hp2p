@@ -1,12 +1,15 @@
 name: Linux binaries
 
-# Builds static hp2p-node binaries for x86_64 and aarch64 Linux on every pull request.
-# Pushing a tag like v0.1.0 also publishes them as a GitHub release, which install.sh downloads.
+# Builds static hp2p binaries for x86_64 and aarch64 Linux on every pull request.
+# Publishing a GitHub release (or pushing a tag like v0.1.0) attaches them to the release,
+# which install.sh downloads.
 on:
   pull_request:
   push:
     branches: [main]
     tags: ["v*"]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -40,30 +43,31 @@ jobs:
       - name: Add target
         run: rustup target add "$TARGET"
       - name: Build
-        run: cargo build --release --locked --bin hp2p-node --target "$TARGET"
+        run: cargo build --release --locked --bin hp2p --target "$TARGET"
       - name: Smoke test
         run: |
-          bin="target/$TARGET/release/hp2p-node"
+          bin="target/$TARGET/release/hp2p"
           file "$bin"
           "$bin" --version
           "$bin" --help
       - name: Package
         run: |
-          name="hp2p-node-${{ matrix.arch }}-linux"
+          name="hp2p-${{ matrix.arch }}-linux"
           mkdir -p dist
-          strip "target/$TARGET/release/hp2p-node"
-          tar -C "target/$TARGET/release" -czf "dist/$name.tar.gz" hp2p-node
+          strip "target/$TARGET/release/hp2p"
+          tar -C "target/$TARGET/release" -czf "dist/$name.tar.gz" hp2p
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           ls -l dist
       - uses: actions/upload-artifact@v4
         with:
-          name: hp2p-node-${{ matrix.arch }}-linux
+          name: hp2p-${{ matrix.arch }}-linux
           path: dist/*
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, build]
     runs-on: ubuntu-24.04
+    concurrency: release-${{ github.ref_name }}
     permissions:
       contents: write
     steps:
@@ -76,5 +80,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -l dist
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" --title "hp2p $GITHUB_REF_NAME" --generate-notes
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --repo "$GITHUB_REPOSITORY" --title "hp2p $GITHUB_REF_NAME" --generate-notes
+          fi
