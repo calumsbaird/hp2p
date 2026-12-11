@@ -304,6 +304,7 @@ impl Session {
         }
         let endpoint = b.bind().await.context("binding endpoint")?;
 
+        let started = Instant::now();
         let mut report = ConnectionReport {
             pairing: match (IS_BROWSER, paired.peer_is_browser) {
                 (false, false) => "b2b",
@@ -315,6 +316,7 @@ impl Session {
             role: paired.role.into(),
             started_on: "relay-websocket".into(),
             selected: "none".into(),
+            t0: Some(started),
             ..Default::default()
         };
 
@@ -330,7 +332,6 @@ impl Session {
             report.set("webrtc", RouteState::Pending, None, None);
         }
 
-        let started = Instant::now();
         // The relay WebSocket normally comes up in a few ms. If it doesn't, the network is
         // probably breaking WebSockets (a strict proxy): fall back to HTTPS long-polling.
         let ws_ok = n0_future_timeout(opts.websocket_timeout, endpoint.online()).await.is_some();
@@ -542,6 +543,7 @@ async fn watch_paths(ctx: Ctx) {
                     let prev = last.clone();
                     if let Some(e) = r.routes.iter_mut().find(|x| x.route == prev) {
                         e.state = RouteState::Ok;
+                        e.at_ms = Some(ms);
                     }
                 }
                 if !route.starts_with("relay-") && r.upgrade_ms.is_none() {

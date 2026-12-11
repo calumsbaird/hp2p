@@ -3,72 +3,140 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HP2P demo</title>
-<style>
-  :root { color-scheme: light dark; --muted: #888; --ok: #1a7f37; --warn: #b26a00; --bg2: rgba(127,127,127,.1); }
-  body { font: 15px/1.45 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
-  h1 { font-size: 1.4rem; margin: 0 0 .2rem; } h2 { font-size: 1.05rem; margin: 1.4rem 0 .5rem; }
-  .muted { color: var(--muted); } .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
-  button { font: inherit; padding: .45rem .9rem; border-radius: 8px; border: 1px solid #8884; background: var(--bg2); cursor: pointer; }
-  button.primary { background: #2f6feb; color: #fff; border-color: #2f6feb; }
-  input { font: inherit; padding: .45rem .6rem; border-radius: 8px; border: 1px solid #8886; min-width: 14rem; }
-  .card { border: 1px solid #8884; border-radius: 12px; padding: 1rem; margin: .8rem 0; }
-  .code { font: 600 1.6rem ui-monospace, monospace; letter-spacing: .02em; }
-  .badge { display: inline-block; padding: .1rem .55rem; border-radius: 99px; background: var(--bg2); font-weight: 600; }
-  .badge.direct { background: #1a7f3722; color: var(--ok); } .badge.relay { background: #b26a0022; color: var(--warn); }
-  #log, #chatlog { font: 12.5px/1.4 ui-monospace, monospace; background: var(--bg2); border-radius: 8px; padding: .6rem; max-height: 14rem; overflow: auto; white-space: pre-wrap; }
-  #qr svg { width: 180px; height: 180px; background: #fff; border-radius: 8px; }
-  table { border-collapse: collapse; width: 100%; font-size: 13.5px; } td, th { text-align: left; padding: .25rem .4rem; border-bottom: 1px solid #8883; }
-  [hidden] { display: none !important; }
-</style>
+<title>HP2P: peer to peer that just connects</title>
+<meta name="description" content="Pair two devices with a short code. HP2P starts on a relay at once, then moves to the fastest direct path the network allows.">
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-<h1>HP2P demo</h1>
-<p class="muted">Connects this page to another device peer to peer. It starts through the relay at once, then moves to a direct path when the network allows. Everything is end to end encrypted.</p>
+<header class="top">
+  <div>
+    <h1>HP2P</h1>
+    <p class="lede">Pair two devices with a short code. The connection starts on a relay straight away, then climbs to the fastest direct path the network allows. Every byte is end to end encrypted.</p>
+  </div>
+  <div class="status" id="status" data-state="idle">
+    <span class="dot"></span><span id="statusText">Not connected</span>
+  </div>
+</header>
 
-<section id="start">
-  <div class="card">
-    <h2 style="margin-top:0">Pair a device</h2>
-    <div class="row">
-      <button class="primary" id="hostBtn">Show a code</button>
-      <span class="muted">or</span>
-      <input id="codeIn" placeholder="type a code, like 42-maple-otter" autocomplete="off">
-      <button id="joinBtn">Join</button>
+<main>
+  <!-- 1. Pair -->
+  <section class="card" id="pairCard">
+    <h2><span class="step">1</span> Pair a device</h2>
+    <div id="pairStart">
+      <div class="pair-grid">
+        <div>
+          <p class="muted">Show a code here, then type it on the other device or scan the QR code with a phone.</p>
+          <button class="primary" id="hostBtn">Show a code</button>
+        </div>
+        <div>
+          <p class="muted">Have a code from the other device? Type it here.</p>
+          <form class="row nowrap" id="joinForm">
+            <input id="codeIn" placeholder="42-maple-otter" autocomplete="off" spellcheck="false" aria-label="Pairing code">
+            <button id="joinBtn">Join</button>
+          </form>
+        </div>
+      </div>
+      <label class="check"><input type="checkbox" id="noWebrtc"> Stay on the relay (skip the WebRTC upgrade)</label>
     </div>
-    <label class="muted"><input type="checkbox" id="noWebrtc" style="min-width:0"> stay on the relay (no WebRTC)</label>
-  </div>
-  <div class="card" id="hosting" hidden>
-    <div>Code: <span class="code" id="code"></span></div>
-    <p>On the other device, type the code here, open the link, or scan the QR code.<br>
-      <a id="link" target="_blank"></a></p>
-    <div id="qr"></div>
-    <p class="muted">Waiting for the other device. The code works once and expires in 10 minutes.</p>
-  </div>
-  <div class="card" id="savedCard" hidden>
-    <h2 style="margin-top:0">Paired devices</h2>
-    <table id="saved"></table>
-  </div>
-</section>
-
-<section id="live" hidden>
-  <div class="card">
-    <div class="row" style="justify-content:space-between">
-      <div>Route: <span class="badge" id="route">-</span> <span class="muted" id="rtt"></span></div>
-      <div class="muted" id="peer"></div>
+    <div id="hosting" hidden>
+      <div class="hosting">
+        <div>
+          <div class="code mono" id="code"></div>
+          <p class="muted">Type this code on the other device, open the link there, or scan the QR code. It works once and expires in 10 minutes.</p>
+          <div class="row"><a id="link" class="mono small" target="_blank" rel="noopener"></a><button class="ghost small" id="copyLink">Copy link</button></div>
+          <p class="muted waiting"><span class="spinner"></span> Waiting for the other device</p>
+        </div>
+        <div id="qr" aria-label="QR code for the invite link"></div>
+      </div>
     </div>
-    <div class="row" style="margin-top:.6rem"><span>Ping:</span> <b id="ping">-</b> <span class="muted" id="pingStats"></span></div>
-  </div>
-  <h2>Chat</h2>
-  <div id="chatlog"></div>
-  <form class="row" id="chatForm" style="margin-top:.5rem"><input id="chatIn" placeholder="message" autocomplete="off" style="flex:1"><button>Send</button></form>
-  <h2>Events</h2>
-  <div id="log"></div>
-  <h2>Connection report</h2>
-  <table id="report"></table>
-  <p class="row"><button id="closeBtn">Disconnect</button></p>
-</section>
+    <div id="pairedInfo" hidden>
+      <p>Paired with <span class="mono" id="peer"></span>. Its key is pinned, so only that device can use this pairing again.</p>
+    </div>
+    <div id="savedWrap" hidden>
+      <h3>Paired before</h3>
+      <ul class="saved" id="saved"></ul>
+    </div>
+    <p class="error" id="pairError" hidden></p>
+  </section>
 
-<p class="muted" style="margin-top:2rem">HP2P (Happy 2P Eyeballs). Operator: <a href="/admin">telemetry</a>.</p>
+  <!-- 2. Connection -->
+  <section class="card" id="connCard">
+    <div class="row between">
+      <h2><span class="step">2</span> Connection</h2>
+      <div class="row">
+        <button class="ghost small" id="copyReport" title="Copies a JSON debug report: routes, timings, ping, transfers and events. It never includes keys or the pairing code.">Copy debug report</button>
+        <button class="ghost small" id="closeBtn" hidden>Disconnect</button>
+      </div>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="label">Route in use</div><div class="value" id="sRoute">–</div><div class="hint mono" id="sRouteRtt">&nbsp;</div></div>
+      <div class="stat"><div class="label">Ping</div><div class="value mono" id="sPing">–</div><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><polyline id="sparkLine" points=""/></svg></div>
+      <div class="stat"><div class="label">Connected in</div><div class="value mono" id="sFirst">–</div><div class="hint">first byte, over the relay</div></div>
+      <div class="stat"><div class="label">Upgraded after</div><div class="value mono" id="sUpgrade">–</div><div class="hint" id="sUpgradeHint">to a direct path</div></div>
+    </div>
+
+    <div class="timeline" id="timeline" aria-hidden="true"><div class="track"></div></div>
+
+    <ol class="ladder" id="ladder"></ol>
+    <p class="muted small">Each step lights up as the connection tries it. The relay comes first, so you're connected in milliseconds. Direct paths are tried in the background, and the session moves over without dropping anything.</p>
+
+    <details class="events">
+      <summary>Event log <span class="muted" id="eventCount"></span></summary>
+      <pre id="log"></pre>
+    </details>
+  </section>
+
+  <!-- 3. Try it -->
+  <section class="card" id="tryCard" data-live="false">
+    <h2><span class="step">3</span> Try it</h2>
+    <p class="muted small" id="tryNote">Pair a device first. Then send files or chat, and watch the route they take.</p>
+    <div class="try-grid">
+      <div>
+        <h3>Send files</h3>
+        <label class="drop" id="drop">
+          <input type="file" id="fileIn" multiple hidden>
+          <span>Drop files here, or <u>choose files</u></span>
+          <span class="muted small">Up to 512 MB each, straight to the other device.</span>
+        </label>
+        <div class="row">
+          <span class="muted small">Speed test</span>
+          <button class="ghost small" data-mb="10">10 MB</button>
+          <button class="ghost small" data-mb="50">50 MB</button>
+          <button class="ghost small" data-mb="200">200 MB</button>
+        </div>
+        <ul class="transfers" id="transfers"></ul>
+      </div>
+      <div>
+        <h3>Chat</h3>
+        <div class="chat" id="chatlog"><p class="muted small" id="chatEmpty">Messages go over the same encrypted session.</p></div>
+        <form class="row nowrap" id="chatForm">
+          <input id="chatIn" placeholder="Message" autocomplete="off" aria-label="Chat message">
+          <button>Send</button>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- Docs -->
+  <section class="card docs">
+    <h2>How it works</h2>
+    <dl>
+      <dt>Pairing</dt>
+      <dd>The short code is a one-time password. Both devices use it to agree on a key (SPAKE2), so the Worker that passes their messages learns nothing, and someone guessing gets one try. Each device then pins the other's public key, so reconnecting later needs no code.</dd>
+      <dt>Relay first</dt>
+      <dd>Both devices connect out to the Worker over a WebSocket, or over plain HTTPS polling when a proxy breaks WebSockets. The Worker forwards packets it can't read. This works on almost any network and is ready in milliseconds.</dd>
+      <dt>Then upgrade</dt>
+      <dd>While you're already connected, the devices try direct paths: WebRTC for browsers, and raw UDP between two installed apps. When one works, the session moves onto it mid-flight, and open streams carry on.</dd>
+      <dt>Encryption</dt>
+      <dd>The session is QUIC with TLS 1.3 between the two pinned keys, on every path. Relays and TURN servers only ever see encrypted packets.</dd>
+      <dt>What the operator sees</dt>
+      <dd>The Worker keeps metadata only: which routes were tried, which worked, timings and bytes relayed. Never content. The debug report gives you the same view from this side, plus this page's event log.</dd>
+    </dl>
+  </section>
+</main>
+
+<footer class="muted small">HP2P (Happy 2P Eyeballs), open source. <a href="https://github.com/calumsbaird/hp2p">Source</a> · <a href="/admin">Operator telemetry</a> · <span class="mono" id="version"></span></footer>
+<div class="toast" id="toast" role="status" hidden></div>
 <script type="module" src="app.js"></script>
 </body>
 </html>

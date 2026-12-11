@@ -32,6 +32,9 @@ pub struct Route {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<f64>,
+    /// When the route reached this state, in milliseconds since the session started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -53,12 +56,20 @@ pub struct ConnectionReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upgrade_ms: Option<f64>,
     pub routes: Vec<Route>,
+    /// When the session started, for the routes' `at_ms`. Not sent anywhere.
+    #[serde(skip)]
+    pub t0: Option<web_time::Instant>,
 }
 
 impl ConnectionReport {
     pub fn set(&mut self, route: &str, state: RouteState, reason: Option<String>, rtt_ms: Option<f64>) {
-        let r = Route { route: route.into(), state, reason, rtt_ms };
+        let now = self.t0.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+        let mut r = Route { route: route.into(), state, reason, rtt_ms, at_ms: now };
         if let Some(e) = self.routes.iter_mut().find(|x| x.route == route) {
+            // Keep the time the route first reached this state.
+            if e.state == state {
+                r.at_ms = e.at_ms.or(now);
+            }
             *e = r;
         } else {
             self.routes.push(r);
@@ -87,5 +98,25 @@ impl ConnectionReport {
             }
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_carry_when_they_changed() {
+        let mut r = ConnectionReport { t0: Some(web_time::Instant::now()), ..Default::default() };
+        r.set("webrtc", RouteState::Pending, None, None);
+        let first = r.routes[0].at_ms.expect("timed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        r.set("webrtc", RouteState::Pending, Some("still trying".into()), None);
+        assert_eq!(r.routes[0].at_ms, Some(first), "same state keeps its time");
+        r.set("webrtc", RouteState::Ok, None, None);
+        assert!(r.routes[0].at_ms.unwrap() >= first + 15.0, "a new state gets a new time");
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("t0").is_none());
+        assert!(json["routes"][0]["at_ms"].is_number());
     }
 }
