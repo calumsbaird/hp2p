@@ -26,7 +26,7 @@ export { Telemetry } from "./telemetry";
 export type { TelemetryReader } from "./telemetry";
 import { telemetry } from "./telemetry";
 import { limited } from "./limits";
-import { clientError, workerError } from "./errors";
+import { clientError, workerError, scrub } from "./errors";
 import type { Room } from "./room";
 import type { Mailbox } from "./mailbox";
 import type { Telemetry } from "./telemetry";
@@ -137,16 +137,31 @@ async function report(request: Request, env: Env): Promise<Response> {
   }
   const str = (v: unknown, n = 40) => (typeof v === "string" ? v.slice(0, n) : undefined);
   const num = (v: unknown) => (typeof v === "number" && isFinite(v) ? Math.round(v) : undefined);
+  const word = (v: unknown, n: number) =>
+    typeof v === "string" && v ? v.slice(0, n).replace(/[^A-Za-z0-9._:-]/g, "_") : undefined;
   const states = new Set(["ok", "selected", "blocked", "failed", "skipped", "pending", "unknown"]);
   const conn = new Set(["relay", "upgrading", "direct", "turn", "relay-only", "closed"]);
+  const outcomes = new Set(["connected", "failed", "abandoned"]);
   const clean = {
+    // A random id per run, the same one the client puts on its /errors reports, so an
+    // ops page can show one session's reports and errors together. Optional.
+    session: word(r.session, 16),
     pairing: str(r.pairing, 8), // "b2b" | "b2w" | "w2w"
     side: str(r.side, 8), // "binary" | "browser"
     role: str(r.role, 8), // "host" | "join"
+    version: word(r.version, 24),
+    platform: word(r.platform, 32),
+    // "connected", "failed" or "abandoned", and a short cause code when it didn't connect.
+    outcome: outcomes.has(r.outcome) ? r.outcome : undefined,
+    failure: word(r.failure, 32),
+    // True on the last report of a run; a client may report more than once.
+    final: typeof r.final === "boolean" ? r.final : undefined,
     started_on: str(r.started_on),
     selected: str(r.selected),
     first_byte_ms: num(r.first_byte_ms),
     upgrade_ms: num(r.upgrade_ms),
+    bytes_sent: num(r.bytes_sent),
+    bytes_recv: num(r.bytes_recv),
     key_exchange: str(r.key_exchange, 24), // e.g. "X25519MLKEM768" (post-quantum hybrid) or "X25519"
     routes: Array.isArray(r.routes)
       ? r.routes.slice(0, 24).map((x: any) => ({
@@ -154,6 +169,7 @@ async function report(request: Request, env: Env): Promise<Response> {
           state: states.has(x?.state) ? x.state : "unknown",
           reason: str(x?.reason, 80),
           rtt_ms: num(x?.rtt_ms),
+          at_ms: num(x?.at_ms),
         }))
       : [],
     // The connection state machine: where it ended up and how it got there.
@@ -162,7 +178,7 @@ async function report(request: Request, env: Env): Promise<Response> {
       ? r.history.slice(-24).map((x: any) => ({
           state: conn.has(x?.state) ? x.state : "unknown",
           at_ms: num(x?.at_ms),
-          why: str(x?.why, 80),
+          why: typeof x?.why === "string" ? scrub(x.why, 80) : undefined,
         }))
       : [],
     webrtc_attempts: num(r.webrtc_attempts),
@@ -175,6 +191,8 @@ async function report(request: Request, env: Env): Promise<Response> {
             remote: Array.isArray(r.ice.remote) ? r.ice.remote.slice(0, 12).map((x: unknown) => str(x, 24)) : [],
           }
         : undefined,
+    // The device the report came from, from its User-Agent: OS, browser and phone or desktop.
+    device: device(request.headers.get("user-agent") ?? "", str(r.side, 8)),
     country: (request as any).cf?.country,
     asn: (request as any).cf?.asn,
   };
@@ -198,4 +216,26 @@ async function report(request: Request, env: Env): Promise<Response> {
   );
   await telemetry(env)?.record("connection_report", clean);
   return new Response(null, { status: 204 });
+}
+
+// The kind of device a report came from, read from its User-Agent: OS family, browser family
+// and phone, tablet or desktop. Coarse on purpose; the User-Agent itself is not kept.
+export function device(ua: string, side?: string): { os: string; browser: string; class: string } {
+  const os = /iPhone|iPad|iPod/.test(ua) ? "iOS"
+    : /Android/.test(ua) ? "Android"
+    : /CrOS/.test(ua) ? "ChromeOS"
+    : /Mac OS X|Macintosh/.test(ua) ? "macOS"
+    : /Windows/.test(ua) ? "Windows"
+    : /Linux/.test(ua) ? "Linux"
+    : side === "binary" ? "native" : "other";
+  const browser = side === "binary" || !/Mozilla\//.test(ua) ? "none"
+    : /Edg\//.test(ua) ? "Edge"
+    : /Firefox\/|FxiOS/.test(ua) ? "Firefox"
+    : /CriOS|Chrome\//.test(ua) ? "Chrome"
+    : /Safari\//.test(ua) ? "Safari"
+    : "other";
+  const cls = /iPad|Tablet/.test(ua) || (/Android/.test(ua) && !/Mobile/.test(ua)) ? "tablet"
+    : /Mobi|iPhone|iPod/.test(ua) ? "phone"
+    : "desktop";
+  return { os, browser, class: cls };
 }

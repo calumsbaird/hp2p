@@ -7,6 +7,8 @@
 // how long the upgrade took), rate limit hits, rooms over their relay budget, and error
 // reports from clients and the Worker (errors.ts scrubs them first). Never recorded: IP
 // addresses, packet contents, pairing codes, keys. Endpoint ids are cut to 8 hex characters.
+// Connection reports may carry a run id (session), its connection state machine (state, history) and an
+// outcome; sessions() and session() return them for a per-session view.
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
@@ -32,6 +34,10 @@ export interface TelemetryReader {
   recent(limit: number): Promise<unknown[]>;
   /** Error reports since `sinceMs`, grouped by code, plus up to `limit` recent ones (optionally one code) with their log lines. */
   errors(sinceMs: number, code: string | undefined, limit: number): Promise<unknown>;
+  /** Connection reports since `sinceMs`, newest first, up to `limit` (at most 5000), each as stored plus `at`. */
+  sessions(sinceMs: number, limit: number): Promise<unknown[]>;
+  /** Everything kept for one run id: its connection reports and error reports, oldest first. */
+  session(id: string): Promise<{ reports: unknown[]; errors: unknown[] }>;
 }
 
 export class Telemetry extends DurableObject<Env> implements TelemetryReader {
@@ -151,6 +157,31 @@ export class Telemetry extends DurableObject<Env> implements TelemetryReader {
       .map((g: any) => ({ ...g, runs: g.runs.size }))
       .sort((a: any, b: any) => b.count - a.count);
     return { since: new Date(sinceMs).toISOString(), total: rows.length, groups: list, recent };
+  }
+
+  async sessions(sinceMs: number, limit: number): Promise<unknown[]> {
+    return this.ctx.storage.sql
+      .exec<{ ts: number; data: string }>(
+        "SELECT ts, data FROM events WHERE kind = 'connection_report' AND ts >= ? ORDER BY ts DESC LIMIT ?",
+        sinceMs,
+        Math.max(1, Math.min(limit, 5000)),
+      )
+      .toArray()
+      .map((r) => ({ at: new Date(r.ts).toISOString(), ...JSON.parse(r.data) }));
+  }
+
+  async session(id: string): Promise<{ reports: unknown[]; errors: unknown[] }> {
+    const rows = this.ctx.storage.sql
+      .exec<{ ts: number; kind: string; data: string }>(
+        "SELECT ts, kind, data FROM events WHERE kind IN ('connection_report', 'client_error') AND json_extract(data, '$.session') = ? ORDER BY ts LIMIT 200",
+        String(id).slice(0, 16),
+      )
+      .toArray()
+      .map((r) => ({ kind: r.kind, at: new Date(r.ts).toISOString(), ...JSON.parse(r.data) }));
+    return {
+      reports: rows.filter((r) => r.kind === "connection_report"),
+      errors: rows.filter((r) => r.kind === "client_error"),
+    };
   }
 
   async recent(limit: number): Promise<unknown[]> {

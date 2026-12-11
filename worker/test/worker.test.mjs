@@ -316,6 +316,38 @@ test("connection report is sanitised and summarised", async () => {
   assert.equal((await fetch(`${BASE}/admin/telemetry`)).headers.get("content-type")?.includes("json") ?? false, false, "no admin route");
 });
 
+test("a session's reports and errors are kept together", async () => {
+  const room = randHex(16);
+  const run = randHex(6);
+  const ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+  const r = await fetch(`${BASE}/p/${room}/report`, {
+    method: "POST",
+    headers: { "user-agent": ua },
+    body: JSON.stringify({
+      session: run, pairing: "b2w", side: "browser", role: "join", outcome: "failed", failure: "udp blocked!", final: true,
+      started_on: "relay-ws", selected: "", bytes_sent: 1200, bytes_recv: 3400,
+      routes: [{ route: "webrtc-srflx", state: "failed", reason: "timeout", at_ms: 5012.7 }],
+      state: "relay-only",
+      history: [{ state: "relay", at_ms: 0 }, { state: "upgrading", at_ms: 400, why: "via 203.0.113.7:3478" }, { state: "relay-only", at_ms: 5013 }],
+    }),
+  });
+  assert.equal(r.status, 204);
+  await fetch(`${BASE}/errors`, { method: "POST", body: JSON.stringify({ code: "test.session", session: run, message: "x" }) });
+  const s = await (await fetch(`${READER}/session?id=${run}`)).json();
+  assert.equal(s.reports.length, 1);
+  assert.equal(s.errors.length, 1);
+  const rep = s.reports[0];
+  assert.equal(rep.outcome, "failed");
+  assert.equal(rep.failure, "udp_blocked_");
+  assert.equal(rep.routes[0].at_ms, 5013);
+  assert.equal(rep.state, "relay-only");
+  assert.equal(rep.history.length, 3);
+  assert.ok(!rep.history[1].why.includes("203.0.113.7"), "reasons for a step are scrubbed");
+  assert.deepEqual(rep.device, { os: "iOS", browser: "Safari", class: "phone" });
+  const list = await (await fetch(`${READER}/sessions`)).json();
+  assert.ok(list.some((x) => x.session === run && x.bytes_recv === 3400));
+});
+
 test("error reports are scrubbed and grouped by code", async () => {
   const run = randHex(6);
   const post = (body) =>

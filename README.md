@@ -133,7 +133,11 @@ const t = env.HP2P_TELEMETRY.get(env.HP2P_TELEMETRY.idFromName("global"));
 await t.errors(Date.now() - 24 * 3600_000, undefined, 50); // errors grouped by code, recent ones with log lines
 await t.summary(Date.now() - 24 * 3600_000);                // routes, timings, key exchange, pairing, relay, rate limits
 await t.recent(100);                                        // newest events
+await t.sessions(Date.now() - 7 * 86400_000, 1000);         // connection reports, newest first
+await t.session(runId);                                     // one run's reports and errors together
 ```
+
+A connection report may also carry a run id (`session`, the same one as the client's error reports), `outcome` (`connected`, `failed` or `abandoned`) with a short `failure` cause, and bytes sent and received, beside the state machine's `state` and `history`. The Worker adds the device kind (OS, browser, phone or desktop) from the User-Agent, which isn't kept.
 
 `worker/test/reader` is a minimal example. Both Workers must be on the same Cloudflare account.
 

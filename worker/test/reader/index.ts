@@ -18,6 +18,8 @@ export default {
     if (url.pathname === "/errors") {
       return Response.json(await t.errors(since, url.searchParams.get("code") ?? undefined, limit));
     }
+    if (url.pathname === "/sessions") return Response.json(await t.sessions(since, limit));
+    if (url.pathname === "/session") return Response.json(await t.session(url.searchParams.get("id") ?? ""));
     return new Response("not found", { status: 404 });
   },
 };
