@@ -1,6 +1,6 @@
 target/
 node_modules
-worker/.wrangler/
+.wrangler/
 *.pairing.json
 bench/results/
 worker/.dev.vars

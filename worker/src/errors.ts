@@ -1,6 +1,7 @@
 // Error reports from clients (the hp2p daemon and CLI, hp2p-node, the browser library and
-// the demo page), and exceptions in the Worker itself. They go into Telemetry, grouped by
-// error code in the admin view, so the operator can see what broke and reproduce it.
+// the demo page), and exceptions in the Worker itself. When the deployment binds TELEMETRY
+// they are kept there, and Telemetry.errors() lists them by code for an ops dashboard, so the
+// operator can see what broke and reproduce it. Without TELEMETRY nothing is kept.
 //
 // Kept: error code, component, version, platform, ladder stage, a random run id, a short
 // message, the last few log lines, country and network (ASN). Before storing, anything that
@@ -8,6 +9,7 @@
 // capped. Never kept: IP addresses, contents, keys, codes.
 
 import type { Env } from "./index";
+import { telemetry } from "./telemetry";
 
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g;
 const IPV6 = /\[?\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b(?:%\w+)?\]?(?::\d{1,5})?/gi;
@@ -60,7 +62,7 @@ export async function clientError(request: Request, env: Env): Promise<Response>
     country: (request as any).cf?.country,
     asn: (request as any).cf?.asn,
   };
-  await env.TELEMETRY.get(env.TELEMETRY.idFromName("global")).record("client_error", clean);
+  await telemetry(env)?.record("client_error", clean);
   return new Response(null, { status: 204 });
 }
 
@@ -70,7 +72,7 @@ export async function workerError(env: Env, request: Request, e: unknown): Promi
   const path = new URL(request.url).pathname.replace(/^\/p\/[^/]+/, "/p/<room>").replace(/^\/pair\/\d+/, "/pair/<n>");
   console.error(JSON.stringify({ hp2p_error: "worker.exception", path, message: err.message, stack: err.stack }));
   try {
-    await env.TELEMETRY.get(env.TELEMETRY.idFromName("global")).record("client_error", {
+    await telemetry(env)?.record("client_error", {
       code: "worker.exception",
       component: "worker",
       stage: path.split("/")[1] || "root",

@@ -29,6 +29,7 @@ import {
 } from "./relay-proto";
 import { ed25519 } from "@noble/curves/ed25519";
 import type { Env } from "./index";
+import { telemetry } from "./telemetry";
 
 const MAX_MEMBERS = 8; // distinct endpoint ids allowed in one room
 const POLL_IDLE_MS = 45_000; // a polling session with no request for this long is dropped
@@ -491,8 +492,7 @@ export class Room extends DurableObject<Env> {
 
   private async telemetry(kind: string, data: Record<string, unknown>) {
     try {
-      const t = this.env.TELEMETRY.get(this.env.TELEMETRY.idFromName("global"));
-      await t.record(kind, data);
+      await telemetry(this.env)?.record(kind, data);
     } catch {}
   }
 }

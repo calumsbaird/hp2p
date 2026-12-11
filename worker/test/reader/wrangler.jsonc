@@ -1,0 +1,11 @@
+// An example telemetry reader, used by the tests: a separate Worker that binds the HP2P
+// Worker's Telemetry Durable Object by script name and calls it over RPC. An ops dashboard
+// does the same, behind its own access control. Set script_name to your HP2P Worker's name.
+{
+  "name": "hp2p-telemetry-reader",
+  "main": "index.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [{ "name": "HP2P_TELEMETRY", "class_name": "Telemetry", "script_name": "hp2p" }]
+  }
+}

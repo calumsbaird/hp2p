@@ -1,5 +1,9 @@
-// End-to-end checks against a running `wrangler dev` (default http://127.0.0.1:8787).
-//   node test/worker.test.mjs [base-url]
+// End-to-end checks against a running `wrangler dev`, with telemetry turned on:
+//   npm run dev:test      (the Worker with TELEMETRY bound, http://127.0.0.1:8787)
+//   npm run reader:test   (test/reader: reads telemetry by script name, http://127.0.0.1:8790)
+//   node test/worker.test.mjs [base-url] [reader-url] [plain-url]
+// With a plain-url (the template as shipped, `npm run dev -- --port 8788`), it also checks
+// that a Worker without TELEMETRY keeps nothing and has no admin routes.
 // Covers: iroh relay handshake (v3 and v2), datagram routing between a WebSocket client and
 // an HTTPS-polling client, bad signatures, EndpointGone, ICE hand-out, pairing mailbox,
 // connection reports and the telemetry summary. End-to-end checks with real iroh clients are
@@ -10,6 +14,8 @@ import { blake3 } from "@noble/hashes/blake3";
 import assert from "node:assert/strict";
 
 const BASE = process.argv[2] ?? "http://127.0.0.1:8787";
+const READER = process.argv[3] ?? "http://127.0.0.1:8790";
+const PLAIN = process.argv[4];
 const WS_BASE = BASE.replace(/^http/, "ws");
 const te = new TextEncoder();
 const hex = (b) => Buffer.from(b).toString("hex");
@@ -298,7 +304,7 @@ test("connection report is sanitised and summarised", async () => {
   });
   assert.equal(r.status, 204);
   const t = await (
-    await fetch(`${BASE}/admin/telemetry?recent=200`, { headers: { authorization: "Bearer dev-only-token" } })
+    await fetch(`${READER}/summary?recent=200`)
   ).json();
   assert.ok(t.summary.sessions.selected_route["webrtc-srflx"] >= 1);
   assert.ok(t.summary.sessions.key_exchange["X25519MLKEM768"] >= 1);
@@ -307,11 +313,10 @@ test("connection report is sanitised and summarised", async () => {
   assert.ok(t.summary.pairing.paired >= 1);
   const rep = t.recent.find((e) => e.kind === "connection_report");
   assert.equal(rep.secret, undefined, "unknown fields are dropped");
-  const unauth = await fetch(`${BASE}/admin/telemetry`);
-  assert.equal(unauth.status, 401);
+  assert.equal((await fetch(`${BASE}/admin/telemetry`)).headers.get("content-type")?.includes("json") ?? false, false, "no admin route");
 });
 
-test("error reports are scrubbed, grouped by code, and admin needs the token", async () => {
+test("error reports are scrubbed and grouped by code", async () => {
   const run = randHex(6);
   const post = (body) =>
     fetch(`${BASE}/errors`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -332,7 +337,7 @@ test("error reports are scrubbed, grouped by code, and admin needs the token", a
   assert.equal((await post({ message: "no code" })).status, 400);
   assert.equal((await fetch(`${BASE}/errors`, { method: "POST", body: "{" })).status, 400);
   const e = await (
-    await fetch(`${BASE}/admin/errors?hours=1&code=test.boom`, { headers: { authorization: "Bearer dev-only-token" } })
+    await fetch(`${READER}/errors?hours=1&code=test.boom`)
   ).json();
   const g = e.groups.find((x) => x.code === "test.boom");
   assert.ok(g && g.count >= 2 && g.components.daemon >= 2 && g.stages.relay >= 2);
@@ -342,11 +347,24 @@ test("error reports are scrubbed, grouped by code, and admin needs the token", a
     assert.ok(!all.includes(bad), `stored report leaks ${bad}: ${all}`);
   }
   assert.ok(x.message.includes("<ip>") && x.message.includes("<code>"));
-  assert.equal((await fetch(`${BASE}/admin/errors`)).status, 401);
-  assert.equal((await fetch(`${BASE}/admin/errors`, { headers: { authorization: "Bearer wrong" } })).status, 401);
-  const t = await (await fetch(`${BASE}/admin/telemetry`, { headers: { authorization: "Bearer dev-only-token" } })).json();
+  const t = await (await fetch(`${READER}/summary`)).json();
   assert.ok(t.summary.errors["test.boom"] >= 2);
 });
+
+if (PLAIN) {
+  test("the template as shipped keeps no telemetry and has no admin routes", async () => {
+    const r = await fetch(`${PLAIN}/errors`, { method: "POST", body: JSON.stringify({ code: "plain.boom" }) });
+    assert.equal(r.status, 204, "reports are accepted and dropped");
+    const room = randHex(16);
+    assert.equal((await fetch(`${PLAIN}/p/${room}/report`, { method: "POST", body: "{}" })).status, 204);
+    for (const path of ["/admin", "/admin/telemetry", "/admin/errors", "/admin.html"]) {
+      const a = await fetch(`${PLAIN}${path}`);
+      const body = await a.text();
+      assert.ok(!/telemetry|errors by code|admin token/i.test(body), `${path} serves an admin page or data`);
+    }
+    assert.equal((await fetch(`${PLAIN}/health`)).status, 200);
+  });
+}
 
 let failed = 0;
 for (const t of tests) {

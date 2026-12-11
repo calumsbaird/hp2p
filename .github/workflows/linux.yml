@@ -1,10 +1,12 @@
 name: Linux binaries
 
-# Builds static hp2p binaries for x86_64 and aarch64 Linux on every pull request.
-# Publishing a GitHub release (or pushing a tag like v0.1.0) attaches them to the release,
-# which install.sh downloads.
+# Kept quick on purpose. A pull request that changes Rust code runs only the library tests
+# (cached, about a minute). The static x86_64 and aarch64 builds run after merging to main,
+# and for releases: publishing a GitHub release (or pushing a tag like v0.1.0) attaches them
+# to the release, which install.sh downloads. The Worker tests run locally (see the README).
 on:
   pull_request:
+    paths: ["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", ".github/workflows/linux.yml"]
   push:
     branches: [main]
     tags: ["v*"]
@@ -15,15 +17,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: Library tests
         run: cargo test --locked -p hp2p --lib
 
   build:
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +50,9 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
       - name: Add target
         run: rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}-musl
       - name: Build
         run: cargo build --release --locked --bin hp2p --target "$TARGET"
       - name: Smoke test

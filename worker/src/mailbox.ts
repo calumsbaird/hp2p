@@ -15,6 +15,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
+import { telemetry } from "./telemetry";
 
 const MAILBOX_TTL_MS = 10 * 60 * 1000;
 const MAX_MESSAGES = 16;
@@ -210,7 +211,7 @@ export class Mailbox extends DurableObject<Env> {
 
   private async telemetry(kind: string, data: Record<string, unknown>) {
     try {
-      await this.env.TELEMETRY.get(this.env.TELEMETRY.idFromName("global")).record(kind, data);
+      await telemetry(this.env)?.record(kind, data);
     } catch {}
   }
 }
