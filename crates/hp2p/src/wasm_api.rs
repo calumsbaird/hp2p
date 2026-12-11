@@ -5,9 +5,10 @@
 //! import init, { host, join, reconnect } from "./pkg/hp2p.js";
 //! await init();
 //! const s = await join(location.origin, "42-maple-otter", (e) => log(e));
-//! s.serve((msg) => log("peer: " + msg)); // answer pings, receive chat
+//! s.serve((msg) => log("peer: " + msg), (f) => log(f.name + " " + f.received)); // pings, chat, files
 //! await s.ping();                       // ms, over one long-lived stream
 //! await s.chat("hello");
+//! await s.send_file("a.txt", bytes, (sent) => {}); // ms until the peer confirmed it
 //! s.route();                            // "relay-websocket" | "webrtc" | ...
 //! localStorage.pair = s.pair_record();  // reconnect later: reconnect("", localStorage.pair, ...)
 //! ```
@@ -112,8 +113,11 @@ pub async fn reconnect(worker: String, record_json: String, on_event: Function, 
 
 #[wasm_bindgen]
 impl Hp2pSession {
-    /// Answer the other side's pings and pass its chat messages to `on_chat`.
-    pub fn serve(&self, on_chat: Function) {
+    /// Answer the other side's pings, pass its chat messages to `on_chat`, and its files
+    /// to `on_file`. `on_file` gets an object `{name, size, received, done, speed_test,
+    /// ms, data, error}` as the file arrives; `data` (a Uint8Array) is set once it's done,
+    /// except for speed tests, which are counted and dropped.
+    pub fn serve(&self, on_chat: Function, on_file: Option<Function>) {
         if self.serving.replace(true) {
             return;
         }
@@ -121,6 +125,7 @@ impl Hp2pSession {
         wasm_bindgen_futures::spawn_local(async move {
             while let Some((send, recv)) = s.accept().await {
                 let on_chat = on_chat.clone();
+                let on_file = on_file.clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     match demo::classify(send, recv).await {
                         Ok(Incoming::Ping(send, recv)) => demo::echo(send, recv).await,
@@ -129,6 +134,7 @@ impl Hp2pSession {
                                 let _ = on_chat.call1(&JsValue::NULL, &m.into());
                             }
                         }
+                        Ok(Incoming::File(send, recv)) => receive_file(send, recv, on_file).await,
                         Err(_) => {}
                     }
                 });
@@ -153,6 +159,19 @@ impl Hp2pSession {
             *g = Some(ChatOut::open(&self.s).await.map_err(err)?);
         }
         g.as_mut().unwrap().send(&text).await.map_err(err)
+    }
+
+    /// Send a file. `on_progress` gets the bytes sent so far. Resolves with the
+    /// milliseconds from opening the stream until the other side confirmed every byte.
+    pub async fn send_file(&self, name: String, data: Vec<u8>, on_progress: Option<Function>) -> Result<f64, JsError> {
+        let d = demo::send_file(&self.s, &name, &data, |n| {
+            if let Some(f) = &on_progress {
+                let _ = f.call1(&JsValue::NULL, &(n as f64).into());
+            }
+        })
+        .await
+        .map_err(err)?;
+        Ok(d.as_secs_f64() * 1000.0)
     }
 
     /// The route carrying the session now.
@@ -190,6 +209,68 @@ impl Hp2pSession {
         self.s.conn.close(0u32.into(), b"bye");
         self.s.endpoint.close().await;
     }
+}
+
+/// Largest file the page keeps in memory.
+const MAX_BROWSER_FILE: u64 = 512 * 1024 * 1024;
+
+fn file_info(h: &demo::FileHeader, received: u64, done: bool) -> js_sys::Object {
+    let o = js_sys::Object::new();
+    let set = |k: &str, v: JsValue| {
+        let _ = js_sys::Reflect::set(&o, &k.into(), &v);
+    };
+    set("name", h.name.clone().into());
+    set("size", (h.size as f64).into());
+    set("received", (received as f64).into());
+    set("done", done.into());
+    set("speed_test", h.is_speed_test().into());
+    o
+}
+
+async fn receive_file(
+    send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+    on_file: Option<Function>,
+) {
+    let call = |o: &js_sys::Object| {
+        if let Some(f) = &on_file {
+            let _ = f.call1(&JsValue::NULL, o);
+        }
+    };
+    let set = |o: &js_sys::Object, k: &str, v: JsValue| {
+        let _ = js_sys::Reflect::set(o, &k.into(), &v);
+    };
+    let Ok(h) = demo::read_file_header(&mut recv).await else { return };
+    let keep = !h.is_speed_test();
+    if keep && h.size > MAX_BROWSER_FILE {
+        let o = file_info(&h, 0, true);
+        set(&o, "error", "too big for this page (512 MB at most)".into());
+        call(&o);
+        return;
+    }
+    call(&file_info(&h, 0, false));
+    let res = demo::receive_file(send, recv, h.size, keep, |n| call(&file_info(&h, n, false))).await;
+    match res {
+        Ok((data, d)) => {
+            let o = file_info(&h, h.size, true);
+            set(&o, "ms", (d.as_secs_f64() * 1000.0).into());
+            if keep {
+                set(&o, "data", js_sys::Uint8Array::from(data.as_slice()).into());
+            }
+            call(&o);
+        }
+        Err(e) => {
+            let o = file_info(&h, 0, true);
+            set(&o, "error", format!("{e:#}").into());
+            call(&o);
+        }
+    }
+}
+
+/// The library version, for debug reports.
+#[wasm_bindgen]
+pub fn version() -> String {
+    env!("CARGO_PKG_VERSION").into()
 }
 
 /// An SVG QR code for `text` (an invite link), so a phone can scan it.

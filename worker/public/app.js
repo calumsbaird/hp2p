@@ -1,131 +1,354 @@
 // Demo page glue. All networking, pairing and encryption is the Rust library compiled to
-// WebAssembly (pkg/hp2p.js); this file only wires it to the page and keeps saved pairings.
-import init, { host, join, reconnect, qr_svg, report_error, set_error_reports } from "./pkg/hp2p.js";
+// WebAssembly (pkg/hp2p.js); this file only draws the page, keeps saved pairings and
+// builds the debug report.
+import init, { host, join, reconnect, qr_svg, version, report_error, set_error_reports } from "./pkg/hp2p.js";
 
 const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
 const params = new URLSearchParams(location.search);
 const WORKER = params.get("worker") ?? location.origin;
 const STORE = "hp2p.pairings";
-let session = null;
 
-const log = (m) => {
-  const t = new Date().toLocaleTimeString();
-  $("log").textContent += `${t}  ${m}\n`;
-  $("log").scrollTop = 1e9;
-};
 // Errors the library doesn't catch itself go to the Worker's error log too (code, a short
 // message and the recent log lines; no addresses, codes or keys). ?noreports=1 turns it off.
 let wasmReady = false;
 const reportPageError = (code, msg) => {
   if (!wasmReady || params.has("noreports")) return;
-  try { report_error(WORKER, code, "page", String(msg ?? "").slice(0, 300)); } catch {}
+  try {
+    report_error(WORKER, code, "page", String(msg ?? "").slice(0, 300));
+  } catch {}
 };
 addEventListener("error", (e) => reportPageError("page.error", `${e.message} at ${(e.filename ?? "").split("/").pop()}:${e.lineno}`));
 addEventListener("unhandledrejection", (e) => reportPageError("page.rejection", e.reason?.message ?? e.reason));
 
-const chatLine = (who, m) => {
-  $("chatlog").textContent += `${who}: ${m}\n`;
-  $("chatlog").scrollTop = 1e9;
-};
-const webrtc = () => !$("noWebrtc").checked;
+// ---------- the connection ladder: what each route is, in the order it's climbed ----------
 
-function pairings() {
-  try { return JSON.parse(localStorage.getItem(STORE) ?? "[]"); } catch { return []; }
+const LADDER = [
+  { stage: "Connect now, through the relay" },
+  {
+    id: "relay-websocket",
+    name: "Relay over WebSocket",
+    what: "Both devices connect out to the Worker, which forwards encrypted packets it can't read. Comes up first and works on almost any network.",
+  },
+  {
+    id: "relay-polling",
+    name: "Relay over HTTPS polling",
+    what: "The same relay over ordinary HTTPS requests. Used only when a proxy or firewall breaks WebSockets.",
+  },
+  { stage: "Then climb to a direct path" },
+  {
+    id: "stun",
+    name: "Find our public address (STUN)",
+    what: "Asks a STUN server which address the internet sees, so the two devices can try to reach each other through their routers.",
+  },
+  {
+    id: "webrtc-direct",
+    name: "Direct WebRTC",
+    what: "Data goes straight between the devices over a WebRTC data channel. Fastest, and nothing to relay.",
+  },
+  {
+    id: "webrtc-turn",
+    name: "WebRTC through TURN",
+    what: "When routers block a direct path, a TURN server relays the WebRTC traffic. Slower than direct, still end to end encrypted.",
+  },
+  {
+    id: "iroh-direct-udp",
+    name: "Direct UDP (apps only)",
+    what: "Two installed apps can punch straight through with raw UDP. Browsers can't send raw UDP, so a page skips this.",
+  },
+];
+const KNOWN = new Set(LADDER.filter((r) => r.id).map((r) => r.id));
+const STATE_LABEL = {
+  idle: "not tried yet",
+  pending: "trying",
+  ok: "works",
+  selected: "in use",
+  blocked: "blocked",
+  failed: "failed",
+  skipped: "skipped",
+  unknown: "can't tell",
+};
+const ROUTE_LABEL = {
+  "relay-websocket": "Relay",
+  "relay-polling": "Relay (polling)",
+  "iroh-direct-udp": "Direct UDP",
+  none: "–",
+};
+
+// ---------- state ----------
+
+let session = null;
+let t0 = 0; // performance.now() when connecting started
+let lastReport = null;
+const events = [];
+const pings = [];
+const transfers = [];
+const prevState = {};
+let options = { webrtc: true };
+
+const ms = (x) => (x == null ? "–" : x < 1000 ? `${Math.round(x)} ms` : `${(x / 1000).toFixed(2)} s`);
+const bytes = (n) =>
+  n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`;
+const rate = (n, millis) => {
+  if (!millis) return "";
+  const mbit = (n * 8) / 1e6 / (millis / 1000);
+  const mbyte = n / (1 << 20) / (millis / 1000);
+  return `${mbyte.toFixed(1)} MB/s · ${mbit.toFixed(0)} Mbit/s`;
+};
+
+function toast(m) {
+  const t = $("toast");
+  t.textContent = m;
+  t.hidden = false;
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => (t.hidden = true), 2200);
 }
-function savePairing(rec, name) {
-  const all = pairings().filter((p) => p.rec.peer !== rec.peer);
-  all.unshift({ name, rec });
-  localStorage.setItem(STORE, JSON.stringify(all.slice(0, 20)));
+
+function log(m) {
+  const at = t0 ? performance.now() - t0 : 0;
+  events.push({ t_ms: Math.round(at), text: String(m) });
+  const pre = $("log");
+  pre.textContent += `+${String(Math.round(at)).padStart(6)} ms  ${m}\n`;
+  pre.scrollTop = 1e9;
+  $("eventCount").textContent = `(${events.length})`;
 }
-function renderSaved() {
-  const all = pairings();
-  $("savedCard").hidden = all.length === 0;
-  const t = $("saved");
-  t.innerHTML = "";
-  for (const p of all) {
-    const tr = t.insertRow();
-    const role = p.rec.role === "host" ? "waits for it" : "dials it";
-    tr.insertCell().textContent = p.name;
-    tr.insertCell().innerHTML = `<span class="muted">${p.rec.peer.slice(0, 8)}, this page ${role}</span>`;
-    const c = tr.insertCell();
-    const go = document.createElement("button");
-    go.textContent = "Reconnect";
-    go.onclick = () => start(() => reconnect("", JSON.stringify(p.rec), log, webrtc()), p.name);
-    const rm = document.createElement("button");
-    rm.textContent = "Forget";
-    rm.onclick = () => {
-      localStorage.setItem(STORE, JSON.stringify(pairings().filter((x) => x.rec.peer !== p.rec.peer)));
-      renderSaved();
-    };
-    c.append(go, " ", rm);
+
+function setStatus(state, text) {
+  $("status").dataset.state = state;
+  $("statusText").textContent = text;
+}
+
+// ---------- the ladder view ----------
+
+const rungEls = {};
+function rungEl(def) {
+  const li = el("li", "rung");
+  li.dataset.s = "idle";
+  li.append(el("span", "ico"));
+  const head = el("div");
+  head.append(el("span", "name", def.name));
+  const meta = el("div", "meta");
+  const metaText = el("span", "t");
+  const state = el("span", "state", STATE_LABEL.idle);
+  meta.append(metaText, state);
+  const what = el("div", "what", def.what ?? "");
+  const why = el("div", "why");
+  why.hidden = true;
+  li.append(head, meta, what, why);
+  rungEls[def.id] = { li, metaText, state, why };
+  return li;
+}
+
+function drawLadder() {
+  const ol = $("ladder");
+  ol.textContent = "";
+  for (const k of Object.keys(prevState)) delete prevState[k];
+  for (const r of LADDER) ol.append(r.stage ? el("li", "stage", r.stage) : rungEl(r));
+}
+
+// Which ladder rows are in use right now. iroh sees WebRTC as one route; the report's
+// webrtc-direct and webrtc-turn rows say which kind carried it.
+function inUse(report, route) {
+  if (route === "webrtc") {
+    const r = Object.fromEntries(report.routes.map((x) => [x.route, x]));
+    if (r["webrtc-direct"]?.state === "ok") return ["webrtc-direct"];
+    if (r["webrtc-turn"]?.state === "ok" && r["webrtc-direct"]?.state === "blocked") return ["webrtc-turn"];
+    return ["webrtc-direct", "webrtc-turn"].filter((id) => r[id] && r[id].state !== "failed");
+  }
+  return [route];
+}
+
+function routeName(report, route) {
+  if (route !== "webrtc") return ROUTE_LABEL[route] ?? route;
+  const use = inUse(report, route);
+  return use.length === 1 && use[0] === "webrtc-turn" ? "WebRTC via TURN" : use.length === 1 ? "Direct WebRTC" : "WebRTC";
+}
+
+function updateLadder(report, route, rtt) {
+  const using = new Set(route && route !== "none" ? inUse(report, route) : []);
+  const byId = Object.fromEntries(report.routes.map((x) => [x.route, x]));
+  // Routes the library reports that this page doesn't know yet get a generic row.
+  for (const x of report.routes) {
+    if (!KNOWN.has(x.route) && x.route !== "webrtc" && !rungEls[x.route]) {
+      $("ladder").append(rungEl({ id: x.route, name: x.route, what: "" }));
+    }
+  }
+  for (const [id, r] of Object.entries(rungEls)) {
+    const x = byId[id];
+    let s = x ? x.state : "idle";
+    if (using.has(id)) s = "selected";
+    if (prevState[id] !== s) {
+      r.li.classList.remove("flash");
+      void r.li.offsetWidth;
+      if (prevState[id]) r.li.classList.add("flash");
+      prevState[id] = s;
+    }
+    r.li.dataset.s = s;
+    r.state.textContent = STATE_LABEL[s] ?? s;
+    const bits = [];
+    if (x?.at_ms != null) bits.push(`at ${ms(x.at_ms)}`);
+    const pathRtt = s === "selected" && rtt != null ? rtt : x?.rtt_ms;
+    if (pathRtt != null) bits.push(`rtt ${pathRtt.toFixed(1)} ms`);
+    r.metaText.textContent = bits.join(" · ");
+    const why = x?.reason ?? "";
+    r.why.textContent = why ? (s === "ok" || s === "selected" ? why : `Why: ${why}`) : "";
+    r.why.hidden = !why;
   }
 }
 
-async function start(connect, name) {
-  $("hostBtn").disabled = $("joinBtn").disabled = true;
+function updateTimeline(report) {
+  const tl = $("timeline");
+  tl.querySelectorAll(".mark").forEach((m) => m.remove());
+  const marks = [{ at: 0, cls: "start", text: "start" }];
+  if (report.first_byte_ms != null) marks.push({ at: report.first_byte_ms, cls: "relay", text: `relay ${ms(report.first_byte_ms)}` });
+  if (report.upgrade_ms != null) marks.push({ at: report.upgrade_ms, cls: "direct", text: `direct ${ms(report.upgrade_ms)}` });
+  const end = Math.max(...marks.map((m) => m.at), 1) * 1.08;
+  for (const m of marks) {
+    const d = el("div", `mark ${m.cls}`, m.text);
+    d.style.left = `${Math.min(96, Math.max(4, (m.at / end) * 100))}%`;
+    tl.append(d);
+  }
+}
+
+function updateStats(report, route, rtt) {
+  $("sRoute").textContent = routeName(report, route);
+  $("sRouteRtt").textContent = rtt != null ? `path rtt ${rtt.toFixed(1)} ms` : " ";
+  $("sFirst").textContent = ms(report.first_byte_ms);
+  $("sUpgrade").textContent = report.upgrade_ms != null ? ms(report.upgrade_ms) : options.webrtc ? "–" : "off";
+  $("sUpgradeHint").textContent =
+    report.upgrade_ms != null ? `to ${routeName(report, report.selected)}` : options.webrtc ? "to a direct path" : "staying on the relay";
+  const kx = report.key_exchange;
+  $("kx").textContent = kx
+    ? `Encrypted end to end with TLS 1.3, key exchange ${kx}${/MLKEM/i.test(kx) ? " (post-quantum hybrid)" : ""}.`
+    : "";
+  const direct = route && route !== "none" && !route.startsWith("relay");
+  if (session) setStatus(direct ? "direct" : "relay", `Connected · ${routeName(report, route)}`);
+}
+
+function refresh() {
+  if (!session) return;
+  let report;
   try {
-    log(`connecting through ${WORKER}`);
-    session = await connect();
-  } catch (e) {
-    log(`failed: ${e.message ?? e}`);
-    $("hostBtn").disabled = $("joinBtn").disabled = false;
-    $("hosting").hidden = true;
-    $("live").hidden = false;
+    report = JSON.parse(session.report_json());
+  } catch {
     return;
   }
-  const rec = JSON.parse(session.pair_record());
-  savePairing(rec, name ?? `device ${rec.peer.slice(0, 8)}`);
-  $("start").hidden = true;
-  $("live").hidden = false;
-  $("peer").textContent = `peer ${session.peer().slice(0, 8)}, pinned`;
-  history.replaceState(null, "", location.pathname + location.search); // drop the used code
-  session.serve((m) => chatLine("them", m));
-  pingLoop(session);
-  setInterval(showReport, 2000);
+  lastReport = report;
+  const route = session.route();
+  const rtt = session.route_rtt_ms();
+  updateLadder(report, route, rtt);
+  updateTimeline(report);
+  updateStats(report, route, rtt);
 }
 
+// ---------- ping ----------
+
 async function pingLoop(s) {
-  const xs = [];
   while (session === s) {
     try {
-      const ms = await s.ping();
-      xs.push(ms);
-      if (xs.length > 40) xs.shift();
-      const sorted = [...xs].sort((a, b) => a - b);
-      $("ping").textContent = `${ms.toFixed(1)} ms`;
-      $("pingStats").textContent = `median ${sorted[sorted.length >> 1].toFixed(1)} ms over the last ${xs.length}`;
+      const v = await s.ping();
+      pings.push(Math.round(v * 10) / 10);
+      if (pings.length > 60) pings.shift();
+      const sorted = [...pings].sort((a, b) => a - b);
+      $("sPing").textContent = `${v.toFixed(1)} ms`;
+      $("sPing").title = `median ${sorted[sorted.length >> 1].toFixed(1)} ms over the last ${pings.length}`;
+      const max = Math.max(...pings, 1);
+      $("sparkLine").setAttribute(
+        "points",
+        pings.map((p, i) => `${(i / 59) * 100},${23 - (p / max) * 21}`).join(" "),
+      );
     } catch (e) {
-      $("ping").textContent = "failed";
+      $("sPing").textContent = "failed";
       log(`ping: ${e.message ?? e}`);
+      await new Promise((r) => setTimeout(r, 1000));
     }
-    const route = s.route();
-    const b = $("route");
-    b.textContent = route;
-    b.className = "badge " + (route.startsWith("relay") ? "relay" : route === "none" ? "" : "direct");
-    const rtt = s.route_rtt_ms();
-    $("rtt").textContent = rtt == null ? "" : `path rtt ${rtt.toFixed(1)} ms`;
     await new Promise((r) => setTimeout(r, 500));
   }
 }
 
-function showReport() {
-  if (!session) return;
-  const r = JSON.parse(session.report_json());
-  const t = $("report");
-  t.innerHTML = "<tr><th>Route</th><th>State</th><th>Why</th></tr>";
-  for (const x of r.routes) {
-    const tr = t.insertRow();
-    tr.insertCell().textContent = x.route;
-    tr.insertCell().textContent = x.state + (x.rtt_ms != null ? ` (${x.rtt_ms.toFixed(1)} ms)` : "");
-    tr.insertCell().textContent = x.reason ?? "";
+// ---------- pairing ----------
+
+function pairings() {
+  try {
+    return JSON.parse(localStorage.getItem(STORE) ?? "[]");
+  } catch {
+    return [];
   }
-  const tr = t.insertRow();
-  tr.insertCell().textContent = "summary";
-  tr.insertCell().colSpan = 2;
-  tr.cells[1].textContent =
-    `${r.pairing}, started on ${r.started_on}` +
-    (r.first_byte_ms != null ? ` in ${Math.round(r.first_byte_ms)} ms` : "") +
-    (r.upgrade_ms != null ? `, upgraded after ${Math.round(r.upgrade_ms)} ms` : "");
+}
+function savePairing(rec, name) {
+  const all = pairings().filter((p) => p.rec.peer !== rec.peer);
+  all.unshift({ name, rec, last: Date.now() });
+  localStorage.setItem(STORE, JSON.stringify(all.slice(0, 20)));
+}
+function renderSaved() {
+  const all = pairings();
+  $("savedWrap").hidden = all.length === 0 || !!session;
+  const ul = $("saved");
+  ul.textContent = "";
+  for (const p of all) {
+    const li = el("li");
+    const who = el("div");
+    who.append(el("span", null, p.name), el("span", "muted small mono", `  ${p.rec.peer.slice(0, 8)}`));
+    const go = el("button", "small", "Reconnect");
+    go.onclick = () => start(() => reconnect("", JSON.stringify(p.rec), log, options.webrtc), p.name);
+    const rm = el("button", "ghost small", "Forget");
+    rm.onclick = () => {
+      localStorage.setItem(STORE, JSON.stringify(pairings().filter((x) => x.rec.peer !== p.rec.peer)));
+      renderSaved();
+    };
+    const btns = el("div", "row");
+    btns.append(go, rm);
+    li.append(who, btns);
+    ul.append(li);
+  }
+}
+
+function busy(on) {
+  for (const id of ["hostBtn", "joinBtn", "codeIn", "noWebrtc"]) $(id).disabled = on;
+  $("saved").querySelectorAll("button").forEach((b) => (b.disabled = on));
+}
+
+async function start(connect, name) {
+  options = { webrtc: !$("noWebrtc").checked };
+  busy(true);
+  $("pairError").hidden = true;
+  t0 = performance.now();
+  setStatus("connecting", "Connecting");
+  // Before the library reports anything, show the first rung as being tried.
+  rungEls["relay-websocket"].li.dataset.s = "pending";
+  rungEls["relay-websocket"].state.textContent = STATE_LABEL.pending;
+  log(`connecting through ${WORKER}${options.webrtc ? "" : " (relay only)"}`);
+  try {
+    session = await connect();
+  } catch (e) {
+    const msg = e.message ?? String(e);
+    log(`failed: ${msg}`);
+    $("pairError").textContent = `Couldn't connect: ${msg}`;
+    $("pairError").hidden = false;
+    $("hosting").hidden = true;
+    $("pairStart").hidden = false;
+    setStatus("error", "Not connected");
+    drawLadder();
+    busy(false);
+    return;
+  }
+  const rec = JSON.parse(session.pair_record());
+  savePairing(rec, name ?? `Device ${rec.peer.slice(0, 8)}`);
+  history.replaceState(null, "", location.pathname + location.search); // drop the used code
+  $("pairStart").hidden = $("hosting").hidden = $("savedWrap").hidden = true;
+  $("pairedInfo").hidden = false;
+  $("peer").textContent = session.peer().slice(0, 16);
+  $("closeBtn").hidden = false;
+  $("tryCard").dataset.live = "true";
+  session.serve(onChat, onFile);
+  pingLoop(session);
+  refresh();
+  refresh.timer = setInterval(refresh, 250);
 }
 
 $("hostBtn").onclick = () =>
@@ -135,18 +358,43 @@ $("hostBtn").onclick = () =>
       (code) => {
         const link = `${location.origin}${location.pathname}${location.search}#${code}`;
         $("code").textContent = code;
-        $("link").href = $("link").textContent = link;
-        $("qr").innerHTML = qr_svg(link);
+        $("link").href = link;
+        $("link").textContent = link.replace(/^https?:\/\//, "");
+        $("qr").innerHTML = qr_svg(link); // SVG made by the library from our own link
+        $("copyLink").onclick = () => copy(link, "Link copied");
+        $("pairStart").hidden = true;
         $("hosting").hidden = false;
+        setStatus("connecting", "Waiting for the other device");
+        log("showing a pairing code");
       },
       log,
-      webrtc(),
+      options.webrtc,
     ),
   );
-$("joinBtn").onclick = () => {
-  const code = $("codeIn").value.trim();
-  if (code) start(() => join(WORKER, code, log, webrtc()));
+$("joinForm").onsubmit = (e) => {
+  e.preventDefault();
+  const code = $("codeIn").value.trim().toLowerCase();
+  if (code) start(() => join(WORKER, code, log, options.webrtc));
 };
+$("closeBtn").onclick = async () => {
+  const s = session;
+  session = null;
+  clearInterval(refresh.timer);
+  await s?.close();
+  location.reload();
+};
+
+// ---------- chat ----------
+
+function chatLine(who, m) {
+  $("chatEmpty")?.remove();
+  const box = $("chatlog");
+  box.append(el("div", who === "me" ? "msg me" : "msg", m));
+  box.scrollTop = 1e9;
+}
+function onChat(m) {
+  chatLine("them", m);
+}
 $("chatForm").onsubmit = async (e) => {
   e.preventDefault();
   const m = $("chatIn").value;
@@ -154,24 +402,183 @@ $("chatForm").onsubmit = async (e) => {
   $("chatIn").value = "";
   try {
     await session.chat(m);
-    chatLine("you", m);
+    chatLine("me", m);
   } catch (err) {
     log(`chat: ${err.message ?? err}`);
+    toast("Message didn't send");
   }
 };
-$("closeBtn").onclick = async () => {
-  const s = session;
-  session = null;
-  await s?.close();
-  location.reload();
-};
 
+// ---------- files ----------
+
+function transferRow(t) {
+  const li = el("li");
+  const top = el("div", "top");
+  const name = el("span", "fname", `${t.dir === "out" ? "↑" : "↓"} ${t.name}`);
+  const r = el("span", "rate", "");
+  top.append(name, r);
+  const bar = el("div", "bar");
+  const fill = el("i");
+  bar.append(fill);
+  li.append(top, bar);
+  $("transfers").prepend(li);
+  t.ui = { li, r, fill, name };
+  return t;
+}
+function drawTransfer(t) {
+  const pct = t.size ? Math.min(100, (t.done_bytes / t.size) * 100) : 100;
+  t.ui.fill.style.width = `${pct}%`;
+  const elapsed = t.ms ?? performance.now() - t.started;
+  if (t.error) {
+    t.ui.li.className = "err";
+    t.ui.r.textContent = t.error;
+  } else if (t.finished) {
+    t.ui.li.className = "done";
+    t.ui.r.textContent = `${bytes(t.size)} in ${ms(t.ms)} · ${rate(t.size, t.ms)} · ${routeName(lastReport ?? { routes: [] }, t.route)}`;
+  } else {
+    t.ui.r.textContent = `${bytes(t.done_bytes)} of ${bytes(t.size)} · ${rate(t.done_bytes, elapsed)}`;
+  }
+}
+
+async function sendBytes(name, data, label) {
+  if (!session) return;
+  const t = transferRow({ dir: "out", name: label ?? name, size: data.length, done_bytes: 0, started: performance.now() });
+  transfers.push(t);
+  try {
+    t.ms = await session.send_file(name, data, (n) => {
+      t.done_bytes = n;
+      drawTransfer(t);
+    });
+    t.done_bytes = data.length;
+    t.finished = true;
+    t.route = session.route();
+    log(`sent ${label ?? name}: ${bytes(t.size)} in ${ms(t.ms)} over ${t.route}`);
+  } catch (e) {
+    t.error = `failed: ${e.message ?? e}`;
+    log(`send ${label ?? name}: ${e.message ?? e}`);
+  }
+  drawTransfer(t);
+}
+
+const incoming = new Map();
+function onFile(f) {
+  const key = f.name;
+  let t = incoming.get(key);
+  if (!t) {
+    t = transferRow({ dir: "in", name: f.speed_test ? "Speed test" : f.name, size: f.size, done_bytes: 0, started: performance.now() });
+    transfers.push(t);
+    incoming.set(key, t);
+  }
+  t.done_bytes = f.received;
+  if (f.error) t.error = f.error;
+  if (f.done) {
+    incoming.delete(key);
+    if (!f.error) {
+      t.finished = true;
+      t.ms = f.ms;
+      t.route = session?.route();
+      log(`received ${f.speed_test ? "speed test" : f.name}: ${bytes(f.size)} in ${ms(f.ms)}`);
+      if (f.data) {
+        const url = URL.createObjectURL(new Blob([f.data]));
+        const a = el("a", null, f.name);
+        a.href = url;
+        a.download = f.name;
+        t.ui.name.textContent = "↓ ";
+        t.ui.name.append(a);
+      }
+    }
+  }
+  drawTransfer(t);
+}
+
+async function sendFiles(files) {
+  for (const f of files) {
+    if (f.size > 512 * 1024 * 1024) {
+      toast(`${f.name} is over 512 MB`);
+      continue;
+    }
+    await sendBytes(f.name, new Uint8Array(await f.arrayBuffer()));
+  }
+}
+$("fileIn").onchange = () => {
+  sendFiles([...$("fileIn").files]);
+  $("fileIn").value = "";
+};
+const drop = $("drop");
+drop.ondragover = (e) => {
+  e.preventDefault();
+  drop.classList.add("over");
+};
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = (e) => {
+  e.preventDefault();
+  drop.classList.remove("over");
+  sendFiles([...e.dataTransfer.files]);
+};
+document.querySelectorAll("[data-mb]").forEach((b) => {
+  b.onclick = () => {
+    const mb = Number(b.dataset.mb);
+    // Random bytes, so nothing on the path can compress them.
+    const data = new Uint8Array(mb << 20);
+    for (let i = 0; i < data.length; i += 65536) crypto.getRandomValues(data.subarray(i, i + 65536));
+    sendBytes(`.hp2p-speedtest-${mb}MB`, data, `Speed test, ${mb} MB`);
+  };
+});
+
+// ---------- debug report ----------
+
+function debugReport() {
+  const sorted = [...pings].sort((a, b) => a - b);
+  return {
+    hp2p: version(),
+    made_at: new Date().toISOString(),
+    page: location.origin + location.pathname, // no code, no query
+    worker: WORKER,
+    user_agent: navigator.userAgent,
+    options,
+    connected: !!session,
+    role: session?.role() ?? null,
+    peer: session ? session.peer().slice(0, 8) : null, // a prefix only
+    route_now: session?.route() ?? null,
+    route_rtt_ms: session?.route_rtt_ms() ?? null,
+    ping_ms: pings.length ? { last: pings.at(-1), median: sorted[sorted.length >> 1], min: sorted[0], max: sorted.at(-1), samples: [...pings] } : null,
+    transfers: transfers.map((t) => ({
+      dir: t.dir,
+      speed_test: t.name.startsWith("Speed test"),
+      bytes: t.size,
+      ms: t.ms ?? null,
+      route: t.route ?? null,
+      error: t.error ?? null,
+    })),
+    report: lastReport,
+    events,
+  };
+}
+async function copy(text, done) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(done);
+  } catch {
+    // Clipboard blocked (insecure context or permission): offer a download instead.
+    const a = el("a");
+    a.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    a.download = "hp2p-debug-report.json";
+    a.click();
+    toast("Saved as a file instead");
+  }
+}
+$("copyReport").onclick = () => copy(JSON.stringify(debugReport(), null, 2), "Debug report copied");
+
+// ---------- start ----------
+
+drawLadder();
 await init();
 wasmReady = true;
 if (params.has("noreports")) set_error_reports(false);
+$("version").textContent = `v${version()}`;
 renderSaved();
-const fromLink = decodeURIComponent(location.hash.slice(1));
+const fromLink = decodeURIComponent(location.hash.slice(1)).trim();
 if (fromLink) {
   $("codeIn").value = fromLink;
-  start(() => join(WORKER, fromLink, log, webrtc()));
+  start(() => join(WORKER, fromLink, log, options.webrtc));
 }

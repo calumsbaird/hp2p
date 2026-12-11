@@ -65,6 +65,13 @@ fn serve(s: Arc<Session>) {
                             println!("CHAT {m}");
                         }
                     }
+                    Ok(Incoming::File(send, mut recv)) => match demo::read_file_header(&mut recv).await {
+                        Ok(h) => match demo::receive_file(send, recv, h.size, false, |_| {}).await {
+                            Ok((_, d)) => println!("FILE {} {} bytes in {} ms", h.name, h.size, d.as_millis()),
+                            Err(e) => eprintln!("file {}: {e:#}", h.name),
+                        },
+                        Err(e) => eprintln!("file: {e:#}"),
+                    },
                     Err(e) => eprintln!("stream: {e:#}"),
                 }
             });
@@ -74,6 +81,16 @@ fn serve(s: Arc<Session>) {
         let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
         let mut out: Option<ChatOut> = None;
         while let Ok(Some(line)) = lines.next_line().await {
+            // "/speed 16" sends a 16 MB speed test instead of a chat line.
+            if let Some(mb) = line.strip_prefix("/speed ").and_then(|x| x.trim().parse::<usize>().ok()) {
+                let data = vec![0u8; mb << 20];
+                let name = format!("{}-{mb}MB", demo::SPEED_TEST_PREFIX);
+                match demo::send_file(&s, &name, &data, |_| {}).await {
+                    Ok(d) => println!("SENT {mb} MB in {} ms", d.as_millis()),
+                    Err(e) => eprintln!("speed: {e:#}"),
+                }
+                continue;
+            }
             if out.is_none() {
                 out = ChatOut::open(&s).await.ok();
             }
