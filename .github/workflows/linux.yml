@@ -75,15 +75,15 @@ jobs:
       - name: Package
         run: |
           name="hp2p-${{ matrix.arch }}-linux"
-          mkdir -p dist
+          mkdir -p pkg
           strip "target/$TARGET/release/hp2p"
-          tar -C "target/$TARGET/release" -czf "dist/$name.tar.gz" hp2p
-          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
-          ls -l dist
+          tar -C "target/$TARGET/release" -czf "pkg/$name.tar.gz" hp2p
+          (cd pkg && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          ls -l pkg
       - uses: actions/upload-artifact@v4
         with:
           name: hp2p-${{ matrix.arch }}-linux
-          path: dist/*
+          path: pkg/*
 
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && inputs.commit == ''
