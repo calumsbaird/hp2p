@@ -21,13 +21,13 @@ Like [Happy Eyeballs](https://www.rfc-editor.org/rfc/rfc8305), HP2P races every 
 
 `hp2p` is one binary that is both a background daemon and its client, like Tailscale or Syncthing. The daemon keeps every paired device's pinned keys and a warm connection to each, so the move from the relay to a direct path happens once. Each command opens a new stream on that connection.
 
-Install it on Linux (static x86_64 and aarch64 builds come with each release; the download's SHA-256 is checked):
+Install it on Linux (static x86_64 and aarch64 builds of each change to main; the download's SHA-256 is checked):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/calumsbaird/hp2p/main/install.sh | sh
+curl -fsSL https://get.csbaird.com/hp2p/install.sh | sh
 ```
 
-It installs to `~/.local/bin` (set `HP2P_INSTALL_DIR` to change that). Or build it from source with `cargo install --git https://github.com/calumsbaird/hp2p hp2p --bin hp2p`.
+It installs to `~/.local/bin` (set `HP2P_INSTALL_DIR` to change that). `HP2P_VERSION=<commit>` installs the build of one commit, by its first 12 characters, and `hp2p --version` shows which commit you have. Or build it from source with `cargo install --git https://github.com/calumsbaird/hp2p hp2p --bin hp2p`.
 
 ```sh
 hp2p up --worker https://your-worker.example.com   # start the daemon (or set HP2P_WORKER)
@@ -76,6 +76,7 @@ npm test
 
 - `crates/hp2p`: the library (sessions, pairing, WebRTC and HTTPS-polling transports for iroh, connection reports) and `hp2p-node`. The same crate compiles to WebAssembly for browsers; `src/wasm_api.rs` is the JavaScript API.
 - `worker`: the connection manager as a Cloudflare Worker template: pairing mailboxes, an iroh relay per room (WebSocket and HTTPS polling), ICE servers, rate limits, telemetry, and the demo page. Import it from your own Worker or deploy it as is; account, limits and TURN credentials come from your config and secrets.
+- `dist`: the download server for Linux builds (see Builds below).
 - `vendor/iroh`: iroh 1.7.0 with a small patch. See `vendor/README.md`.
 - `test`: Worker tests are in `worker/test`; `test/browser-in-node.mjs` runs the browser build in Node with a WebRTC polyfill.
 
@@ -149,6 +150,13 @@ Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 
 ## Intent
 
 See [INTENT.md](INTENT.md).
+
+
+## Builds
+
+There are no GitHub releases yet. After each merge to main that touches Rust or `install.sh`, CI builds static x86_64 and aarch64 binaries and uploads them, with SHA-256 checksums and `install.sh`, to a small download server (`dist/worker.js`, a Cloudflare Worker over an R2 bucket). Each build is kept under its commit (`/hp2p/<commit>/...`, the newest 30 are kept), and `/hp2p/latest.json` points at the one `install.sh` fetches. The server checks every checksum before moving that pointer, and it accepts uploads only with a GitHub OIDC token from this repository's `linux.yml` on main, so no keys are stored anywhere.
+
+To roll back, run the "Linux binaries" workflow by hand on main and give the 12-character commit of an earlier build. `node dist/test.mjs` tests the server and `install.sh` locally in a few seconds.
 
 ## Licence
 

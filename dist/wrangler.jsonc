@@ -1,0 +1,17 @@
+// Template for the download server. Set the bucket and your own route or custom domain
+// when you deploy it; nothing here is tied to one account.
+{
+  "name": "hp2p-dist",
+  "main": "worker.js",
+  "compatibility_date": "2025-11-01",
+  "r2_buckets": [{ "binding": "BUILDS", "bucket_name": "hp2p-builds" }],
+  "vars": {
+    "PREFIX": "hp2p",
+    "REPOSITORY": "calumsbaird/hp2p",
+    "REPOSITORY_ID": "1493102712",
+    "WORKFLOW": "linux.yml",
+    "AUDIENCE": "hp2p-dist",
+    "KEEP": "30"
+  },
+  "observability": { "enabled": true }
+}
