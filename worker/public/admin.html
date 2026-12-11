@@ -66,6 +66,7 @@ async function load(e) {
     card("Relay", table(s.relay)) +
     card("Started on", table(s.sessions.started_on)) +
     card("Settled on", table(s.sessions.selected_route)) +
+    card("Key exchange", table(s.sessions.key_exchange)) +
     card("Time to first byte (ms)", table(s.sessions.first_byte_ms)) +
     card("Time to upgrade (ms)", table(s.sessions.upgrade_ms)) +
     card("Blocked routes and why", table(blocked)) +

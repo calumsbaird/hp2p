@@ -45,6 +45,7 @@ export class Telemetry extends DurableObject<Env> {
     const blocked: Record<string, Record<string, number>> = {};
     const rateLimited: Record<string, number> = {};
     const errors: Record<string, number> = {};
+    const keyExchange: Record<string, number> = {};
     const upgradeMs: number[] = [];
     const firstByteMs: number[] = [];
     for (const r of rows) {
@@ -68,6 +69,7 @@ export class Telemetry extends DurableObject<Env> {
       } else if (r.kind === "connection_report") {
         if (d.selected) selected[d.selected] = (selected[d.selected] ?? 0) + 1;
         if (d.started_on) startedOn[d.started_on] = (startedOn[d.started_on] ?? 0) + 1;
+        if (d.key_exchange) keyExchange[d.key_exchange] = (keyExchange[d.key_exchange] ?? 0) + 1;
         if (typeof d.upgrade_ms === "number") upgradeMs.push(d.upgrade_ms);
         if (typeof d.first_byte_ms === "number") firstByteMs.push(d.first_byte_ms);
         for (const route of d.routes ?? []) {
@@ -89,6 +91,7 @@ export class Telemetry extends DurableObject<Env> {
       sessions: {
         started_on: startedOn,
         selected_route: selected,
+        key_exchange: keyExchange,
         upgrade_ms: percentiles(upgradeMs),
         first_byte_ms: percentiles(firstByteMs),
         blocked_routes: blocked,

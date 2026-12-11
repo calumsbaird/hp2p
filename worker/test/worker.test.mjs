@@ -293,6 +293,7 @@ test("connection report is sanitised and summarised", async () => {
         { route: "webrtc-srflx", state: "selected", rtt_ms: 18 },
         { route: "turn-udp", state: "skipped" },
       ],
+      key_exchange: "X25519MLKEM768",
     }),
   });
   assert.equal(r.status, 204);
@@ -300,6 +301,7 @@ test("connection report is sanitised and summarised", async () => {
     await fetch(`${BASE}/admin/telemetry?recent=200`, { headers: { authorization: "Bearer dev-only-token" } })
   ).json();
   assert.ok(t.summary.sessions.selected_route["webrtc-srflx"] >= 1);
+  assert.ok(t.summary.sessions.key_exchange["X25519MLKEM768"] >= 1);
   assert.ok(t.summary.sessions.blocked_routes["webrtc-host"]["no shared LAN"] >= 1);
   assert.ok(t.summary.relay.sessions >= 1, "relay sessions recorded on disconnect");
   assert.ok(t.summary.pairing.paired >= 1);

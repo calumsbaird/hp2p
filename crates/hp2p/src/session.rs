@@ -297,6 +297,7 @@ impl Session {
         let poll = PollRelay::new(me);
         #[allow(unused_mut)]
         let mut b = Endpoint::builder(presets::Minimal)
+            .crypto_provider(crypto_provider())
             .secret_key(sk.clone())
             .relay_mode(RelayMode::Custom(relay_map(&room_url)))
             .add_custom_transport(Arc::new(transport.clone()))
@@ -392,6 +393,7 @@ impl Session {
         };
         let first_byte = started.elapsed().as_secs_f64() * 1000.0;
         report.first_byte_ms = Some(first_byte);
+        report.key_exchange = key_exchange(&conn);
 
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let (app_tx, app_rx) = mpsc::channel(16);
@@ -408,8 +410,9 @@ impl Session {
             started,
         };
         ctx.event(format!(
-            "connected through the relay ({}) in {first_byte:.0} ms",
-            if polling { "HTTPS polling" } else { "WebSocket" }
+            "connected through the relay ({}) in {first_byte:.0} ms, key exchange {}",
+            if polling { "HTTPS polling" } else { "WebSocket" },
+            ctx.report.lock().unwrap().key_exchange.as_deref().unwrap_or("unknown"),
         ));
 
         // Accept loop: signal streams and app streams.
@@ -733,4 +736,26 @@ fn note_webrtc(
         local.iter().map(|(t, p)| format!("{t}/{p}")).collect::<Vec<_>>().join(" "),
         remote.iter().map(|(t, p)| format!("{t}/{p}")).collect::<Vec<_>>().join(" ")
     ));
+}
+
+/// The TLS crypto for iroh's QUIC handshake: ring, offering the post-quantum hybrid
+/// X25519MLKEM768 first and the classical groups after it. Two current builds agree on the
+/// hybrid; an older build that only knows X25519 still connects, classically. Identities
+/// stay Ed25519, so pairings and saved records don't change.
+#[allow(deprecated)] // ring has no ML-KEM of its own; noq-proto supplies X25519MLKEM768.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::ring::{default_provider, kx_group};
+    let kx_groups = vec![
+        noq_proto::crypto::rustls::X25519MLKEM768,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+        kx_group::SECP384R1,
+    ];
+    Arc::new(rustls::crypto::CryptoProvider { kx_groups, ..default_provider() })
+}
+
+/// The key exchange group the handshake agreed on, e.g. "X25519MLKEM768" or "X25519".
+fn key_exchange(conn: &Connection) -> Option<String> {
+    let data = conn.handshake_data()?.downcast::<noq_proto::crypto::rustls::HandshakeData>().ok()?;
+    data.negotiated_key_exchange_group.map(|g| format!("{g:?}"))
 }
