@@ -101,7 +101,7 @@ Exceptions in the Worker itself are recorded the same way (`worker.exception`) a
 
 ## Limits on a public instance
 
-Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 relay connections, 20 connection reports 20 error reports and 20 ICE requests (reports and error reports share one limit). Each pair's room may relay 1 GB a day; direct paths don't count. All set in `worker/wrangler.jsonc`.
+Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 relay connections, 20 connection and error reports together, and 20 ICE requests. Each pair's room may relay 1 GB a day; direct paths don't count. All set in `worker/wrangler.jsonc`.
 
 ## Intent
 
