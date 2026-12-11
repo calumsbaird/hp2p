@@ -2,7 +2,7 @@
   "name": "hp2p",
   "version": "0.1.0",
   "description": "HP2P (Happy 2P Eyeballs): the connection manager Worker and the browser package, for import into your own Cloudflare Worker.",
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "type": "module",
   "exports": {
     "./worker": "./worker/src/index.ts",
