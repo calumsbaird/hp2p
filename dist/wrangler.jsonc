@@ -1,4 +1,4 @@
-// Template for the download server. Set the bucket and your own route or custom domain
+// Template for the download server. Set the bucket, and a route, custom domain or workers.dev
 // when you deploy it; nothing here is tied to one account.
 {
   "name": "hp2p-dist",

@@ -1,13 +1,13 @@
 #!/bin/sh
 # Installs the latest hp2p build for Linux (x86_64 or aarch64).
-#   curl -fsSL https://get.csbaird.com/hp2p/install.sh | sh
+#   curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh
 # Set HP2P_INSTALL_DIR to choose where it goes (default ~/.local/bin), and HP2P_VERSION to pick
 # the build of one commit by its first 12 characters (default: the latest). HP2P_DIST sets where
 # builds are downloaded from.
 set -eu
 
 repo="calumsbaird/hp2p"
-dist="${HP2P_DIST:-https://get.csbaird.com/hp2p}"
+dist="${HP2P_DIST:-https://hp2p-dist.csbaird.workers.dev/hp2p}"
 dir="${HP2P_INSTALL_DIR:-$HOME/.local/bin}"
 
 [ "$(uname -s)" = "Linux" ] || { echo "hp2p: only Linux binaries are published; build from source elsewhere" >&2; exit 1; }
