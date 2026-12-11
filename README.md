@@ -85,11 +85,23 @@ npm install github:calumsbaird/hp2p#<commit>
 export { default, Room, Mailbox, Telemetry } from "hp2p/worker";
 ```
 
-Your `wrangler.jsonc` needs, as in `worker/wrangler.jsonc`: the `ROOM`, `MAILBOX` and `TELEMETRY` Durable Objects (SQLite), the five `RL_*` rate limiters, `"assets": { "directory": "./node_modules/hp2p/worker/public", "binding": "ASSETS" }` for the demo page, and the vars `RELAY_DAILY_MB` and `TURN_KEY_ID` (empty for STUN only). Secrets: `ADMIN_TOKEN` (telemetry), and `TURN_API_TOKEN` if you use Cloudflare TURN. The built browser package is committed in `worker/public/pkg`; rebuild it with `scripts/build-web.sh` after changing the crate.
+Your `wrangler.jsonc` needs, as in `worker/wrangler.jsonc`: the `ROOM`, `MAILBOX` and `TELEMETRY` Durable Objects (SQLite), the five `RL_*` rate limiters, `"assets": { "directory": "./node_modules/hp2p/worker/public", "binding": "ASSETS" }` for the demo page, and the vars `RELAY_DAILY_MB` and `TURN_KEY_ID` (empty for STUN only). Turn on `"observability": { "enabled": true }` so Workers Logs keeps the Worker's exceptions. Secrets: `ADMIN_TOKEN` (the admin pages stay closed, answering 503, until it is set), and `TURN_API_TOKEN` if you use Cloudflare TURN. The built browser package is committed in `worker/public/pkg`; rebuild it with `scripts/build-web.sh` after changing the crate.
+
+## Error reports
+
+When something fails, the `hp2p` daemon and CLI, `hp2p-node`, the browser library and the demo page send a short report to the Worker they use (`POST /errors`): an error code such as `pair.join` or `session.reconnect`, the component, version, platform, the stage it failed at (pairing, relay, upgrade), a random id for that run, a short message and its last 30 log lines. The Worker removes anything that looks like an IP address, a pairing code, a key, an email address or a URL query before storing it, adds country and network (ASN), and keeps it 30 days. Contents, keys and codes are never sent. Each code is sent at most once every 10 minutes per run, and typing mistakes (an unknown peer name, a missing file) aren't sent. Turn it off with `HP2P_NO_ERROR_REPORTS=1`, `set_error_reports(false)` in the library, or `?noreports=1` on the demo page.
+
+The operator reads them at `/admin` (Errors by code) or as JSON:
+
+```sh
+curl -H "authorization: Bearer $ADMIN_TOKEN" "https://YOUR-WORKER/admin/errors?hours=24"   # &code=pair.join to filter
+```
+
+Exceptions in the Worker itself are recorded the same way (`worker.exception`) and logged to Workers Logs.
 
 ## Limits on a public instance
 
-Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 relay connections, 20 connection reports and 20 ICE requests. Each pair's room may relay 1 GB a day; direct paths don't count. All set in `worker/wrangler.jsonc`.
+Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 relay connections, 20 connection and error reports together, and 20 ICE requests. Each pair's room may relay 1 GB a day; direct paths don't count. All set in `worker/wrangler.jsonc`.
 
 ## Intent
 

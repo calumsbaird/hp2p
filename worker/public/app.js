@@ -1,6 +1,6 @@
 // Demo page glue. All networking, pairing and encryption is the Rust library compiled to
 // WebAssembly (pkg/hp2p.js); this file only wires it to the page and keeps saved pairings.
-import init, { host, join, reconnect, qr_svg } from "./pkg/hp2p.js";
+import init, { host, join, reconnect, qr_svg, report_error, set_error_reports } from "./pkg/hp2p.js";
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -13,6 +13,16 @@ const log = (m) => {
   $("log").textContent += `${t}  ${m}\n`;
   $("log").scrollTop = 1e9;
 };
+// Errors the library doesn't catch itself go to the Worker's error log too (code, a short
+// message and the recent log lines; no addresses, codes or keys). ?noreports=1 turns it off.
+let wasmReady = false;
+const reportPageError = (code, msg) => {
+  if (!wasmReady || params.has("noreports")) return;
+  try { report_error(WORKER, code, "page", String(msg ?? "").slice(0, 300)); } catch {}
+};
+addEventListener("error", (e) => reportPageError("page.error", `${e.message} at ${(e.filename ?? "").split("/").pop()}:${e.lineno}`));
+addEventListener("unhandledrejection", (e) => reportPageError("page.rejection", e.reason?.message ?? e.reason));
+
 const chatLine = (who, m) => {
   $("chatlog").textContent += `${who}: ${m}\n`;
   $("chatlog").scrollTop = 1e9;
@@ -157,6 +167,8 @@ $("closeBtn").onclick = async () => {
 };
 
 await init();
+wasmReady = true;
+if (params.has("noreports")) set_error_reports(false);
 renderSaved();
 const fromLink = decodeURIComponent(location.hash.slice(1));
 if (fromLink) {

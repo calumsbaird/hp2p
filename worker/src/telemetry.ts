@@ -3,8 +3,9 @@
 // Recorded: relay sessions (transport, protocol version, duration, bytes, country, ASN),
 // pairing outcomes, ICE server hand-outs, and each client's connection report (which
 // routes it tried, which worked, which were blocked and why, which one it settled on, and
-// how long the upgrade took), rate limit hits and rooms over their relay budget. Never recorded: IP addresses, packet contents, pairing
-// codes, keys. Endpoint ids are cut to 8 hex characters.
+// how long the upgrade took), rate limit hits, rooms over their relay budget, and error
+// reports from clients and the Worker (errors.ts scrubs them first). Never recorded: IP
+// addresses, packet contents, pairing codes, keys. Endpoint ids are cut to 8 hex characters.
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
@@ -43,6 +44,7 @@ export class Telemetry extends DurableObject<Env> {
     const startedOn: Record<string, number> = {};
     const blocked: Record<string, Record<string, number>> = {};
     const rateLimited: Record<string, number> = {};
+    const errors: Record<string, number> = {};
     const upgradeMs: number[] = [];
     const firstByteMs: number[] = [];
     for (const r of rows) {
@@ -59,6 +61,8 @@ export class Telemetry extends DurableObject<Env> {
         rateLimited[d.kind] = (rateLimited[d.kind] ?? 0) + 1;
       } else if (r.kind === "relay_budget_exceeded") {
         rateLimited["relay_budget"] = (rateLimited["relay_budget"] ?? 0) + 1;
+      } else if (r.kind === "client_error") {
+        errors[d.code] = (errors[d.code] ?? 0) + 1;
       } else if (r.kind === "pairing") {
         pairing[d.event] = (pairing[d.event] ?? 0) + 1;
       } else if (r.kind === "connection_report") {
@@ -81,6 +85,7 @@ export class Telemetry extends DurableObject<Env> {
       relay,
       pairing,
       rate_limited: rateLimited,
+      errors,
       sessions: {
         started_on: startedOn,
         selected_route: selected,
@@ -89,6 +94,38 @@ export class Telemetry extends DurableObject<Env> {
         blocked_routes: blocked,
       },
     };
+  }
+
+  /** Error reports since `sinceMs`, grouped by code, plus the most recent ones in full. */
+  async errors(sinceMs: number, code: string | undefined, limit: number): Promise<unknown> {
+    const rows = this.ctx.storage.sql
+      .exec<{ ts: number; data: string }>(
+        "SELECT ts, data FROM events WHERE kind = 'client_error' AND ts >= ? ORDER BY ts DESC",
+        sinceMs,
+      )
+      .toArray();
+    const groups: Record<string, any> = {};
+    const recent: unknown[] = [];
+    for (const r of rows) {
+      const d = JSON.parse(r.data);
+      const at = new Date(r.ts).toISOString();
+      const g = (groups[d.code] ??= {
+        code: d.code, count: 0, first_at: at, last_at: at, last_message: d.message,
+        components: {}, stages: {}, versions: {}, platforms: {}, runs: new Set<string>(),
+      });
+      g.count++;
+      g.first_at = at; // rows come newest first
+      for (const [k, f] of [["components", "component"], ["stages", "stage"], ["versions", "version"], ["platforms", "platform"]] as const) {
+        const v = d[f] ?? "?";
+        g[k][v] = (g[k][v] ?? 0) + 1;
+      }
+      if (d.session) g.runs.add(d.session);
+      if ((!code || d.code === code) && recent.length < Math.min(limit, 200)) recent.push({ at, ...d });
+    }
+    const list = Object.values(groups)
+      .map((g: any) => ({ ...g, runs: g.runs.size }))
+      .sort((a: any, b: any) => b.count - a.count);
+    return { since: new Date(sinceMs).toISOString(), total: rows.length, groups: list, recent };
   }
 
   async recent(limit: number): Promise<unknown[]> {

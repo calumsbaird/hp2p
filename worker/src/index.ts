@@ -11,7 +11,9 @@
 //   GET  /p/<room>/poll/recv
 //   GET  /p/<room>/ice?id&ts&sig     STUN/TURN servers for room members
 //   POST /p/<room>/report            a client's connection report (telemetry)
+//   POST /errors                     a client's error report (telemetry, see errors.ts)
 //   GET  /admin/telemetry            summary + recent events (Bearer ADMIN_TOKEN)
+//   GET  /admin/errors?hours&code    errors grouped by code, with recent ones (Bearer ADMIN_TOKEN)
 //   GET  /health                     health check
 //   anything else                    static assets: the demo page (/), telemetry view (/admin)
 
@@ -19,6 +21,7 @@ export { Room } from "./room";
 export { Mailbox } from "./mailbox";
 export { Telemetry } from "./telemetry";
 import { limited } from "./limits";
+import { clientError, workerError } from "./errors";
 import type { Room } from "./room";
 import type { Mailbox } from "./mailbox";
 import type { Telemetry } from "./telemetry";
@@ -27,7 +30,7 @@ export interface Env {
   ROOM: DurableObjectNamespace<Room>;
   MAILBOX: DurableObjectNamespace<Mailbox>;
   TELEMETRY: DurableObjectNamespace<Telemetry>;
-  ADMIN_TOKEN: string;
+  ADMIN_TOKEN?: string;
   TURN_KEY_ID?: string;
   TURN_API_TOKEN?: string;
   ICE_SERVERS?: string; // JSON array of RTCIceServer; dev/test override of the STUN list
@@ -49,9 +52,15 @@ const CORS = {
 };
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-    const res = await route(request, env);
+    let res: Response;
+    try {
+      res = await route(request, env);
+    } catch (e) {
+      ctx.waitUntil(workerError(env, request, e));
+      res = new Response("internal error", { status: 500 });
+    }
     if (res.status === 101) return res;
     const h = new Headers(res.headers);
     for (const [k, v] of Object.entries(CORS)) h.set(k, v);
@@ -99,10 +108,26 @@ async function route(request: Request, env: Env): Promise<Response> {
     return env.ROOM.get(env.ROOM.idFromName(roomId)).fetch(request);
   }
 
+  if (path === "/errors" && request.method === "POST") {
+    const no = await limited(env, "report", request);
+    if (no) return no;
+    return clientError(request, env);
+  }
+
+  if (path.startsWith("/admin/")) {
+    const denied = adminDenied(request, env, url);
+    if (denied) return denied;
+  }
+
+  if (path === "/admin/errors") {
+    const t = env.TELEMETRY.get(env.TELEMETRY.idFromName("global"));
+    const hours = Number(url.searchParams.get("hours") ?? "24");
+    return Response.json(
+      await t.errors(Date.now() - hours * 3600_000, url.searchParams.get("code") ?? undefined, Number(url.searchParams.get("recent") ?? "50")),
+    );
+  }
+
   if (path === "/admin/telemetry") {
-    if (request.headers.get("authorization") !== `Bearer ${env.ADMIN_TOKEN}`) {
-      return new Response("unauthorized", { status: 401 });
-    }
     const t = env.TELEMETRY.get(env.TELEMETRY.idFromName("global"));
     const hours = Number(url.searchParams.get("hours") ?? "24");
     return Response.json({
@@ -113,6 +138,20 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (env.ASSETS) return env.ASSETS.fetch(request);
   return new Response("not found", { status: 404 });
+}
+
+// The admin routes need ADMIN_TOKEN (a secret). With no token set they are closed, and the
+// development token only works on localhost.
+function adminDenied(request: Request, env: Env, url: URL): Response | null {
+  const token = env.ADMIN_TOKEN ?? "";
+  if (!token) return new Response("admin token not set (wrangler secret put ADMIN_TOKEN)", { status: 503 });
+  const local = url.hostname === "127.0.0.1" || url.hostname === "localhost";
+  if (token === "dev-only-token" && !local) return new Response("the development admin token only works locally", { status: 403 });
+  const got = request.headers.get("authorization") ?? "";
+  const want = `Bearer ${token}`;
+  let diff = got.length ^ want.length;
+  for (let i = 0; i < Math.min(got.length, want.length); i++) diff |= got.charCodeAt(i) ^ want.charCodeAt(i);
+  return diff === 0 ? null : new Response("unauthorized", { status: 401 });
 }
 
 // A connection report from a client: which routes it tried and what happened. Only the

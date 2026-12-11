@@ -125,30 +125,36 @@ async fn open_mailbox(opts: &Options, nameplate: u32) -> Result<AnyMailbox> {
 /// Reserve a code on the Worker. Show `code` to the user, then call [`Hosting::wait`].
 pub async fn host(opts: Options) -> Result<Hosting> {
     use_proxy(&opts);
-    let v = platform::http_post_json(&format!("{}/pair/allocate", opts.base()), &serde_json::json!({})).await?;
-    let n: u32 = v["nameplate"].as_str().ok_or_else(|| anyhow!("no nameplate"))?.parse()?;
+    let pairing = crate::errors::Stage("pairing");
+    let v = platform::http_post_json(&format!("{}/pair/allocate", opts.base()), &serde_json::json!({}))
+        .await
+        .context(pairing)?;
+    let n: u32 = v["nameplate"].as_str().ok_or_else(|| anyhow!("no nameplate")).context(pairing)?.parse().context(pairing)?;
     let code = Code::random(n);
-    let mailbox = open_mailbox(&opts, n).await?;
+    let mailbox = open_mailbox(&opts, n).await.context(pairing)?;
     let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
     Ok(Hosting { code, mailbox, sk, opts })
 }
 
 impl Hosting {
     pub async fn wait(mut self) -> Result<Session> {
-        let paired = pairing::run(&mut self.mailbox, &self.code, true, self.sk.public(), IS_BROWSER).await?;
+        let paired = pairing::run(&mut self.mailbox, &self.code, true, self.sk.public(), IS_BROWSER)
+            .await
+            .context(crate::errors::Stage("pairing"))?;
         drop(self.mailbox);
-        Session::establish(self.opts, self.sk, paired).await
+        Session::establish(self.opts, self.sk, paired).await.context(crate::errors::Stage("relay"))
     }
 }
 
 /// Join with a code the other side shows.
 pub async fn join(opts: Options, code: &str) -> Result<Session> {
-    let code = Code::parse(code)?;
+    let pairing = crate::errors::Stage("pairing");
+    let code = Code::parse(code).context(pairing)?;
     let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
-    let mut mb = open_mailbox(&opts, code.nameplate).await?;
-    let paired = pairing::run(&mut mb, &code, false, sk.public(), IS_BROWSER).await?;
+    let mut mb = open_mailbox(&opts, code.nameplate).await.context(pairing)?;
+    let paired = pairing::run(&mut mb, &code, false, sk.public(), IS_BROWSER).await.context(pairing)?;
     drop(mb);
-    Session::establish(opts, sk, paired).await
+    Session::establish(opts, sk, paired).await.context(crate::errors::Stage("relay"))
 }
 
 /// A pairing to keep: enough to reconnect later with no code. Both sides pin each other's
@@ -195,8 +201,11 @@ pub async fn reconnect(mut opts: Options, record: &PairRecord) -> Result<Session
     if opts.worker.is_empty() {
         opts.worker = record.worker.clone();
     }
-    let sk = record.secret()?;
-    let mut s = Session::establish(opts, sk, record.paired()?).await?;
+    let local = crate::errors::Stage("local");
+    let sk = record.secret().context(local)?;
+    let mut s = Session::establish(opts, sk, record.paired().context(local)?)
+        .await
+        .context(crate::errors::Stage("relay"))?;
     s.saved = true;
     Ok(s)
 }
@@ -234,6 +243,7 @@ impl Ctx {
     fn event(&self, s: impl Into<String>) {
         let s = s.into();
         tracing::info!("{s}");
+        crate::errors::log(s.clone());
         let _ = self.events.send(s);
     }
 }
