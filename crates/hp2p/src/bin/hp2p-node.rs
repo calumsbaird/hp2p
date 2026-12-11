@@ -139,10 +139,24 @@ async fn run_session(s: Session, secs: u64) -> Result<()> {
 fn main() {
     // Exit straight away when done: the stdin reader would otherwise keep the runtime up.
     let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let args: Vec<String> = std::env::args().collect();
     let code = match rt.block_on(run()) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e:#}");
+            // Report it to the Worker's telemetry (see hp2p::errors; HP2P_NO_ERROR_REPORTS=1 turns it off).
+            // Mistyped commands are not errors worth reporting.
+            let msg = format!("{e}");
+            let cmd = args.iter().skip(1).find(|a| ["host", "join", "connect"].contains(&a.as_str()));
+            let Some(cmd) = cmd.filter(|_| !msg.starts_with("unknown command") && !msg.starts_with("usage")) else {
+                std::process::exit(1);
+            };
+            let worker = arg_value(&args, "--worker")
+                .or_else(|| std::env::var("HP2P_WORKER").ok().filter(|w| !w.is_empty()))
+                .unwrap_or("http://127.0.0.1:8787".into());
+            let stage = hp2p::errors::stage_of(&e, "local");
+            let r = hp2p::errors::ErrorReport::new(&format!("node.{cmd}"), "node", stage, &e);
+            let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), hp2p::errors::report(&worker, r)).await });
             1
         }
     };

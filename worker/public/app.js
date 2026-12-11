@@ -1,7 +1,7 @@
 // Demo page glue. All networking, pairing and encryption is the Rust library compiled to
 // WebAssembly (pkg/hp2p.js); this file only draws the page, keeps saved pairings and
 // builds the debug report.
-import init, { host, join, reconnect, qr_svg, version } from "./pkg/hp2p.js";
+import init, { host, join, reconnect, qr_svg, version, report_error, set_error_reports } from "./pkg/hp2p.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => {
@@ -13,6 +13,18 @@ const el = (tag, cls, text) => {
 const params = new URLSearchParams(location.search);
 const WORKER = params.get("worker") ?? location.origin;
 const STORE = "hp2p.pairings";
+
+// Errors the library doesn't catch itself go to the Worker's error log too (code, a short
+// message and the recent log lines; no addresses, codes or keys). ?noreports=1 turns it off.
+let wasmReady = false;
+const reportPageError = (code, msg) => {
+  if (!wasmReady || params.has("noreports")) return;
+  try {
+    report_error(WORKER, code, "page", String(msg ?? "").slice(0, 300));
+  } catch {}
+};
+addEventListener("error", (e) => reportPageError("page.error", `${e.message} at ${(e.filename ?? "").split("/").pop()}:${e.lineno}`));
+addEventListener("unhandledrejection", (e) => reportPageError("page.rejection", e.reason?.message ?? e.reason));
 
 // ---------- the connection ladder: what each route is, in the order it's climbed ----------
 
@@ -210,6 +222,10 @@ function updateStats(report, route, rtt) {
   $("sUpgrade").textContent = report.upgrade_ms != null ? ms(report.upgrade_ms) : options.webrtc ? "–" : "off";
   $("sUpgradeHint").textContent =
     report.upgrade_ms != null ? `to ${routeName(report, report.selected)}` : options.webrtc ? "to a direct path" : "staying on the relay";
+  const kx = report.key_exchange;
+  $("kx").textContent = kx
+    ? `Encrypted end to end with TLS 1.3, key exchange ${kx}${/MLKEM/i.test(kx) ? " (post-quantum hybrid)" : ""}.`
+    : "";
   const direct = route && route !== "none" && !route.startsWith("relay");
   if (session) setStatus(direct ? "direct" : "relay", `Connected · ${routeName(report, route)}`);
 }
@@ -557,6 +573,8 @@ $("copyReport").onclick = () => copy(JSON.stringify(debugReport(), null, 2), "De
 
 drawLadder();
 await init();
+wasmReady = true;
+if (params.has("noreports")) set_error_reports(false);
 $("version").textContent = `v${version()}`;
 renderSaved();
 const fromLink = decodeURIComponent(location.hash.slice(1)).trim();

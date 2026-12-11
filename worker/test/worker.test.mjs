@@ -293,6 +293,7 @@ test("connection report is sanitised and summarised", async () => {
         { route: "webrtc-srflx", state: "selected", rtt_ms: 18 },
         { route: "turn-udp", state: "skipped" },
       ],
+      key_exchange: "X25519MLKEM768",
     }),
   });
   assert.equal(r.status, 204);
@@ -300,6 +301,7 @@ test("connection report is sanitised and summarised", async () => {
     await fetch(`${BASE}/admin/telemetry?recent=200`, { headers: { authorization: "Bearer dev-only-token" } })
   ).json();
   assert.ok(t.summary.sessions.selected_route["webrtc-srflx"] >= 1);
+  assert.ok(t.summary.sessions.key_exchange["X25519MLKEM768"] >= 1);
   assert.ok(t.summary.sessions.blocked_routes["webrtc-host"]["no shared LAN"] >= 1);
   assert.ok(t.summary.relay.sessions >= 1, "relay sessions recorded on disconnect");
   assert.ok(t.summary.pairing.paired >= 1);
@@ -307,6 +309,43 @@ test("connection report is sanitised and summarised", async () => {
   assert.equal(rep.secret, undefined, "unknown fields are dropped");
   const unauth = await fetch(`${BASE}/admin/telemetry`);
   assert.equal(unauth.status, 401);
+});
+
+test("error reports are scrubbed, grouped by code, and admin needs the token", async () => {
+  const run = randHex(6);
+  const post = (body) =>
+    fetch(`${BASE}/errors`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  for (let i = 0; i < 2; i++) {
+    const r = await post({
+      code: "test.boom",
+      component: "daemon",
+      version: "0.1.0",
+      platform: "linux-x86_64",
+      stage: "relay",
+      session: run,
+      message: "connect to 203.0.113.7:443 and [2001:db8::1]:9000 with code 4-apple-river failed",
+      log: ["+0.1s key " + "ab".repeat(32), "+0.2s https://x.example/p/room?token=secret", "+0.3s mail me@example.com"],
+      secret: "drop me",
+    });
+    assert.equal(r.status, 204);
+  }
+  assert.equal((await post({ message: "no code" })).status, 400);
+  assert.equal((await fetch(`${BASE}/errors`, { method: "POST", body: "{" })).status, 400);
+  const e = await (
+    await fetch(`${BASE}/admin/errors?hours=1&code=test.boom`, { headers: { authorization: "Bearer dev-only-token" } })
+  ).json();
+  const g = e.groups.find((x) => x.code === "test.boom");
+  assert.ok(g && g.count >= 2 && g.components.daemon >= 2 && g.stages.relay >= 2);
+  const x = e.recent.find((r) => r.session === run);
+  const all = JSON.stringify(x);
+  for (const bad of ["203.0.113.7", "2001:db8", "4-apple-river", "ab".repeat(12), "token=secret", "me@example.com", "drop me"]) {
+    assert.ok(!all.includes(bad), `stored report leaks ${bad}: ${all}`);
+  }
+  assert.ok(x.message.includes("<ip>") && x.message.includes("<code>"));
+  assert.equal((await fetch(`${BASE}/admin/errors`)).status, 401);
+  assert.equal((await fetch(`${BASE}/admin/errors`, { headers: { authorization: "Bearer wrong" } })).status, 401);
+  const t = await (await fetch(`${BASE}/admin/telemetry`, { headers: { authorization: "Bearer dev-only-token" } })).json();
+  assert.ok(t.summary.errors["test.boom"] >= 2);
 });
 
 let failed = 0;

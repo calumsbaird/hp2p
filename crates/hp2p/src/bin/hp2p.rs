@@ -21,6 +21,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use hp2p::{
     Options, PairRecord, Session,
     demo::{self, ChatOut},
+    errors::{self, ErrorReport},
 };
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
@@ -165,6 +166,13 @@ impl Daemon {
         let _ = self.events.send(v);
     }
 
+    /// Report an error to the Worker's telemetry in the background (see `hp2p::errors`).
+    fn report(&self, code: &str, stage: &'static str, e: &anyhow::Error) {
+        let worker = self.cfg.lock().unwrap().worker.clone();
+        let stage = errors::stage_of(e, stage);
+        errors::spawn_report(&worker, ErrorReport::new(code, "daemon", stage, e));
+    }
+
     fn opts(&self) -> Result<Options> {
         let worker = self.cfg.lock().unwrap().worker.clone();
         if worker.is_empty() {
@@ -233,6 +241,7 @@ fn unique_name(peers: &HashMap<String, Peer>, want: &str) -> String {
 /// Keep one peer connected: reconnect whenever the connection drops, with backoff.
 async fn peer_loop(d: D, name: String, mut first: Option<Session>) {
     let mut backoff = Duration::from_secs(1);
+    let mut failures = 0u32;
     loop {
         if d.stopped.lock().unwrap().contains(&name) {
             return;
@@ -253,6 +262,7 @@ async fn peer_loop(d: D, name: String, mut first: Option<Session>) {
         match s {
             Ok(s) => {
                 backoff = Duration::from_secs(1);
+                failures = 0;
                 let s = Arc::new(s);
                 {
                     let mut peers = d.peers.lock().unwrap();
@@ -272,6 +282,12 @@ async fn peer_loop(d: D, name: String, mut first: Option<Session>) {
                 d.emit(json!({"event": "disconnected", "peer": name, "reason": reason.to_string()}));
             }
             Err(e) => {
+                failures += 1;
+                // A peer that's simply offline fails every time; report an outage once, on
+                // the third failure in a row.
+                if failures == 3 {
+                    d.report("session.reconnect", "relay", &e);
+                }
                 d.set_state(&name, "retrying", Some(format!("{e:#}")));
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -305,6 +321,7 @@ fn serve_session(d: D, name: String, s: Arc<Session>) {
             let (d, name) = (d.clone(), name.clone());
             tokio::spawn(async move {
                 if let Err(e) = on_stream(d.clone(), &name, send, recv).await {
+                    d.report("stream.incoming", "stream", &e);
                     d.emit(json!({"event": "stream_error", "peer": name, "error": format!("{e:#}")}));
                 }
             });
@@ -502,6 +519,16 @@ async fn daemon(worker: Option<String>) -> Result<()> {
             }
         }
     }
+    // A crash from the last run, saved by the panic hook: report it now.
+    let crash = dir.join("last-crash.json");
+    if let Some(r) = std::fs::read(&crash).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+        let _ = std::fs::remove_file(&crash);
+        for l in r["log"].as_array().into_iter().flatten() {
+            errors::log(format!("(previous run) {}", l.as_str().unwrap_or("")));
+        }
+        let e = anyhow!("{}", r["message"].as_str().unwrap_or("panic"));
+        d.report("daemon.panic", "local", &e);
+    }
     d.emit(json!({"event": "up", "home": dir, "worker": d.cfg.lock().unwrap().worker, "peers": d.peers.lock().unwrap().len()}));
     loop {
         tokio::select! {
@@ -517,7 +544,19 @@ async fn daemon(worker: Option<String>) -> Result<()> {
                         _ => return,
                     };
                     let res = match serde_json::from_str::<Value>(&req) {
-                        Ok(v) => handle(d, v, &mut reply, lines).await,
+                        Ok(v) => {
+                            let cmd = str_arg(&v, "cmd").unwrap_or("none").chars().take(16).collect::<String>();
+                            let code = if cmd == "pair" {
+                                if str_arg(&v, "code").is_some() { "pair.join".to_string() } else { "pair.host".to_string() }
+                            } else {
+                                format!("cmd.{cmd}")
+                            };
+                            let r = handle(d.clone(), v, &mut reply, lines).await;
+                            if let Some(e) = r.as_ref().err().filter(|e| !is_user_slip(&format!("{e:#}"))) {
+                                d.report(&code, if cmd == "pair" { "pairing" } else { "local" }, e);
+                            }
+                            r
+                        }
                         Err(e) => Err(anyhow!("bad request: {e}")),
                     };
                     let last = match res {
@@ -690,6 +729,7 @@ async fn handle(
                         let (d, name) = (d.clone(), name.clone());
                         tokio::spawn(async move {
                             if let Err(e) = open_one(&d, &name, port, tcp).await {
+                                d.report("forward.open", "stream", &e);
                                 d.emit(json!({"event": "forward_error", "peer": name, "port": port, "error": format!("{e:#}")}));
                             }
                         });
@@ -778,6 +818,29 @@ async fn pair(d: D, req: &Value, reply: &mut Reply) -> Result<()> {
 
 // ---------- the client side ----------
 
+/// An error the daemon sent back; the daemon has reported it already.
+#[derive(Debug)]
+struct FromDaemon(String);
+
+impl std::fmt::Display for FromDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FromDaemon {}
+
+/// Save a panic and the recent log, so the daemon reports it when it next starts.
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("{info}");
+        let body = json!({"message": msg.chars().take(400).collect::<String>(), "log": errors::tail()});
+        let _ = write_private(&home().join("last-crash.json"), body.to_string().as_bytes());
+        prev(info);
+    }));
+}
+
 fn start_daemon(worker: Option<&str>) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let dir = home();
@@ -823,7 +886,7 @@ async fn request(req: Value, autostart: bool) -> Result<Vec<Value>> {
     while let Some(l) = lines.next_line().await? {
         let v: Value = serde_json::from_str(&l)?;
         if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
-            bail!("{e}");
+            return Err(anyhow::Error::new(FromDaemon(e.to_string())));
         }
         if v.get("done").is_some() {
             return Ok(out);
@@ -863,6 +926,10 @@ fn print_status(v: &Value) {
             let sel = r.get("selected").and_then(|v| v.as_str()).unwrap_or("?");
             let up = r.get("upgrade_ms").and_then(|v| v.as_f64()).map(|m| format!(" after {m:.0} ms")).unwrap_or_default();
             println!("  started on {started}, moved to {sel}{up}");
+            if let Some(kx) = r.get("key_exchange").and_then(|v| v.as_str()) {
+                let pq = if kx.contains("MLKEM") { " (post-quantum hybrid)" } else { " (classical)" };
+                println!("  key exchange {kx}{pq}");
+            }
             for route in r.get("routes").and_then(|v| v.as_array()).into_iter().flatten() {
                 let why = route["reason"].as_str().map(|w| format!(" ({w})")).unwrap_or_default();
                 let rtt = route["rtt_ms"].as_f64().map(|r| format!(" {r:.1} ms")).unwrap_or_default();
@@ -965,7 +1032,15 @@ async fn run(args: Vec<String>) -> Result<()> {
                     .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
                     .with_writer(std::io::stderr)
                     .init();
-                return daemon(worker).await;
+                install_panic_hook();
+                let res = daemon(worker.clone()).await;
+                if let Err(e) = &res {
+                    if UnixStream::connect(socket_path()).await.is_err() {
+                        let w = worker.or_else(|| std::env::var("HP2P_WORKER").ok()).unwrap_or_else(|| Config::load().worker);
+                        errors::report(&w, ErrorReport::new("daemon.start", "daemon", "local", e)).await;
+                    }
+                }
+                return res;
             }
             if UnixStream::connect(socket_path()).await.is_ok() {
                 if let Some(w) = worker {
@@ -1036,12 +1111,27 @@ fn main() {
         return;
     }
     let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let cmd: String = args.get(1).cloned().unwrap_or_default().chars().take(16).collect();
     let code = match rt.block_on(run(args)) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e:#}");
+            // Errors the daemon sent back are reported by the daemon. Report the rest
+            // (the daemon not starting, a socket problem) from here.
+            let msg = format!("{e:#}");
+            let user_slip = is_user_slip(&msg);
+            if e.downcast_ref::<FromDaemon>().is_none() && cmd != "up" && !user_slip {
+                let worker = std::env::var("HP2P_WORKER").ok().filter(|w| !w.is_empty()).unwrap_or_else(|| Config::load().worker);
+                let r = ErrorReport::new(&format!("cli.{cmd}"), "cli", "local", &e);
+                let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), errors::report(&worker, r)).await });
+            }
             1
         }
     };
     std::process::exit(code);
+}
+
+/// Mistakes in what was typed (a wrong peer name, a missing file) aren't reported.
+fn is_user_slip(msg: &str) -> bool {
+    ["usage:", "unknown command", "can't find", "no peer called"].iter().any(|p| msg.starts_with(p))
 }

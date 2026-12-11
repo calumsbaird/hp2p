@@ -12,7 +12,7 @@ Like [Happy Eyeballs](https://www.rfc-editor.org/rfc/rfc8305), HP2P races every 
 - **Starts at once.** Every session starts through a connection manager on your own domain (a Cloudflare Worker and Durable Object by default) over HTTPS on port 443, which gets through almost any network.
 - **Upgrades quietly.** It then tries same LAN, direct, hole punched and relayed paths together, and moves the live session to the best one without a pause.
 - **Falls back to TURN.** When no direct path works, it relays through TURN (Cloudflare TURN by default, or your own).
-- **End to end encrypted on every path.** Relays, tunnels and the connection manager see only ciphertext and metadata.
+- **End to end encrypted on every path, with post-quantum key exchange.** Relays, tunnels and the connection manager see only ciphertext and metadata. See [Post-quantum key exchange](#post-quantum-key-exchange).
 - **Pair with a short code or a link.** Devices pair once with a short code, a one-time link or a QR code, then pin each other's keys. No accounts.
 - **Built on iroh.** iroh's QUIC connections carry every session. HP2P adds the Worker relay, a WebRTC transport for browsers and HTTPS polling for strict proxies as iroh transports.
 - **Self-hostable.** Works on your own domain, with or without Cloudflare.
@@ -85,11 +85,36 @@ npm install github:calumsbaird/hp2p#<commit>
 export { default, Room, Mailbox, Telemetry } from "hp2p/worker";
 ```
 
-Your `wrangler.jsonc` needs, as in `worker/wrangler.jsonc`: the `ROOM`, `MAILBOX` and `TELEMETRY` Durable Objects (SQLite), the five `RL_*` rate limiters, `"assets": { "directory": "./node_modules/hp2p/worker/public", "binding": "ASSETS" }` for the demo page, and the vars `RELAY_DAILY_MB` and `TURN_KEY_ID` (empty for STUN only). Secrets: `ADMIN_TOKEN` (telemetry), and `TURN_API_TOKEN` if you use Cloudflare TURN. The built browser package is committed in `worker/public/pkg`; rebuild it with `scripts/build-web.sh` after changing the crate.
+Your `wrangler.jsonc` needs, as in `worker/wrangler.jsonc`: the `ROOM`, `MAILBOX` and `TELEMETRY` Durable Objects (SQLite), the five `RL_*` rate limiters, `"assets": { "directory": "./node_modules/hp2p/worker/public", "binding": "ASSETS" }` for the demo page, and the vars `RELAY_DAILY_MB` and `TURN_KEY_ID` (empty for STUN only). Turn on `"observability": { "enabled": true }` so Workers Logs keeps the Worker's exceptions. Secrets: `ADMIN_TOKEN` (the admin pages stay closed, answering 503, until it is set), and `TURN_API_TOKEN` if you use Cloudflare TURN. The built browser package is committed in `worker/public/pkg`; rebuild it with `scripts/build-web.sh` after changing the crate.
+
+## Post-quantum key exchange
+
+Every HP2P session is one iroh QUIC connection, whichever path carries it: the Worker relay, HTTPS polling, WebRTC or direct UDP. Its TLS 1.3 handshake offers the hybrid key exchange X25519MLKEM768 (X25519 plus ML-KEM-768) first, in the binaries and in the browser library alike, so two current builds agree on it. The session keys then stay safe even if X25519 is broken later, for example by recording traffic now and decrypting it with a quantum computer.
+
+What it doesn't change:
+
+- **Identities stay Ed25519.** Each device is still identified and authenticated by its Ed25519 key, so pairings and saved records keep working. An attacker with a quantum computer *at connection time* could still impersonate a device; recorded traffic stays private.
+- **Pairing codes use SPAKE2** (classical) to swap those Ed25519 keys once. Nothing sent later is encrypted with it.
+- **WebRTC's own DTLS layer** is the browser's and stays classical, but it only wraps the QUIC packets, which are already encrypted end to end as above.
+- **Older builds** still connect. A browser library from before this change only offers classical groups, so it and a current build settle on a classical one (`secp384r1` with ring's defaults). Binaries already offered the hybrid through iroh's defaults.
+
+`hp2p status`, `hp2p-node` and the connection report show which exchange a session used (`key exchange X25519MLKEM768`), and `/admin` counts them.
+
+## Error reports
+
+When something fails, the `hp2p` daemon and CLI, `hp2p-node`, the browser library and the demo page send a short report to the Worker they use (`POST /errors`): an error code such as `pair.join` or `session.reconnect`, the component, version, platform, the stage it failed at (pairing, relay, upgrade), a random id for that run, a short message and its last 30 log lines. The Worker removes anything that looks like an IP address, a pairing code, a key, an email address or a URL query before storing it, adds country and network (ASN), and keeps it 30 days. Contents, keys and codes are never sent. Each code is sent at most once every 10 minutes per run, and typing mistakes (an unknown peer name, a missing file) aren't sent. Turn it off with `HP2P_NO_ERROR_REPORTS=1`, `set_error_reports(false)` in the library, or `?noreports=1` on the demo page.
+
+The operator reads them at `/admin` (Errors by code) or as JSON:
+
+```sh
+curl -H "authorization: Bearer $ADMIN_TOKEN" "https://YOUR-WORKER/admin/errors?hours=24"   # &code=pair.join to filter
+```
+
+Exceptions in the Worker itself are recorded the same way (`worker.exception`) and logged to Workers Logs.
 
 ## Limits on a public instance
 
-Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 relay connections, 20 connection reports and 20 ICE requests. Each pair's room may relay 1 GB a day; direct paths don't count. All set in `worker/wrangler.jsonc`.
+Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 relay connections, 20 connection and error reports together, and 20 ICE requests. Each pair's room may relay 1 GB a day; direct paths don't count. All set in `worker/wrangler.jsonc`.
 
 ## Intent
 

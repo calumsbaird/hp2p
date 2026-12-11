@@ -14,11 +14,13 @@
   table { border-collapse: collapse; width: 100%; } td, th { text-align: left; padding: .2rem .35rem; border-bottom: 1px solid #8883; font-size: 13px; }
   pre { font: 12px/1.4 ui-monospace, monospace; background: rgba(127,127,127,.1); padding: .6rem; border-radius: 8px; overflow: auto; max-height: 28rem; }
   .muted { color: #888; }
+  details { border: 1px solid #8884; border-radius: 8px; padding: .4rem .7rem; margin: .4rem 0; }
+  summary { cursor: pointer; } .count { font-weight: 600; margin-right: .4rem; }
 </style>
 </head>
 <body>
 <h1>HP2P telemetry</h1>
-<p class="muted">Metadata only: routes, timings, byte counts, country and network (ASN). No addresses, contents, codes or keys.</p>
+<p class="muted">Metadata only: routes, timings, byte counts, error codes with short scrubbed messages and log lines, country and network (ASN). No addresses, contents, codes or keys.</p>
 <form id="f">
   <input id="token" type="password" placeholder="admin token" autocomplete="off">
   <select id="hours"><option value="1">last hour</option><option value="24" selected>last 24 hours</option><option value="168">last 7 days</option></select>
@@ -34,6 +36,17 @@ const table = (obj) =>
     ? "<table>" + Object.entries(obj).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</td></tr>`).join("") + "</table>"
     : '<span class="muted">none</span>';
 const card = (title, body) => `<div class="card"><b>${esc(title)}</b>${body}</div>`;
+const short = (o) => Object.entries(o ?? {}).map(([k, v]) => `${k} ×${v}`).join(", ");
+function errorsHtml(errs) {
+  if (!errs.groups.length) return '<span class="muted">no errors</span>';
+  return errs.groups.map((g) => {
+    const examples = errs.recent.filter((x) => x.code === g.code).slice(0, 5);
+    return `<details><summary><span class="count">${g.count}</span><b>${esc(g.code)}</b> <span class="muted">last ${esc(new Date(g.last_at).toLocaleString())}, ${g.runs} run(s)</span><br>${esc(g.last_message ?? "")}</summary>` +
+      `<p class="muted">components: ${esc(short(g.components))}<br>stages: ${esc(short(g.stages))}<br>versions: ${esc(short(g.versions))}<br>platforms: ${esc(short(g.platforms))}</p>` +
+      examples.map((x) => `<pre>${esc(`${x.at}  ${x.component ?? ""} ${x.platform ?? ""} ${x.version ?? ""} stage=${x.stage ?? ""} run=${x.session ?? ""} ${x.country ?? ""}\n${x.message ?? ""}\n\n${(x.log ?? []).join("\n")}`)}</pre>`).join("") +
+      "</details>";
+  }).join("");
+}
 async function load(e) {
   e?.preventDefault();
   sessionStorage.setItem("hp2p.admin", $("token").value);
@@ -41,15 +54,19 @@ async function load(e) {
   const r = await fetch(`/admin/telemetry?hours=${$("hours").value}&recent=100`, { headers: { authorization: `Bearer ${$("token").value}` } });
   if (!r.ok) { $("status").textContent = `${r.status} ${await r.text()}`; return; }
   const { summary: s, recent } = await r.json();
+  const er = await fetch(`/admin/errors?hours=${$("hours").value}&recent=100`, { headers: { authorization: `Bearer ${$("token").value}` } });
+  const errs = er.ok ? await er.json() : { groups: [], recent: [] };
   $("status").textContent = `since ${new Date(s.since).toLocaleString()}`;
   const blocked = Object.fromEntries(Object.entries(s.sessions.blocked_routes ?? {}).map(([k, v]) => [k, v]));
   $("out").innerHTML =
-    '<div class="grid">' +
+    "<h2>Errors by code</h2>" + errorsHtml(errs) +
+    '<h2>Connections</h2><div class="grid">' +
     card("Events", table(s.events)) +
     card("Pairing", table(s.pairing)) +
     card("Relay", table(s.relay)) +
     card("Started on", table(s.sessions.started_on)) +
     card("Settled on", table(s.sessions.selected_route)) +
+    card("Key exchange", table(s.sessions.key_exchange)) +
     card("Time to first byte (ms)", table(s.sessions.first_byte_ms)) +
     card("Time to upgrade (ms)", table(s.sessions.upgrade_ms)) +
     card("Blocked routes and why", table(blocked)) +

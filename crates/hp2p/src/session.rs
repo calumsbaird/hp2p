@@ -125,30 +125,36 @@ async fn open_mailbox(opts: &Options, nameplate: u32) -> Result<AnyMailbox> {
 /// Reserve a code on the Worker. Show `code` to the user, then call [`Hosting::wait`].
 pub async fn host(opts: Options) -> Result<Hosting> {
     use_proxy(&opts);
-    let v = platform::http_post_json(&format!("{}/pair/allocate", opts.base()), &serde_json::json!({})).await?;
-    let n: u32 = v["nameplate"].as_str().ok_or_else(|| anyhow!("no nameplate"))?.parse()?;
+    let pairing = crate::errors::Stage("pairing");
+    let v = platform::http_post_json(&format!("{}/pair/allocate", opts.base()), &serde_json::json!({}))
+        .await
+        .context(pairing)?;
+    let n: u32 = v["nameplate"].as_str().ok_or_else(|| anyhow!("no nameplate")).context(pairing)?.parse().context(pairing)?;
     let code = Code::random(n);
-    let mailbox = open_mailbox(&opts, n).await?;
+    let mailbox = open_mailbox(&opts, n).await.context(pairing)?;
     let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
     Ok(Hosting { code, mailbox, sk, opts })
 }
 
 impl Hosting {
     pub async fn wait(mut self) -> Result<Session> {
-        let paired = pairing::run(&mut self.mailbox, &self.code, true, self.sk.public(), IS_BROWSER).await?;
+        let paired = pairing::run(&mut self.mailbox, &self.code, true, self.sk.public(), IS_BROWSER)
+            .await
+            .context(crate::errors::Stage("pairing"))?;
         drop(self.mailbox);
-        Session::establish(self.opts, self.sk, paired).await
+        Session::establish(self.opts, self.sk, paired).await.context(crate::errors::Stage("relay"))
     }
 }
 
 /// Join with a code the other side shows.
 pub async fn join(opts: Options, code: &str) -> Result<Session> {
-    let code = Code::parse(code)?;
+    let pairing = crate::errors::Stage("pairing");
+    let code = Code::parse(code).context(pairing)?;
     let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
-    let mut mb = open_mailbox(&opts, code.nameplate).await?;
-    let paired = pairing::run(&mut mb, &code, false, sk.public(), IS_BROWSER).await?;
+    let mut mb = open_mailbox(&opts, code.nameplate).await.context(pairing)?;
+    let paired = pairing::run(&mut mb, &code, false, sk.public(), IS_BROWSER).await.context(pairing)?;
     drop(mb);
-    Session::establish(opts, sk, paired).await
+    Session::establish(opts, sk, paired).await.context(crate::errors::Stage("relay"))
 }
 
 /// A pairing to keep: enough to reconnect later with no code. Both sides pin each other's
@@ -195,8 +201,11 @@ pub async fn reconnect(mut opts: Options, record: &PairRecord) -> Result<Session
     if opts.worker.is_empty() {
         opts.worker = record.worker.clone();
     }
-    let sk = record.secret()?;
-    let mut s = Session::establish(opts, sk, record.paired()?).await?;
+    let local = crate::errors::Stage("local");
+    let sk = record.secret().context(local)?;
+    let mut s = Session::establish(opts, sk, record.paired().context(local)?)
+        .await
+        .context(crate::errors::Stage("relay"))?;
     s.saved = true;
     Ok(s)
 }
@@ -234,6 +243,7 @@ impl Ctx {
     fn event(&self, s: impl Into<String>) {
         let s = s.into();
         tracing::info!("{s}");
+        crate::errors::log(s.clone());
         let _ = self.events.send(s);
     }
 }
@@ -287,6 +297,7 @@ impl Session {
         let poll = PollRelay::new(me);
         #[allow(unused_mut)]
         let mut b = Endpoint::builder(presets::Minimal)
+            .crypto_provider(crypto_provider())
             .secret_key(sk.clone())
             .relay_mode(RelayMode::Custom(relay_map(&room_url)))
             .add_custom_transport(Arc::new(transport.clone()))
@@ -383,6 +394,7 @@ impl Session {
         };
         let first_byte = started.elapsed().as_secs_f64() * 1000.0;
         report.first_byte_ms = Some(first_byte);
+        report.key_exchange = key_exchange(&conn);
 
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let (app_tx, app_rx) = mpsc::channel(16);
@@ -399,8 +411,9 @@ impl Session {
             started,
         };
         ctx.event(format!(
-            "connected through the relay ({}) in {first_byte:.0} ms",
-            if polling { "HTTPS polling" } else { "WebSocket" }
+            "connected through the relay ({}) in {first_byte:.0} ms, key exchange {}",
+            if polling { "HTTPS polling" } else { "WebSocket" },
+            ctx.report.lock().unwrap().key_exchange.as_deref().unwrap_or("unknown"),
         ));
 
         // Accept loop: signal streams and app streams.
@@ -724,4 +737,26 @@ fn note_webrtc(
         local.iter().map(|(t, p)| format!("{t}/{p}")).collect::<Vec<_>>().join(" "),
         remote.iter().map(|(t, p)| format!("{t}/{p}")).collect::<Vec<_>>().join(" ")
     ));
+}
+
+/// The TLS crypto for iroh's QUIC handshake: ring, offering the post-quantum hybrid
+/// X25519MLKEM768 first and the classical groups after it. Two current builds agree on the
+/// hybrid; an older build that only knows X25519 still connects, classically. Identities
+/// stay Ed25519, so pairings and saved records don't change.
+#[allow(deprecated)] // ring has no ML-KEM of its own; noq-proto supplies X25519MLKEM768.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::ring::{default_provider, kx_group};
+    let kx_groups = vec![
+        noq_proto::crypto::rustls::X25519MLKEM768,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+        kx_group::SECP384R1,
+    ];
+    Arc::new(rustls::crypto::CryptoProvider { kx_groups, ..default_provider() })
+}
+
+/// The key exchange group the handshake agreed on, e.g. "X25519MLKEM768" or "X25519".
+fn key_exchange(conn: &Connection) -> Option<String> {
+    let data = conn.handshake_data()?.downcast::<noq_proto::crypto::rustls::HandshakeData>().ok()?;
+    data.negotiated_key_exchange_group.map(|g| format!("{g:?}"))
 }

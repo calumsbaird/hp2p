@@ -56,6 +56,10 @@ pub struct ConnectionReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upgrade_ms: Option<f64>,
     pub routes: Vec<Route>,
+    /// TLS key exchange the QUIC handshake agreed on: "X25519MLKEM768" (post-quantum
+    /// hybrid) when both ends support it, otherwise a classical group such as "X25519".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_exchange: Option<String>,
     /// When the session started, for the routes' `at_ms`. Not sent anywhere.
     #[serde(skip)]
     pub t0: Option<web_time::Instant>,
@@ -87,6 +91,9 @@ impl ConnectionReport {
         }
         if let Some(t) = self.upgrade_ms {
             s += &format!(", upgraded after {t:.0} ms");
+        }
+        if let Some(kx) = &self.key_exchange {
+            s += &format!(", key exchange {kx}");
         }
         for r in &self.routes {
             s += &format!("\n  {:<16} {:<9}", r.route, format!("{:?}", r.state).to_lowercase());
