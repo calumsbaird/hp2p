@@ -211,6 +211,8 @@ async function report(request: Request, env: Env): Promise<Response> {
       ? r.direct_notes.slice(0, 4).filter((x: unknown) => typeof x === "string").map((x: string) => scrub(x, 140))
       : [],
     direct_probes: num(r.direct_probes),
+    // How TURN was reached when it carries the session: "udp", "tcp", "tls" or "other side".
+    turn_transport: ["udp", "tcp", "tls", "other side"].includes(r.turn_transport) ? r.turn_transport : undefined,
     // The device the report came from, from its User-Agent: OS, browser and phone or desktop.
     device: device(request.headers.get("user-agent") ?? "", str(r.side, 8)),
     country: (request as any).cf?.country,
@@ -234,6 +236,7 @@ async function report(request: Request, env: Env): Promise<Response> {
         direct: clean.direct_verdict,
         direct_notes: clean.direct_notes,
         direct_probes: clean.direct_probes,
+        turn_transport: clean.turn_transport,
         pairs: clean.pairs.map(
           (x: any) =>
             `${x.local}>${x.remote} ${x.state}${x.nominated ? "*" : ""} sent ${x.sent ?? 0}/answered ${x.answered ?? 0} received ${x.received ?? 0}/replied ${x.replied ?? 0}`,

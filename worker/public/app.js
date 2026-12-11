@@ -324,6 +324,11 @@ function refresh() {
   updateTimeline(report);
   updateStats(report, route, rtt);
   updateState(report, route);
+  updatePath(report);
+  if (session.state?.() === "closed") {
+    resume("the session closed");
+    return;
+  }
   // Keep the saved pairing current: the other device's description arrives a moment after
   // connecting, and the route changes as the session climbs.
   try {
@@ -336,6 +341,124 @@ function refresh() {
     }
   } catch {}
 }
+
+// The winning pair: each side's candidate type, protocol, address and port, and the TURN
+// transport when TURN carries it. Shown only on this page and in the debug report.
+const CAND_NAME = { host: "local", srflx: "public (STUN)", prflx: "public (seen by peer)", relay: "TURN" };
+function endText(c) {
+  if (!c) return "?";
+  const via = c.type === "relay" && c.relay_protocol ? ` via ${c.relay_protocol}` : "";
+  return `${CAND_NAME[c.type] ?? c.type ?? "?"} ${c.protocol ?? ""} ${c.address ?? "?"}:${c.port ?? "?"}${via}`.replace(/\s+/g, " ");
+}
+let lastPath = null;
+function updatePath(report) {
+  const sel = report.selected;
+  const webrtc = sel === "webrtc-direct" || sel === "webrtc-turn";
+  let p = null;
+  if (webrtc) {
+    try {
+      p = JSON.parse(session.path_detail?.() ?? "null");
+    } catch {}
+  }
+  lastPath = p;
+  const box = $("pathBox");
+  if (!p || !p.local) {
+    $("pathLine").hidden = box.hidden = true;
+    return;
+  }
+  const turn = report.turn_transport;
+  $("pathLine").textContent = `This device ${endText(p.local)}  ⇄  other device ${endText(p.remote)}${turn && p.local.type !== "relay" ? ` · TURN on the other side` : ""}`;
+  $("pathLine").hidden = false;
+  box.hidden = false;
+  const rows = [
+    ["This device", endText(p.local)],
+    ["Other device", endText(p.remote)],
+    ["TURN transport", turn ?? "none, direct"],
+    ["TURN server", p.local.url ?? p.remote.url ?? "–"],
+    ["Network", p.local.network ?? "–"],
+    ["Pair rtt", p.rtt_ms != null ? `${p.rtt_ms.toFixed(1)} ms` : "–"],
+  ];
+  const key = JSON.stringify(rows);
+  if (key === updatePath.key) return;
+  updatePath.key = key;
+  const tb = $("pathTable");
+  tb.textContent = "";
+  for (const [k, v] of rows) {
+    const tr = el("tr");
+    tr.append(el("th", null, k), el("td", null, v));
+    tb.append(tr);
+  }
+}
+
+// TURN check: one relay-only peer connection per TURN URL, so each transport and port is
+// tested on its own. A relay candidate means this network reached the TURN server that way.
+const TURN_ORDER = (u) => {
+  const m = /^(turns?):[^:?]+:(\d+)(?:\?transport=(\w+))?/.exec(u);
+  if (!m) return [9, 0, u];
+  const t = m[1] === "turns" ? "tls" : m[3] ?? "udp";
+  return [{ udp: 0, tcp: 1, tls: 2 }[t] ?? 3, Number(m[2]), `${t.toUpperCase()} ${m[2]}`];
+};
+async function checkTurnUrl(server, url) {
+  const t = performance.now();
+  const pc = new RTCPeerConnection({
+    iceServers: [{ urls: [url], username: server.username, credential: server.credential }],
+    iceTransportPolicy: "relay",
+  });
+  try {
+    pc.createDataChannel("turn-check");
+    const got = new Promise((resolve) => {
+      pc.onicecandidate = (e) => {
+        if (e.candidate && / typ relay /.test(e.candidate.candidate)) resolve(performance.now() - t);
+        if (!e.candidate) resolve(null);
+      };
+      setTimeout(() => resolve(null), 6000);
+    });
+    await pc.setLocalDescription(await pc.createOffer());
+    return await got;
+  } finally {
+    pc.close();
+  }
+}
+$("turnCheckBtn").onclick = async () => {
+  if (!session?.ice_servers) return;
+  const btn = $("turnCheckBtn");
+  btn.disabled = true;
+  const ul = $("turnResults");
+  ul.textContent = "";
+  try {
+    const cfg = JSON.parse(await session.ice_servers());
+    const jobs = [];
+    for (const s of cfg.iceServers) {
+      for (const u of s.urls ?? []) if (/^turns?:/.test(u)) jobs.push({ s, u, o: TURN_ORDER(u) });
+    }
+    if (!jobs.length) {
+      ul.append(el("li", null, "No TURN servers came with this session."));
+      return;
+    }
+    jobs.sort((a, b) => a.o[0] - b.o[0] || a.o[1] - b.o[1]);
+    const results = await Promise.all(
+      jobs.map(async (j) => {
+        const li = el("li");
+        li.dataset.s = "pending";
+        const r = el("span", "r", "testing");
+        li.append(el("span", null, j.o[2]), r);
+        ul.append(li);
+        const ms = await checkTurnUrl(j.s, j.u).catch(() => null);
+        li.dataset.s = ms != null ? "ok" : "failed";
+        r.textContent = ms != null ? `works · ${Math.round(ms)} ms` : "no answer";
+        return { transport: j.o[2], ok: ms != null, ms: ms != null ? Math.round(ms) : null };
+      }),
+    );
+    turnCheck = results;
+    const ok = results.filter((x) => x.ok).length;
+    log(`TURN check: ${ok} of ${results.length} transports work (${results.map((x) => `${x.transport} ${x.ok ? "ok" : "no"}`).join(", ")})`);
+  } catch (e) {
+    ul.append(el("li", null, `Couldn't run the check: ${e.message ?? e}`));
+  } finally {
+    btn.disabled = !session;
+  }
+};
+let turnCheck = null;
 
 // Coming back to the page, or a network change, is a good moment to try direct again.
 function retryDirect(why) {
@@ -472,6 +595,12 @@ async function start(connect, name) {
     busy(false);
     return;
   }
+  attach(session, name);
+}
+
+// Wire a connected session into the page (a new pairing, a saved one, or a reconnect).
+function attach(s, name) {
+  session = s;
   const rec = JSON.parse(session.pair_record());
   savePairing(rec, name);
   history.replaceState(null, "", location.pathname + location.search); // drop the used code
@@ -479,13 +608,68 @@ async function start(connect, name) {
   $("pairedInfo").hidden = false;
   $("peer").textContent = session.peer().slice(0, 16);
   $("closeBtn").hidden = false;
+  $("turnCheckBtn").disabled = !session.ice_servers;
   $("tryCard").dataset.live = "true";
   document.body.classList.add("live");
   session.serve(onChat, onFile);
   pingLoop(session);
   refresh();
+  clearInterval(refresh.timer);
   refresh.timer = setInterval(refresh, 250);
 }
+
+// ---------- staying connected ----------
+// The session itself survives two minutes of silence (a locked phone, a network switch).
+// If it ends anyway, reconnect from the saved pairing for up to 15 minutes, sooner when the
+// page comes back or the network returns.
+const RESUME_FOR_MS = 15 * 60 * 1000;
+let userClosed = false;
+let wakeResume = null;
+const nap = (ms) =>
+  new Promise((r) => {
+    const t = setTimeout(r, ms);
+    wakeResume = () => (clearTimeout(t), r());
+  });
+async function resume(why) {
+  if (resume.on || userClosed || !session) return;
+  resume.on = true;
+  const old = session;
+  let rec;
+  try {
+    rec = old.pair_record();
+  } catch {
+    resume.on = false;
+    return;
+  }
+  session = null;
+  clearInterval(refresh.timer);
+  old.close().catch(() => {});
+  const until = Date.now() + RESUME_FOR_MS;
+  let wait = 1000;
+  log(`connection lost (${why}); reconnecting for up to 15 minutes`);
+  while (Date.now() < until && !userClosed) {
+    setStatus("connecting", "Reconnecting");
+    try {
+      const s = await reconnect("", rec, log, options.webrtc);
+      log("reconnected");
+      resume.on = false;
+      attach(s);
+      return;
+    } catch (e) {
+      log(`reconnect failed: ${e.message ?? e}; next try in ${Math.round(wait / 1000)} s`);
+    }
+    await nap(wait);
+    wait = Math.min(wait * 2, 30000);
+  }
+  resume.on = false;
+  setStatus("error", "Disconnected");
+  log("gave up reconnecting; tap the saved pairing to try again");
+  $("pairStart").hidden = false;
+  renderSaved();
+}
+const nudgeResume = () => wakeResume?.();
+addEventListener("online", nudgeResume);
+document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && nudgeResume());
 
 $("hostBtn").onclick = () =>
   start(() =>
@@ -513,6 +697,8 @@ $("joinForm").onsubmit = (e) => {
   if (code) start(() => join(WORKER, code, log, options.webrtc));
 };
 $("closeBtn").onclick = async () => {
+  userClosed = true;
+  wakeResume?.();
   const s = session;
   session = null;
   clearInterval(refresh.timer);
@@ -688,6 +874,8 @@ function debugReport() {
       error: t.error ?? null,
     })),
     report: lastReport,
+    path: lastPath, // the winning WebRTC pair, with addresses: this report is yours
+    turn_check: turnCheck,
     events,
   };
 }

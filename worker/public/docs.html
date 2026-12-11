@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>HP2P: how it works</title>
+<meta name="description" content="How HP2P pairs devices, keeps them encrypted end to end, and moves a live session from the relay to a direct path. How to use it from Linux, Rust and the browser.">
+<link rel="stylesheet" href="style.css">
+<style>
+  .doc h1 { margin-top: .4rem; }
+  .doc h2 { font-size: 1.15rem; margin: 2rem 0 .6rem; scroll-margin-top: 4rem; }
+  .doc h3 { margin-top: 1.3rem; }
+  .doc p, .doc li { color: var(--text); }
+  .doc ul, .doc ol { padding-left: 1.2rem; }
+  .doc li { margin: .25rem 0; }
+  .doc pre { font: 12.5px/1.55 var(--mono); background: var(--soft); border-radius: 10px; padding: .75rem .85rem; overflow-x: auto; }
+  .doc code { font-family: var(--mono); font-size: .9em; background: var(--soft); padding: .05rem .3rem; border-radius: 5px; }
+  .doc pre code { background: none; padding: 0; }
+  .toc { display: flex; flex-wrap: wrap; gap: .4rem; margin: .8rem 0 0; padding: 0; list-style: none; }
+  .toc a { display: inline-block; padding: .2rem .65rem; border-radius: 99px; background: var(--soft); font-size: .85rem; }
+  figure { margin: 1rem 0; }
+  figure svg { width: 100%; height: auto; display: block; }
+  figcaption { font-size: .82rem; color: var(--muted); margin-top: .4rem; }
+  .doc table { border-collapse: collapse; width: 100%; font-size: .88rem; }
+  .doc th, .doc td { text-align: left; padding: .3rem .4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .doc th { color: var(--muted); font-weight: 500; }
+  .scroll { overflow-x: auto; }
+  /* diagram colours follow the page theme */
+  svg .t { fill: var(--text); font: 13px system-ui, sans-serif; }
+  svg .ts { fill: var(--muted); font: 11.5px system-ui, sans-serif; }
+  svg .tm { fill: var(--muted); font: 11px var(--mono); }
+  svg .th { fill: var(--text); font: 600 13px system-ui, sans-serif; }
+  svg .box { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+  svg .soft { fill: var(--soft); stroke: var(--line); stroke-width: 1; }
+  svg .acc { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.5; }
+  svg .okb { fill: color-mix(in srgb, var(--ok) 12%, transparent); stroke: var(--ok); stroke-width: 1.5; }
+  svg .warnb { fill: color-mix(in srgb, var(--warn) 12%, transparent); stroke: var(--warn); stroke-width: 1.5; }
+  svg .life { stroke: var(--line); stroke-width: 1.5; stroke-dasharray: 4 4; }
+  svg .arr { stroke: var(--text); stroke-width: 1.4; fill: none; }
+  svg .arr.acc2 { stroke: var(--accent); }
+  svg .arr.ok2 { stroke: var(--ok); }
+  svg .arr.dim { stroke: var(--muted); stroke-dasharray: 5 4; }
+  svg .head { fill: var(--text); } svg .head.acc2 { fill: var(--accent); } svg .head.ok2 { fill: var(--ok); } svg .head.dim { fill: var(--muted); }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-in">
+    <a class="brand" href="./">HP2P</a>
+    <a class="small" href="./">Open the app</a>
+  </div>
+</header>
+
+<main class="doc">
+  <h1>How HP2P works</h1>
+  <p class="lede">Pair two devices with a short code. The session starts on a relay at once, then moves to the fastest direct path the network allows, without dropping. Every byte is encrypted end to end, whatever carries it.</p>
+  <ul class="toc">
+    <li><a href="#flow">The connection</a></li>
+    <li><a href="#security">Security layers</a></li>
+    <li><a href="#session">A session, step by step</a></li>
+    <li><a href="#routes">Routes and ports</a></li>
+    <li><a href="#staying">Staying connected</a></li>
+    <li><a href="#corporate">Strict networks</a></li>
+    <li><a href="#clients">Linux and other clients</a></li>
+    <li><a href="#reading">Reading the page</a></li>
+  </ul>
+
+  <h2 id="flow">The connection</h2>
+  <ol>
+    <li><b>Pair.</b> One device shows a code like <code>42-maple-otter</code>. The other types it, follows the link or scans the QR code. The code works once and expires in 10 minutes.</li>
+    <li><b>Relay first.</b> Both devices connect out to the Worker on port 443, over a WebSocket, or over plain HTTPS polling when a proxy breaks WebSockets. The Worker forwards packets it can't read. You're connected in milliseconds on almost any network.</li>
+    <li><b>Then upgrade.</b> While already connected, the devices try direct paths in the background: WebRTC for browsers, raw UDP between two installed apps. When routers block a direct pair, WebRTC goes through a TURN server. When a better path opens, the live session moves onto it, and open streams carry on.</li>
+    <li><b>Keep trying.</b> If a direct attempt fails or a path is lost, the devices try again after 5, 15 and 45 seconds, and whenever the page comes back or the network changes. While TURN carries the session, they keep testing direct after 20 seconds, 1 minute and 3 minutes.</li>
+  </ol>
+
+  <h2 id="security">Security layers</h2>
+  <p>Each layer protects the one inside it. The outer carriers can see that two devices are talking and how much, never what.</p>
+  <figure>
+    <svg viewBox="0 0 680 470" role="img" aria-labelledby="secTitle secDesc">
+      <title id="secTitle">The layers of security in an HP2P session</title>
+      <desc id="secDesc">Outermost, the carriers: Worker relay, HTTPS polling, TURN, WebRTC DTLS and direct UDP, which see ciphertext only. Inside, QUIC with TLS 1.3 and the X25519MLKEM768 key exchange. Inside that, pinned Ed25519 device keys swapped at pairing with SPAKE2. At the core, your data.</desc>
+      <!-- carriers -->
+      <rect class="warnb" x="10" y="10" width="660" height="450" rx="18"/>
+      <text class="th" x="30" y="38">Carriers: see ciphertext and metadata only</text>
+      <text class="ts" x="30" y="58">Worker relay on 443 (WebSocket or polling) · TURN (UDP, TCP, TLS) · WebRTC DTLS · direct UDP</text>
+      <text class="ts" x="30" y="76">They see room ids, sizes and timing, and hold no key that opens the packets.</text>
+      <!-- QUIC TLS -->
+      <rect class="acc" x="40" y="96" width="600" height="344" rx="16"/>
+      <text class="th" x="60" y="124">QUIC with TLS 1.3, end to end on every path</text>
+      <text class="ts" x="60" y="144">Key exchange X25519MLKEM768 (X25519 plus ML-KEM-768), a post-quantum hybrid.</text>
+      <text class="ts" x="60" y="162">Fresh keys each session. Recorded traffic stays private even if X25519 falls later.</text>
+      <!-- identities -->
+      <rect class="okb" x="70" y="182" width="540" height="238" rx="14"/>
+      <text class="th" x="90" y="210">Pinned device keys (Ed25519)</text>
+      <text class="ts" x="90" y="230">TLS accepts only the key pinned at pairing, so no one can swap in a device.</text>
+      <text class="ts" x="90" y="248">TURN credentials come from a request signed by that key, valid one hour.</text>
+      <!-- pairing -->
+      <rect class="box" x="100" y="266" width="230" height="134" rx="12"/>
+      <text class="th" x="116" y="290">Pairing (once)</text>
+      <text class="ts" x="116" y="310">SPAKE2 with the whole code</text>
+      <text class="ts" x="116" y="327">as the password: one guess</text>
+      <text class="ts" x="116" y="344">only, the Worker learns nothing.</text>
+      <text class="ts" x="116" y="361">Keys swapped encrypted</text>
+      <text class="ts" x="116" y="378">(ChaCha20-Poly1305).</text>
+      <!-- data -->
+      <rect class="soft" x="350" y="266" width="240" height="134" rx="12"/>
+      <text class="th" x="366" y="290">Your data</text>
+      <text class="ts" x="366" y="310">Streams on the session:</text>
+      <text class="ts" x="366" y="327">files, chat, ping, port</text>
+      <text class="ts" x="366" y="344">forwards, and the WebRTC</text>
+      <text class="ts" x="366" y="361">signaling itself.</text>
+    </svg>
+    <figcaption>From the outside in: whatever carries the packets, the QUIC session inside is encrypted between two keys that only the paired devices hold.</figcaption>
+  </figure>
+  <ul>
+    <li><b>Pairing code.</b> A one-time password for SPAKE2, so someone who sees the code's number, the Worker included, can't recover the key, and a guesser gets one try. From the shared key both devices derive the room id and swap their device keys encrypted.</li>
+    <li><b>Pinned keys.</b> Each device stores the other's Ed25519 key. Reconnecting later needs no code, and only that device is accepted. A saved pairing holds this device's private key, so treat it like a password.</li>
+    <li><b>Session encryption.</b> QUIC with TLS 1.3, offering X25519MLKEM768 first. The page shows which exchange a session used under Details.</li>
+    <li><b>Carriers.</b> The Worker relay, TURN and WebRTC's DTLS each wrap QUIC packets that are already encrypted. WebRTC's DTLS is the browser's own and classical, which is fine because it only wraps.</li>
+    <li><b>What the operator keeps.</b> Nothing by default. With telemetry on, metadata only: routes tried and used, timings, candidate kinds and bytes relayed. Never addresses, content or keys.</li>
+  </ul>
+
+  <h2 id="session">A session, step by step</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 680 640" role="img" aria-labelledby="seqTitle seqDesc" style="min-width:560px">
+      <title id="seqTitle">Session sequence: pairing, handshake, relay and the upgrade</title>
+      <desc id="seqDesc">Device A reserves a code at the Worker. Both devices run SPAKE2 through the Worker's mailbox and swap keys. Both connect to the room relay; QUIC and TLS 1.3 run through it. Then WebRTC signaling goes over the session, the devices connect directly or through TURN, and the session moves onto the new path.</desc>
+      <defs>
+        <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="aha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head acc2" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="ahk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head ok2" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="ahd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head dim" d="M0 0L10 5L0 10z"/></marker>
+      </defs>
+      <!-- lanes: A 70, Worker 260, TURN 450, B 610 -->
+      <rect class="box" x="15" y="10" width="110" height="40" rx="10"/><text class="th" x="70" y="35" text-anchor="middle">Device A</text>
+      <rect class="box" x="185" y="10" width="150" height="40" rx="10"/><text class="th" x="260" y="30" text-anchor="middle">Worker</text><text class="ts" x="260" y="44" text-anchor="middle">Durable Object</text>
+      <rect class="box" x="395" y="10" width="110" height="40" rx="10"/><text class="th" x="450" y="35" text-anchor="middle">TURN</text>
+      <rect class="box" x="555" y="10" width="110" height="40" rx="10"/><text class="th" x="610" y="35" text-anchor="middle">Device B</text>
+      <line class="life" x1="70" y1="50" x2="70" y2="630"/>
+      <line class="life" x1="260" y1="50" x2="260" y2="630"/>
+      <line class="life" x1="450" y1="50" x2="450" y2="630"/>
+      <line class="life" x1="610" y1="50" x2="610" y2="630"/>
+
+      <!-- pairing -->
+      <text class="tm" x="8" y="76">PAIR</text>
+      <line class="arr" x1="70" y1="88" x2="256" y2="88" marker-end="url(#ah)"/>
+      <text class="ts" x="80" y="82">reserve a code: nameplate 42</text>
+      <text class="ts" x="606" y="112" text-anchor="end">types 42-maple-otter</text>
+      <line class="arr" x1="70" y1="132" x2="256" y2="132" marker-end="url(#ah)"/>
+      <line class="arr" x1="610" y1="132" x2="264" y2="132" marker-end="url(#ah)"/>
+      <text class="ts" x="80" y="126">SPAKE2 msg</text>
+      <text class="ts" x="600" y="126" text-anchor="end">SPAKE2 msg</text>
+      <text class="ts" x="260" y="150" text-anchor="middle">mailbox /pair/42 passes them on, learns nothing</text>
+      <line class="arr acc2" x1="70" y1="172" x2="606" y2="172" marker-start="url(#aha)" marker-end="url(#aha)"/>
+      <text class="ts" x="340" y="166" text-anchor="middle">device keys, encrypted with the SPAKE2 key</text>
+      <rect class="okb" x="20" y="184" width="640" height="26" rx="8"/>
+      <text class="t" x="340" y="202" text-anchor="middle">Both derive the room id and pin each other's Ed25519 key</text>
+
+      <!-- relay + handshake -->
+      <text class="tm" x="8" y="236">RELAY</text>
+      <line class="arr" x1="70" y1="250" x2="256" y2="250" marker-end="url(#ah)"/>
+      <line class="arr" x1="610" y1="250" x2="264" y2="250" marker-end="url(#ah)"/>
+      <text class="ts" x="80" y="244">WebSocket /p/room/relay</text>
+      <text class="ts" x="600" y="244" text-anchor="end">or HTTPS polling</text>
+      <line class="arr acc2" x1="70" y1="282" x2="606" y2="282" marker-start="url(#aha)" marker-end="url(#aha)"/>
+      <text class="ts" x="340" y="276" text-anchor="middle">QUIC + TLS 1.3 handshake through the relay</text>
+      <text class="ts" x="340" y="298" text-anchor="middle">X25519MLKEM768 · only the pinned key is accepted · Worker forwards ciphertext</text>
+      <rect class="acc" x="20" y="308" width="640" height="26" rx="8"/>
+      <text class="t" x="340" y="326" text-anchor="middle">Connected on the relay: files and chat already work</text>
+
+      <!-- upgrade -->
+      <text class="tm" x="8" y="360">UPGRADE</text>
+      <line class="arr" x1="610" y1="372" x2="264" y2="372" marker-end="url(#ah)"/>
+      <text class="ts" x="600" y="366" text-anchor="end">signed request for STUN and TURN credentials</text>
+      <line class="arr acc2" x1="610" y1="404" x2="74" y2="404" marker-end="url(#aha)"/>
+      <line class="arr acc2" x1="70" y1="424" x2="606" y2="424" marker-end="url(#aha)"/>
+      <text class="ts" x="340" y="398" text-anchor="middle">WebRTC offer, inside the encrypted session</text>
+      <text class="ts" x="340" y="440" text-anchor="middle">answer, inside the encrypted session</text>
+      <line class="arr ok2" x1="70" y1="470" x2="606" y2="470" marker-start="url(#ahk)" marker-end="url(#ahk)"/>
+      <text class="ts" x="340" y="464" text-anchor="middle">ICE checks: direct pairs first (host, then STUN addresses)</text>
+      <path class="arr dim" d="M70 506 H446" marker-end="url(#ahd)"/>
+      <path class="arr dim" d="M610 506 H454" marker-end="url(#ahd)"/>
+      <text class="ts" x="340" y="500" text-anchor="middle">if blocked: through TURN (UDP, TCP or TLS)</text>
+      <rect class="okb" x="20" y="520" width="640" height="26" rx="8"/>
+      <text class="t" x="340" y="538" text-anchor="middle">Data channel opens: the same QUIC session adds it as a path</text>
+      <line class="arr ok2" x1="70" y1="572" x2="606" y2="572" marker-start="url(#ahk)" marker-end="url(#ahk)"/>
+      <text class="ts" x="340" y="566" text-anchor="middle">traffic moves onto the faster path mid-flight</text>
+      <line class="arr dim" x1="70" y1="604" x2="256" y2="604"/>
+      <line class="arr dim" x1="610" y1="604" x2="264" y2="604"/>
+      <text class="ts" x="340" y="598" text-anchor="middle">the relay stays open as a backup path</text>
+      <text class="ts" x="340" y="624" text-anchor="middle">Two installed apps also try raw UDP between themselves (iroh), the same way.</text>
+    </svg>
+    </div>
+    <figcaption>Device A hosts the code; B joins. After pairing, reconnecting skips the first block: both go straight to the room with their pinned keys.</figcaption>
+  </figure>
+
+  <h2 id="routes">Routes and ports</h2>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Route</th><th>Ports</th><th>When</th></tr></thead>
+    <tbody>
+      <tr><td>Relay over WebSocket</td><td>TCP 443</td><td>Always first. Works through almost any firewall.</td></tr>
+      <tr><td>Relay over HTTPS polling</td><td>TCP 443</td><td>When a proxy breaks WebSockets (tried after 3 seconds).</td></tr>
+      <tr><td>Direct WebRTC</td><td>UDP, any port</td><td>Same network, or routers that allow hole punching. STUN on UDP 3478.</td></tr>
+      <tr><td>WebRTC through TURN</td><td>UDP 3478 and 443, TCP 3478 and 80, TLS 5349 and 443</td><td>When direct is blocked. TLS on 443 looks like ordinary HTTPS to a firewall. All six are offered every time; the browser uses whichever answers.</td></tr>
+      <tr><td>Direct UDP (apps)</td><td>UDP, any port</td><td>Between two installed apps. Uses UPnP, NAT-PMP or PCP to open a port on the router when it can, and IPv6 when both sides have it.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="small muted">Under Details, the TURN check tests each transport from your network, and "Winning pair" shows the exact addresses, ports and protocol the session uses.</p>
+
+  <h2 id="staying">Staying connected</h2>
+  <ul>
+    <li><b>Short drops.</b> The session survives two minutes with no traffic at all, for example a locked phone or a walk between Wi-Fi and mobile data. Nothing is lost; it carries on where it was.</li>
+    <li><b>Longer drops.</b> If the session ends anyway, the page reconnects from the saved pairing on its own for up to 15 minutes, sooner when the page comes back or the network returns. No code needed. The installed app keeps a warm connection to every paired device for as long as it runs.</li>
+    <li><b>Relay cost.</b> The relay is a Cloudflare Durable Object per pair. It's capped at 1 GB of relayed traffic per pair per day; direct and TURN paths don't count.</li>
+  </ul>
+
+  <h2 id="corporate">Strict networks</h2>
+  <ul>
+    <li>Everything starts on HTTPS port 443, with WebSocket and polling, so it passes most company firewalls.</li>
+    <li>TURN over TLS on 443 gets through networks that block UDP and odd ports.</li>
+    <li>The Linux app uses <code>HTTPS_PROXY</code> or <code>ALL_PROXY</code> from the environment, or <code>--proxy</code>, and trusts the system's certificate store, so a company's TLS inspection proxy works when its certificate is installed on the machine.</li>
+    <li>Browsers use the system proxy on their own.</li>
+  </ul>
+
+  <h2 id="clients">Linux and other clients</h2>
+  <h3>Linux command line and daemon</h3>
+  <p>One binary that is both a background daemon and its client. Static builds for x86_64 and aarch64; the installer checks the SHA-256.</p>
+  <pre><code>curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh</code></pre>
+  <pre><code>hp2p up --worker https://hp2p.csbaird.com   # start the daemon (or set HP2P_WORKER)
+hp2p pair --name laptop       # shows a code and a QR code
+hp2p pair 42-maple-otter      # on the other device
+hp2p status                   # peers, their routes, the full route ladder
+hp2p send laptop notes.pdf    # lands in the other device's inbox
+hp2p recv --dir ~/Downloads   # follow incoming files
+hp2p forward 9222             # let paired devices reach 127.0.0.1:9222 here
+hp2p open desktop 9222        # on the other device: 127.0.0.1:9222 now reaches it
+hp2p service install          # keep it running across reboots (systemd user unit)</code></pre>
+  <p>A browser can pair with the app too: open the invite link that <code>hp2p pair</code> prints. Pairings live in <code>~/.local/share/hp2p</code> (or <code>$HP2P_HOME</code>), readable by you only.</p>
+
+  <h3>Rust library</h3>
+  <pre><code>use hp2p::session::{Options, host, join, reconnect};
+
+let opts = Options::new("https://hp2p.csbaird.com");
+let hosting = host(opts.clone()).await?;          // show hosting.code
+let session = hosting.wait().await?;              // or: join(opts, "42-maple-otter").await?
+let saved = session.pair_record();                // store it to reconnect later with no code
+let (mut send, mut recv) = session.open().await?; // a QUIC stream to the other device
+// later: reconnect(opts, &amp;saved).await?</code></pre>
+
+  <h3>Browser (WebAssembly)</h3>
+  <pre><code>import init, { host, join, reconnect } from "https://hp2p.csbaird.com/pkg/hp2p.js";
+await init();
+const s = await join(location.origin, "42-maple-otter", (event) =&gt; console.log(event), true);
+s.serve((chat) =&gt; console.log(chat), (file) =&gt; console.log(file.name, file.received, file.size));
+await s.chat("hello");
+await s.send_file("notes.txt", bytes, (sent) =&gt; {});   // bytes: a Uint8Array
+s.state();        // "relay", "upgrading", "direct", "turn", "relay-only"
+s.path_detail();  // the winning WebRTC pair, as JSON
+localStorage.pairing = s.pair_record(); // reconnect(worker, record, onEvent, true) later</code></pre>
+
+  <h2 id="reading">Reading the page</h2>
+  <ul>
+    <li><b>The badge</b> shows where the connection is: on the relay, trying direct, direct, via TURN, or relay only (every direct route failed for now).</li>
+    <li><b>Details</b> holds the rest: the steps so far, the winning pair, which way direct checks were lost, the route ladder, the TURN check and the event log.</li>
+    <li><b>Copy debug report</b> gives you a JSON report to share: routes, timings, ping, the winning pair and the event log, never keys or the pairing code.</li>
+  </ul>
+</main>
+<footer class="muted small"><a href="./">Open the app</a> · <a href="https://github.com/calumsbaird/hp2p">Source</a></footer>
+</body>
+</html>

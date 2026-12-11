@@ -315,4 +315,9 @@ impl RtcPeer {
     pub async fn pair_stats(&self) -> Vec<crate::report::PairStat> {
         vec![]
     }
+
+    /// The pair carrying the channel in full: not available from webrtc-rs either.
+    pub async fn path_detail(&self) -> Option<serde_json::Value> {
+        None
+    }
 }

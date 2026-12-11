@@ -144,6 +144,9 @@ pub struct ConnectionReport {
     /// one public address whose router doesn't loop traffic back (no hairpin).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_notes: Vec<String>,
+    /// How this side reached the TURN server for the pair in use: "udp", "tcp" or "tls".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_transport: Option<String>,
     /// Direct-only WebRTC retries made while TURN carried the session.
     #[serde(default)]
     pub direct_probes: u32,
@@ -289,6 +292,9 @@ impl ConnectionReport {
             if let Some(why) = &r.reason {
                 s += &format!("  ({why})");
             }
+        }
+        if let Some(t) = &self.turn_transport {
+            s += &format!("\n  turn transport: {t}");
         }
         if let Some(v) = &self.direct_verdict {
             s += &format!("\n  direct: {v}");

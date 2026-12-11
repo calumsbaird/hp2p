@@ -63,6 +63,16 @@ interface PollSession {
   lastSeen: number;
 }
 
+/** Cloudflare Realtime TURN's transports (its docs list these six plus port 53). */
+const TURN_URLS = [
+  "turn:turn.cloudflare.com:3478?transport=udp",
+  "turn:turn.cloudflare.com:443?transport=udp",
+  "turn:turn.cloudflare.com:3478?transport=tcp",
+  "turn:turn.cloudflare.com:80?transport=tcp",
+  "turns:turn.cloudflare.com:5349?transport=tcp",
+  "turns:turn.cloudflare.com:443?transport=tcp",
+];
+
 export class Room extends DurableObject<Env> {
   private polls = new Map<string, PollSession>();
   // Byte counters for hibernatable sockets, flushed into the socket attachment now and then.
@@ -478,7 +488,19 @@ export class Room extends DurableObject<Env> {
       );
       if (r.ok) {
         const j = (await r.json()) as { iceServers: unknown };
-        iceServers.push(...(Array.isArray(j.iceServers) ? j.iceServers : [j.iceServers]));
+        const got = (Array.isArray(j.iceServers) ? j.iceServers : [j.iceServers]) as any[];
+        for (const srv of got) {
+          if (!srv || !Array.isArray(srv.urls)) continue;
+          // Every Cloudflare TURN transport, so a strict network still gets one: UDP on 3478
+          // and 443, TCP on 3478 and 80, TLS on 5349 and 443. Port 53 is left out because
+          // browsers block it and, without trickle ICE, it would only hold up gathering.
+          if (srv.credential && srv.urls.some((u: unknown) => typeof u === "string" && /^turns?:turn\.cloudflare\.com/.test(u))) {
+            srv.urls = [...new Set([...TURN_URLS, ...srv.urls])].filter((u) => !/:53(\?|$)/.test(u));
+          } else {
+            srv.urls = srv.urls.filter((u: unknown) => typeof u === "string" && !/^turns?:.*:53(\?|$)/.test(u));
+          }
+          if (srv.urls.length) iceServers.push(srv);
+        }
         turn = "cloudflare";
       } else {
         turn = `error-${r.status}`;

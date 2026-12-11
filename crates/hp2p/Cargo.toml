@@ -36,10 +36,12 @@ web-time = "1"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-iroh = { version = "=1.7.0", features = ["unstable-custom-transports"] }
+# platform-verifier, native roots: trust the OS certificate store as well, so a company
+# proxy that inspects TLS with its own root certificate doesn't break the connection.
+iroh = { version = "=1.7.0", features = ["unstable-custom-transports", "platform-verifier"] }
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 webrtc = "=0.21.3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 async-trait = "0.1"

@@ -254,6 +254,8 @@ struct Ctx {
     events: mpsc::UnboundedSender<String>,
     started: Instant,
     peer_device: Arc<Mutex<Option<String>>>,
+    /// The WebRTC pair in use with addresses and ports, for this device's own page only.
+    path: Arc<Mutex<Option<serde_json::Value>>>,
     /// Wakes the WebRTC driver to try again now (direct path lost, network changed).
     retry: Arc<Notify>,
     /// The state changed after the first report went out: send another.
@@ -286,6 +288,19 @@ impl Ctx {
     fn closed(&self) -> bool {
         self.conn.close_reason().is_some()
     }
+}
+
+/// How long a session survives with nothing heard from the other device (a locked phone,
+/// a network switch, a laptop lid closed for a moment). Within it the same session carries
+/// on, open streams included; after it, the apps reconnect from the saved pairing.
+pub const SESSION_GRACE: Duration = Duration::from_secs(120);
+
+/// The system's HTTP proxy for HTTPS, from the usual environment variables.
+#[cfg(not(target_family = "wasm"))]
+fn system_proxy() -> Option<String> {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| v.starts_with("http://") || v.starts_with("https://")))
 }
 
 /// Seconds to wait before WebRTC attempt n+1 after n failures in a row. After the last
@@ -359,14 +374,20 @@ impl Session {
             .relay_mode(RelayMode::Custom(relay_map(&room_url)))
             .add_custom_transport(Arc::new(transport.clone()))
             .add_custom_transport(Arc::new(poll.clone()))
-            .alpns(vec![ALPN.to_vec()]);
+            .alpns(vec![ALPN.to_vec()])
+            .transport_config(
+                iroh::endpoint::QuicTransportConfig::builder()
+                    .max_idle_timeout(Some(SESSION_GRACE.try_into().expect("grace fits")))
+                    .build(),
+            );
         #[cfg(not(target_family = "wasm"))]
         if !opts.iroh_direct {
             b = b.clear_ip_transports();
         }
-        // An explicit HTTP proxy for everything that goes to the Worker.
+        // An HTTP proxy for everything that goes to the Worker: the one given, or else the
+        // system's (HTTPS_PROXY, then ALL_PROXY), as on most company networks.
         #[cfg(not(target_family = "wasm"))]
-        if let Some(p) = &opts.proxy {
+        if let Some(p) = opts.proxy.clone().or_else(system_proxy).as_ref() {
             b = b.proxy_url(p.parse()?);
             platform::set_proxy(p);
         }
@@ -469,6 +490,7 @@ impl Session {
             retry: Arc::new(Notify::new()),
             changed: Arc::new(Notify::new()),
             peer_device: Arc::new(Mutex::new(None)),
+            path: Arc::new(Mutex::new(None)),
         };
         ctx.transition(
             ConnState::Relay,
@@ -619,6 +641,19 @@ impl Session {
 
     pub fn report(&self) -> ConnectionReport {
         self.report.lock().unwrap().clone()
+    }
+
+    /// The WebRTC pair carrying the session, with each end's candidate type, protocol,
+    /// address and port (and the TURN transport for a relay candidate). For this device's
+    /// own page; not part of the report the Worker gets.
+    pub fn path_detail(&self) -> Option<serde_json::Value> {
+        self.ctx.path.lock().unwrap().clone()
+    }
+
+    /// The STUN and TURN servers the Worker hands this session (fresh TURN credentials),
+    /// and which TURN service they are from. For checking each TURN transport by hand.
+    pub async fn ice_servers(&self) -> Result<(Vec<IceServer>, String)> {
+        fetch_ice(&self.ctx).await
     }
 
     /// Where the session is in its connection state machine.
@@ -937,11 +972,27 @@ fn note_pairs(ctx: &Ctx, pairs: Vec<PairStat>, local_sdp: &str, remote_sdp: &str
 fn keep_open(ctx: &Ctx, pc: RtcPeer, local_sdp: String, remote_sdp: String) {
     let ctx = ctx.clone();
     platform::spawn(async move {
+        note_path(&ctx, &pc).await;
         platform::sleep(Duration::from_secs(5)).await;
         let pairs = pc.pair_stats().await;
         note_pairs(&ctx, pairs, &local_sdp, &remote_sdp);
+        note_path(&ctx, &pc).await;
         std::mem::forget(pc);
     });
+}
+
+/// Keep the pair in use (with addresses, for this page only) and, when it goes through
+/// TURN, the transport to the TURN server in the report.
+async fn note_path(ctx: &Ctx, pc: &RtcPeer) {
+    let Some(p) = pc.path_detail().await else { return };
+    let turn = ["local", "remote"].iter().find_map(|k| {
+        let c = &p[*k];
+        (c["type"] == "relay").then(|| c["relay_protocol"].as_str().unwrap_or("?").to_string())
+    });
+    // The remote end's relay transport isn't visible here; only ours is.
+    let turn = if p["local"]["type"] == "relay" { turn } else if turn.is_some() { Some("other side".into()) } else { None };
+    ctx.report.lock().unwrap().turn_transport = turn;
+    *ctx.path.lock().unwrap() = Some(p);
 }
 
 enum Offered {

@@ -2,66 +2,49 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>HP2P: peer to peer that just connects</title>
 <meta name="description" content="Pair two devices with a short code. HP2P starts on a relay at once, then moves to the fastest direct path the network allows.">
+<meta name="theme-color" content="#0e1014" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<!-- Always-visible bar: where the connection is, at a glance. -->
-<div class="bar">
+<!-- Always visible: the state badge. -->
+<header class="bar">
   <div class="bar-in">
-    <span class="brand">HP2P</span>
-    <ol class="steps" id="steps" aria-label="Connection steps">
-      <li data-k="pair" data-s="doing">Pair</li>
-      <li data-k="relay" data-s="todo">Relay</li>
-      <li data-k="direct" data-s="todo">Direct</li>
-    </ol>
-    <div class="status" id="status" data-state="idle" role="status">
+    <a class="brand" href="./">HP2P</a>
+    <div class="status" id="status" data-state="idle" role="status" aria-live="polite">
       <span class="dot"></span><span id="statusText">Not connected</span>
     </div>
-  </div>
-</div>
-<header class="top">
-  <div>
-    <h1>HP2P</h1>
-    <p class="lede">Pair two devices with a short code. The connection starts on a relay straight away, then climbs to the fastest direct path the network allows. Every byte is end to end encrypted.</p>
   </div>
 </header>
 
 <main>
-  <!-- 1. Pair -->
+  <!-- Pair -->
   <section class="card" id="pairCard">
-    <h2><span class="step">1</span> Pair a device</h2>
     <div id="pairStart">
-      <div class="pair-grid">
-        <div>
-          <p class="muted">Show a code here, then type it on the other device or scan the QR code with a phone.</p>
-          <button class="primary" id="hostBtn">Show a code</button>
-        </div>
-        <div>
-          <p class="muted">Have a code from the other device? Type it here.</p>
-          <form class="row nowrap" id="joinForm">
-            <input id="codeIn" placeholder="42-maple-otter" autocomplete="off" spellcheck="false" aria-label="Pairing code">
-            <button id="joinBtn">Join</button>
-          </form>
-        </div>
-      </div>
-      <label class="check"><input type="checkbox" id="noWebrtc"> Stay on the relay (skip the WebRTC upgrade)</label>
+      <h1>Connect two devices</h1>
+      <p class="lede">Show a code here and type it on the other device. You're connected in a moment, end to end encrypted, then moved to the fastest path the network allows.</p>
+      <button class="primary wide" id="hostBtn">Show a code</button>
+      <div class="or"><span>or join with a code</span></div>
+      <form class="row nowrap" id="joinForm">
+        <input id="codeIn" placeholder="42-maple-otter" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Pairing code">
+        <button id="joinBtn">Join</button>
+      </form>
+      <label class="check"><input type="checkbox" id="noWebrtc"> Stay on the relay</label>
     </div>
     <div id="hosting" hidden>
       <div class="hosting">
-        <div>
-          <div class="code mono" id="code"></div>
-          <p class="muted">Type this code on the other device, open the link there, or scan the QR code. It works once and expires in 10 minutes.</p>
-          <div class="row"><a id="link" class="mono small" target="_blank" rel="noopener"></a><button class="ghost small" id="copyLink">Copy link</button></div>
-          <p class="muted waiting"><span class="spinner"></span> Waiting for the other device</p>
-        </div>
         <div id="qr" aria-label="QR code for the invite link"></div>
+        <div class="code mono" id="code"></div>
+        <p class="muted small">Type this on the other device or scan the code. It works once and expires in 10 minutes.</p>
+        <div class="row center"><a id="link" class="mono small" target="_blank" rel="noopener"></a><button class="ghost small" id="copyLink">Copy link</button></div>
+        <p class="muted small waiting"><span class="spinner"></span> Waiting for the other device</p>
       </div>
     </div>
     <div id="pairedInfo" hidden>
-      <p>Paired with <span class="mono" id="peer"></span><span id="peerDevice"></span>. Its key is pinned, so only that device can use this pairing again.</p>
+      <p class="small muted">Paired with <span class="mono" id="peer"></span><span id="peerDevice"></span>. Its key is pinned, so only that device can use this pairing again.</p>
     </div>
     <div id="savedWrap" hidden>
       <h3>Paired before</h3>
@@ -70,58 +53,76 @@
     <p class="error" id="pairError" hidden></p>
   </section>
 
-  <!-- 2. Connection -->
+  <!-- Connection: the summary up top, everything else folded away. -->
   <section class="card" id="connCard">
-    <div class="row between">
-      <h2><span class="step">2</span> Connection</h2>
-      <div class="row">
-        <button class="ghost small" id="copyReport" title="Copies a JSON debug report: routes, timings, ping, transfers and events. It never includes keys or the pairing code.">Copy debug report</button>
-        <button class="ghost small" id="closeBtn" hidden>Disconnect</button>
-      </div>
-    </div>
+    <ol class="steps" id="steps" aria-label="Connection steps">
+      <li data-k="pair" data-s="doing">Pair</li>
+      <li data-k="relay" data-s="todo">Relay</li>
+      <li data-k="direct" data-s="todo">Direct</li>
+    </ol>
     <div class="stats">
-      <div class="stat"><div class="label">Route in use</div><div class="value" id="sRoute">–</div><div class="hint mono" id="sRouteRtt">&nbsp;</div></div>
+      <div class="stat"><div class="label">Route</div><div class="value" id="sRoute">–</div><div class="hint mono" id="sRouteRtt">&nbsp;</div></div>
       <div class="stat"><div class="label">Ping</div><div class="value mono" id="sPing">–</div><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><polyline id="sparkLine" points=""/></svg></div>
-      <div class="stat"><div class="label">Connected in</div><div class="value mono" id="sFirst">–</div><div class="hint">first byte, over the relay</div></div>
+      <div class="stat"><div class="label">Connected in</div><div class="value mono" id="sFirst">–</div><div class="hint">over the relay</div></div>
       <div class="stat"><div class="label">Upgraded after</div><div class="value mono" id="sUpgrade">–</div><div class="hint" id="sUpgradeHint">to a direct path</div></div>
     </div>
-
-    <div class="states" id="statesWrap" hidden>
-      <span class="label">Steps so far</span>
-      <ol class="history" id="history"></ol>
+    <p class="path mono small" id="pathLine" hidden></p>
+    <div class="row actions">
       <button class="ghost small" id="retryBtn" hidden title="Ask both devices to try WebRTC again now">Try direct again</button>
+      <button class="ghost small" id="copyReport" title="Copies a JSON debug report: routes, timings, ping, transfers and events. It never includes keys or the pairing code.">Copy debug report</button>
+      <button class="ghost small" id="closeBtn" hidden>Disconnect</button>
     </div>
-    <p class="muted small mono" id="ice" hidden></p>
-    <div class="pairs" id="pairsWrap" hidden>
-      <p class="small"><span class="label">Direct</span> <span id="directVerdict"></span></p>
-      <ul class="small muted" id="directNotes"></ul>
-      <details>
-        <summary class="small muted">Candidate pairs, checks each way</summary>
-        <div class="scroll"><table class="small mono" id="pairs">
-          <thead><tr><th>This device</th><th>Other device</th><th>State</th><th title="Our checks sent, and answers we got back">Ours → answered</th><th title="Their checks that reached us, and our answers">Theirs → we answered</th></tr></thead>
-          <tbody></tbody>
-        </table></div>
+
+    <details class="more" id="moreDetails">
+      <summary>Details</summary>
+      <div class="states" id="statesWrap" hidden>
+        <span class="label">Steps so far</span>
+        <ol class="history" id="history"></ol>
+      </div>
+      <div class="pathbox" id="pathBox" hidden>
+        <span class="label">Winning pair</span>
+        <table class="small mono kv"><tbody id="pathTable"></tbody></table>
+      </div>
+      <p class="muted small mono" id="ice" hidden></p>
+      <div class="pairs" id="pairsWrap" hidden>
+        <p class="small"><span class="label">Direct</span> <span id="directVerdict"></span></p>
+        <ul class="small muted" id="directNotes"></ul>
+        <details>
+          <summary class="small muted">Candidate pairs, checks each way</summary>
+          <div class="scroll"><table class="small mono" id="pairs">
+            <thead><tr><th>This device</th><th>Other device</th><th>State</th><th title="Our checks sent, and answers we got back">Ours → answered</th><th title="Their checks that reached us, and our answers">Theirs → we answered</th></tr></thead>
+            <tbody></tbody>
+          </table></div>
+        </details>
+      </div>
+      <p class="muted small" id="kx"></p>
+
+      <div class="timeline" id="timeline" aria-hidden="true"><div class="track"></div></div>
+      <ol class="ladder" id="ladder"></ol>
+      <p class="muted small">Each option lights up as it's tried. Tap one to see what it is. The relay comes first, so you're connected in milliseconds; direct paths are tried in the background, again after a failure, and again when the page comes back or the network changes.</p>
+
+      <div class="turncheck">
+        <div class="row between">
+          <span class="label">TURN check</span>
+          <button class="ghost small" id="turnCheckBtn" disabled title="Asks Cloudflare's TURN service for a relay address over each transport, from this network">Test each transport</button>
+        </div>
+        <p class="muted small" id="turnCheckNote">Tests which TURN transports this network allows: UDP, TCP and TLS on each port. Needs a connection first, because the TURN credentials come through the session.</p>
+        <ul class="turnlist mono small" id="turnResults"></ul>
+      </div>
+
+      <details class="events">
+        <summary>Event log <span class="muted" id="eventCount"></span></summary>
+        <pre id="log"></pre>
       </details>
-    </div>
-    <p class="muted small" id="kx"></p>
-    <div class="timeline" id="timeline" aria-hidden="true"><div class="track"></div></div>
-
-    <ol class="ladder" id="ladder"></ol>
-    <p class="muted small">Each option lights up as the connection tries it, with what happened. Tap one to see what it is. The relay comes first, so you're connected in milliseconds; direct paths are tried in the background, again after a failure, and again when the page comes back or the network changes.</p>
-
-    <details class="events">
-      <summary>Event log <span class="muted" id="eventCount"></span></summary>
-      <pre id="log"></pre>
     </details>
   </section>
 
-  <!-- 3. Try it -->
+  <!-- Try it -->
   <section class="card" id="tryCard" data-live="false">
-    <h2><span class="step">3</span> Try it</h2>
-    <p class="muted small" id="tryNote">Pair a device first. Then send files or chat, and watch the route they take.</p>
+    <h2>Try it</h2>
+    <p class="muted small" id="tryNote">Connect a device first. Then send files or chat, and watch the route they take.</p>
     <div class="try-grid">
       <div>
-        <h3>Send files</h3>
         <label class="drop" id="drop">
           <input type="file" id="fileIn" multiple hidden>
           <span>Drop files here, or <u>choose files</u></span>
@@ -136,7 +137,6 @@
         <ul class="transfers" id="transfers"></ul>
       </div>
       <div>
-        <h3>Chat</h3>
         <div class="chat" id="chatlog"><p class="muted small" id="chatEmpty">Messages go over the same encrypted session.</p></div>
         <form class="row nowrap" id="chatForm">
           <input id="chatIn" placeholder="Message" autocomplete="off" aria-label="Chat message">
@@ -145,30 +145,11 @@
       </div>
     </div>
   </section>
-
-  <!-- Docs -->
-  <section class="card docs">
-    <h2>How it works</h2>
-    <dl>
-      <dt>Pairing</dt>
-      <dd>The short code is a one-time password. Both devices use it to agree on a key (SPAKE2), so the Worker that passes their messages learns nothing, and someone guessing gets one try. Each device then pins the other's public key, so reconnecting later needs no code.</dd>
-      <dt>Relay first</dt>
-      <dd>Both devices connect out to the Worker over a WebSocket, or over plain HTTPS polling when a proxy breaks WebSockets. The Worker forwards packets it can't read. This works on almost any network and is ready in milliseconds.</dd>
-      <dt>Then upgrade</dt>
-      <dd>While you're already connected, the devices try direct paths: WebRTC for browsers, and raw UDP between two installed apps. When the routers block a direct pair, WebRTC goes through a TURN server instead. When one works, the session moves onto it mid-flight, and open streams carry on. If it fails or is lost later, the devices try again after 5, 15 and 45 seconds, and again whenever the page comes back or the network changes.</dd>
-      <dt>States</dt>
-      <dd>The badge at the top shows where the connection is: on the relay, trying direct, direct, via TURN, or relay only (every direct route failed for now). "Steps so far" lists each change with its time.</dd>
-      <dt>Why direct is blocked</dt>
-      <dd>When a direct pair doesn't work, the Direct line says which way the checks were lost (ours never answered, theirs never arriving, or both), and why where it can tell: the other browser hid its local address behind a .local name this one couldn't look up, or both devices share one public address and the router won't send traffic back into its own network. Browsers only share hidden local addresses, so two browsers on one Wi-Fi may need TURN; the installed app shares real ones. While TURN carries the session, the devices try direct again after 20 seconds, 1 minute and 3 minutes, and whenever the network changes.</dd>
-      <dt>Encryption</dt>
-      <dd>The session is QUIC with TLS 1.3 between the two pinned keys, on every path. Relays and TURN servers only ever see encrypted packets.</dd>
-      <dt>What the operator sees</dt>
-      <dd>Never content. If the operator turns telemetry on, the Worker keeps metadata only: which routes were tried, which worked, timings and bytes relayed. The debug report gives you the same view from this side, plus this page's event log.</dd>
-    </dl>
-  </section>
 </main>
 
-<footer class="muted small">HP2P (Happy 2P Eyeballs), open source. <a href="https://github.com/calumsbaird/hp2p">Source</a> · <span class="mono" id="version"></span></footer>
+<footer class="muted small">
+  <a href="docs.html">How it works</a> · <a href="docs.html#security">Security</a> · <a href="docs.html#clients">Linux and other clients</a> · <a href="https://github.com/calumsbaird/hp2p">Source</a> · <span class="mono" id="version"></span>
+</footer>
 <div class="toast" id="toast" role="status" hidden></div>
 <script type="module" src="app.js"></script>
 </body>

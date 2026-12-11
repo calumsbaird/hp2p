@@ -370,15 +370,52 @@ impl RtcPeer {
         Some(all)
     }
 
+    /// The pair carrying the channel, in full, for this device's own page: each end's
+    /// candidate type, protocol, address and port, and for a TURN candidate the transport
+    /// it reaches the TURN server over (udp, tcp or tls) and the server URL. Never sent to
+    /// the Worker.
+    pub async fn path_detail(&self) -> Option<serde_json::Value> {
+        let all = self.stats().await?;
+        let get = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_string());
+        let num = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_f64());
+        let flag = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+        // The transport's selectedCandidatePairId where the browser gives it, else the
+        // nominated pair that succeeded.
+        let sel_id = all
+            .iter()
+            .find(|s| get(s, "type").as_deref() == Some("transport"))
+            .and_then(|t| get(t, "selectedCandidatePairId"));
+        let pair = all.iter().find(|s| {
+            get(s, "type").as_deref() == Some("candidate-pair")
+                && match &sel_id {
+                    Some(id) => get(s, "id").as_deref() == Some(id.as_str()),
+                    None => get(s, "state").as_deref() == Some("succeeded") && (flag(s, "nominated") || flag(s, "selected")),
+                }
+        })?;
+        let cand = |id: Option<String>| -> serde_json::Value {
+            let Some(c) = id.and_then(|id| all.iter().find(|s| get(s, "id").as_deref() == Some(&id))) else {
+                return serde_json::Value::Null;
+            };
+            serde_json::json!({
+                "type": get(c, "candidateType"),
+                "protocol": get(c, "protocol"),
+                "address": get(c, "address").or_else(|| get(c, "ip")),
+                "port": num(c, "port"),
+                "relay_protocol": get(c, "relayProtocol"),
+                "url": get(c, "url"),
+                "network": get(c, "networkType"),
+            })
+        };
+        Some(serde_json::json!({
+            "local": cand(get(pair, "localCandidateId")),
+            "remote": cand(get(pair, "remoteCandidateId")),
+            "rtt_ms": num(pair, "currentRoundTripTime").map(|t| t * 1000.0),
+        }))
+    }
+
     /// Local and remote candidate types of the selected pair, from getStats().
     pub async fn selected_pair(&self) -> Option<(String, String)> {
-        let rep = JsFuture::from(self.pc.get_stats()).await.ok()?;
-        let values: Function = Reflect::get(&rep, &"values".into()).ok()?.into();
-        let it = js_sys::try_iter(&values.call0(&rep).ok()?).ok()??;
-        let mut all = vec![];
-        for v in it {
-            all.push(v.ok()?);
-        }
+        let all = self.stats().await?;
         let get = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_string());
         let pair = all.iter().find(|s| {
             get(s, "type").as_deref() == Some("candidate-pair")
