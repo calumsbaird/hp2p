@@ -176,6 +176,7 @@ async function report(request: Request, env: Env): Promise<Response> {
     selected: str(r.selected),
     first_byte_ms: num(r.first_byte_ms),
     upgrade_ms: num(r.upgrade_ms),
+    key_exchange: str(r.key_exchange, 24), // e.g. "X25519MLKEM768" (post-quantum hybrid) or "X25519"
     routes: Array.isArray(r.routes)
       ? r.routes.slice(0, 24).map((x: any) => ({
           route: str(x?.route),
