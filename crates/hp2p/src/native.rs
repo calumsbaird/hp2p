@@ -12,7 +12,6 @@ use webrtc::{
     peer_connection::{
         PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
 RTCIceGatheringState, RTCIceServer, RTCSessionDescription,
-        RTCStatsReportEntry, StatsSelector,
     },
     runtime::default_runtime,
 };
@@ -126,6 +125,8 @@ impl MailboxSocket for Mailbox {
 
 // ------------------------------------------------------------------ WebRTC
 
+const GATHER_CAP: Duration = Duration::from_secs(3);
+
 struct Handler {
     gathered: watch::Sender<bool>,
     channels: mpsc::Sender<Arc<dyn DataChannel>>,
@@ -176,7 +177,20 @@ impl RtcPeer {
     }
 
     async fn wait_gathered(&mut self) -> Result<String> {
-        let _ = tokio::time::timeout(Duration::from_secs(8), self.gathered.wait_for(|g| *g)).await;
+        // Non-trickle: wait for gathering to finish, but stop early once a TURN relay
+        // candidate is in (the slowest kind), and never wait more than 3 s.
+        let deadline = tokio::time::Instant::now() + GATHER_CAP;
+        loop {
+            if *self.gathered.borrow() || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            if let Some(d) = self.pc.local_description().await {
+                if d.sdp.contains(" typ relay") {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         Ok(self.pc.local_description().await.ok_or_else(|| anyhow!("no local description"))?.sdp)
     }
 
@@ -257,16 +271,10 @@ impl RtcPeer {
         Ok(())
     }
 
-    /// Local and remote candidate types of the pair carrying the most traffic.
+    /// Candidate types of the pair in use. webrtc-rs 0.21 doesn't expose them reliably
+    /// (no remote candidates in its stats, and server-reflexive and TURN candidates show
+    /// up as "host"), so the native side doesn't guess; the browser side does report them.
     pub async fn selected_pair(&self) -> Option<(String, String)> {
-        let rep = self.pc.get_stats(std::time::Instant::now(), StatsSelector::None).await;
-        let pair = rep.candidate_pairs().max_by_key(|p| p.bytes_received + p.bytes_sent)?;
-        let ty = |id: &str| match rep.get(id) {
-            Some(RTCStatsReportEntry::LocalCandidate(c)) | Some(RTCStatsReportEntry::RemoteCandidate(c)) => {
-                Some(c.candidate_type.to_string())
-            }
-            _ => None,
-        };
-        Some((ty(&pair.local_candidate_id)?, ty(&pair.remote_candidate_id)?))
+        None
     }
 }

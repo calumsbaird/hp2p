@@ -101,7 +101,17 @@ pub struct Hosting {
 }
 
 /// The pairing mailbox: WebSocket first, HTTPS polling if that doesn't open in time.
+/// Native only: every HTTP and WebSocket request to the Worker goes via `opts.proxy`,
+/// pairing included.
+fn use_proxy(_opts: &Options) {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(p) = &_opts.proxy {
+        platform::set_proxy(p);
+    }
+}
+
 async fn open_mailbox(opts: &Options, nameplate: u32) -> Result<AnyMailbox> {
+    use_proxy(opts);
     let url = format!("{}/pair/{nameplate}", opts.ws_base());
     let ws = platform::mailbox_connect(&url);
     match n0_future_timeout(opts.websocket_timeout, ws).await {
@@ -114,6 +124,7 @@ async fn open_mailbox(opts: &Options, nameplate: u32) -> Result<AnyMailbox> {
 
 /// Reserve a code on the Worker. Show `code` to the user, then call [`Hosting::wait`].
 pub async fn host(opts: Options) -> Result<Hosting> {
+    use_proxy(&opts);
     let v = platform::http_post_json(&format!("{}/pair/allocate", opts.base()), &serde_json::json!({})).await?;
     let n: u32 = v["nameplate"].as_str().ok_or_else(|| anyhow!("no nameplate"))?.parse()?;
     let code = Code::random(n);
@@ -307,6 +318,18 @@ impl Session {
             ..Default::default()
         };
 
+        // Routes that will be tried in the background start as pending.
+        if IS_BROWSER {
+            report.set("iroh-direct-udp", RouteState::Skipped, Some("browsers can't send raw UDP".into()), None);
+        } else if opts.iroh_direct {
+            report.set("iroh-direct-udp", RouteState::Pending, None, None);
+        } else {
+            report.set("iroh-direct-udp", RouteState::Skipped, Some("disabled".into()), None);
+        }
+        if opts.webrtc {
+            report.set("webrtc", RouteState::Pending, None, None);
+        }
+
         let started = Instant::now();
         // The relay WebSocket normally comes up in a few ms. If it doesn't, the network is
         // probably breaking WebSockets (a strict proxy): fall back to HTTPS long-polling.
@@ -429,7 +452,15 @@ impl Session {
             let ctx = ctx.clone();
             platform::spawn(async move {
                 platform::sleep(ctx.opts.webrtc_timeout + Duration::from_secs(3)).await;
-                let r = ctx.report.lock().unwrap().clone();
+                let r = {
+                    let mut g = ctx.report.lock().unwrap();
+                    let secs = (ctx.opts.webrtc_timeout + Duration::from_secs(3)).as_secs();
+                    for x in g.routes.iter_mut().filter(|x| x.state == RouteState::Pending) {
+                        x.state = RouteState::Failed;
+                        x.reason.get_or_insert(format!("no path within {secs} s"));
+                    }
+                    g.clone()
+                };
                 ctx.event(r.pretty());
                 let url = format!("{}report", ctx.room_url);
                 if let Err(e) = platform::http_post_json(&url, &serde_json::to_value(&r).unwrap()).await {
@@ -647,10 +678,19 @@ fn note_webrtc(
         r.set("webrtc-turn", RouteState::Blocked, Some("TURN server unreachable".into()), None);
     }
     match res {
+        Ok(()) if pair.is_none() => {
+            r.set(
+                "webrtc-direct",
+                RouteState::Unknown,
+                Some("this side can't see whether a direct pair or TURN carried it".into()),
+                None,
+            );
+            r.set("webrtc", RouteState::Ok, None, None);
+        }
         Ok(()) => {
             let (lt, rt) = pair.clone().unwrap_or_default();
             let via_turn = lt == "relay" || rt == "relay";
-            let detail = pair.as_ref().map(|_| format!("{lt} to {rt} candidates"));
+            let detail = pair.as_ref().map(|_| format!("local {lt}, remote {rt} candidate"));
             if via_turn {
                 r.set("webrtc-turn", RouteState::Ok, detail.clone(), None);
                 r.set(
