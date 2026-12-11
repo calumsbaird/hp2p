@@ -144,6 +144,16 @@ impl MailboxSocket for Mailbox {
     }
 }
 
+/// What this device is, for the peer's saved pairing, e.g. "Safari 26 on iPhone".
+pub fn device_description() -> String {
+    let ua = Reflect::get(&js_sys::global(), &"navigator".into())
+        .and_then(|n| Reflect::get(&n, &"userAgent".into()))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    crate::device::describe_user_agent(&ua)
+}
+
 // ------------------------------------------------------------------ WebRTC
 
 pub struct RtcPeer {
@@ -292,6 +302,7 @@ impl RtcPeer {
         onclose.forget();
         let mut out = link.outgoing;
         let dc2 = dc.clone();
+        let pc = self.pc.clone();
         spawn(async move {
             while let Some(p) = out.recv().await {
                 if dc2.ready_state() != web_sys::RtcDataChannelState::Open {
@@ -303,8 +314,60 @@ impl RtcPeer {
                 }
                 let _ = dc2.send_with_u8_array(&p);
             }
+            // The channel closed, or a newer one replaced it: let this connection go
+            // (and any TURN allocation it holds).
+            dc2.close();
+            pc.close();
         });
         Ok(())
+    }
+
+    /// Every candidate pair from getStats(), with the checks each way. Candidate kinds
+    /// and protocols only, never addresses. At most 16, the busiest first.
+    pub async fn pair_stats(&self) -> Vec<crate::report::PairStat> {
+        let Some(all) = self.stats().await else { return vec![] };
+        let get = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_string());
+        let num = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_f64());
+        let kind = |id: Option<String>| -> String {
+            let Some(id) = id else { return "?".into() };
+            let Some(c) = all.iter().find(|s| get(s, "id").as_deref() == Some(&id)) else { return "?".into() };
+            let mut ty = get(c, "candidateType").unwrap_or_else(|| "?".into());
+            // An mDNS name that resolved still reads "host"; one we never learned shows up
+            // as the address the checks came from ("prflx").
+            if ty == "host" && get(c, "address").is_some_and(|a| a.ends_with(".local")) {
+                ty = "host-mdns".into();
+            }
+            format!("{ty}/{}", get(c, "protocol").unwrap_or_else(|| "?".into()))
+        };
+        let mut out: Vec<crate::report::PairStat> = all
+            .iter()
+            .filter(|s| get(s, "type").as_deref() == Some("candidate-pair"))
+            .map(|p| crate::report::PairStat {
+                local: kind(get(p, "localCandidateId")),
+                remote: kind(get(p, "remoteCandidateId")),
+                state: get(p, "state").unwrap_or_default(),
+                nominated: Reflect::get(p, &"nominated".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false),
+                sent: num(p, "requestsSent").unwrap_or(0.0) as u32,
+                answered: num(p, "responsesReceived").unwrap_or(0.0) as u32,
+                received: num(p, "requestsReceived").unwrap_or(0.0) as u32,
+                replied: num(p, "responsesSent").unwrap_or(0.0) as u32,
+                rtt_ms: num(p, "currentRoundTripTime").map(|t| t * 1000.0),
+            })
+            .collect();
+        out.sort_by_key(|p| std::cmp::Reverse(p.sent + p.received));
+        out.truncate(16);
+        out
+    }
+
+    async fn stats(&self) -> Option<Vec<JsValue>> {
+        let rep = JsFuture::from(self.pc.get_stats()).await.ok()?;
+        let values: Function = Reflect::get(&rep, &"values".into()).ok()?.into();
+        let it = js_sys::try_iter(&values.call0(&rep).ok()?).ok()??;
+        let mut all = vec![];
+        for v in it {
+            all.push(v.ok()?);
+        }
+        Some(all)
     }
 
     /// Local and remote candidate types of the selected pair, from getStats().

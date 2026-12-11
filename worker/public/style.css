@@ -190,3 +190,11 @@ footer { padding-top: .5rem; padding-bottom: 2.5rem; }
   .rung.open .what { display: block; } .rung.open .meta .t { display: inline; }
   .rung .why { font-size: .8rem; }
 }
+
+.pairs { margin: .25rem 0 .5rem; }
+.pairs ul { margin: .1rem 0 .25rem 1rem; padding: 0; }
+.pairs .scroll { overflow-x: auto; }
+.pairs table { border-collapse: collapse; width: 100%; }
+.pairs th, .pairs td { text-align: left; padding: .1rem .4rem; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.pairs th { font-weight: 500; color: var(--muted); }
+.pairs tr.ok td { color: var(--ok); } .pairs tr.turn td { color: var(--accent); }
