@@ -1,6 +1,7 @@
 // HP2P connection manager: a template to deploy on your own Cloudflare account and domain.
 // `npm run dev` runs it locally on http://127.0.0.1:8787. Before `wrangler deploy`:
-//   wrangler secret put ADMIN_TOKEN       (and remove the dev value below)
+//   wrangler secret put ADMIN_TOKEN       (the admin pages stay closed until it is set;
+//                                          `npm run dev` uses a development token locally)
 //   optionally TURN_KEY_ID here and `wrangler secret put TURN_API_TOKEN` for Cloudflare TURN
 {
   "name": "hp2p",
@@ -26,8 +27,10 @@
     { "name": "RL_REPORT", "namespace_id": "4204", "simple": { "limit": 20, "period": 60 } },
     { "name": "RL_ICE", "namespace_id": "4205", "simple": { "limit": 20, "period": 60 } }
   ],
+  // Workers Logs: keeps the Worker's console output and exceptions, readable in the
+  // dashboard and through the Cloudflare API.
+  "observability": { "enabled": true },
   "vars": {
-    "ADMIN_TOKEN": "dev-only-token",
     // Cloudflare Realtime TURN key id. Empty means STUN only.
     "TURN_KEY_ID": "",
     // Relayed bytes a room may carry per UTC day. Direct paths don't count.

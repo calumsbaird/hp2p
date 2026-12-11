@@ -30,6 +30,35 @@ fn err(e: anyhow::Error) -> JsError {
     JsError::new(&format!("{e:#}"))
 }
 
+/// Report a failure to the Worker in the background, then hand it to JavaScript.
+fn reported(worker: &str, code: &str, fallback_stage: &'static str, e: anyhow::Error) -> JsError {
+    let stage = crate::errors::stage_of(&e, fallback_stage);
+    crate::errors::spawn_report(worker, crate::errors::ErrorReport::new(code, "browser", stage, &e));
+    err(e)
+}
+
+/// Turn automatic error reports to the Worker on or off (they're on by default).
+#[wasm_bindgen]
+pub fn set_error_reports(on: bool) {
+    crate::errors::set_enabled(on);
+}
+
+/// Report an error from the page itself (for example an uncaught exception). The recent
+/// log (the library's events and anything passed to `log_line`) goes with it.
+#[wasm_bindgen]
+pub fn report_error(worker: String, code: String, stage: String, message: String) {
+    crate::errors::spawn_report(
+        &worker,
+        crate::errors::ErrorReport { code, component: "page".into(), stage, message },
+    );
+}
+
+/// Add a line to the log that is sent with error reports.
+#[wasm_bindgen]
+pub fn log_line(line: String) {
+    crate::errors::log(line);
+}
+
 #[wasm_bindgen]
 pub struct Hp2pSession {
     s: Rc<Session>,
@@ -58,16 +87,16 @@ fn opts(worker: String, webrtc: Option<bool>) -> Options {
 /// Join with the code the other side shows (`42-maple-otter`).
 #[wasm_bindgen]
 pub async fn join(worker: String, code: String, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
-    let s = crate::join(opts(worker, webrtc), &code).await.map_err(err)?;
+    let s = crate::join(opts(worker.clone(), webrtc), &code).await.map_err(|e| reported(&worker, "pair.join", "pairing", e))?;
     Ok(wrap(s, on_event))
 }
 
 /// Host: `on_code` gets the code to show, then this resolves when the other side joins.
 #[wasm_bindgen]
 pub async fn host(worker: String, on_code: Function, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
-    let h = crate::host(opts(worker, webrtc)).await.map_err(err)?;
+    let h = crate::host(opts(worker.clone(), webrtc)).await.map_err(|e| reported(&worker, "pair.host", "pairing", e))?;
     let _ = on_code.call1(&JsValue::NULL, &h.code.to_string().into());
-    let s = h.wait().await.map_err(err)?;
+    let s = h.wait().await.map_err(|e| reported(&worker, "pair.host", "pairing", e))?;
     Ok(wrap(s, on_event))
 }
 
@@ -76,7 +105,8 @@ pub async fn host(worker: String, on_code: Function, on_event: Function, webrtc:
 #[wasm_bindgen]
 pub async fn reconnect(worker: String, record_json: String, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
     let rec: PairRecord = serde_json::from_str(&record_json).map_err(|e| JsError::new(&e.to_string()))?;
-    let s = crate::reconnect(opts(worker, webrtc), &rec).await.map_err(err)?;
+    let base = if worker.is_empty() { rec.worker.clone() } else { worker.clone() };
+    let s = crate::reconnect(opts(worker, webrtc), &rec).await.map_err(|e| reported(&base, "session.reconnect", "relay", e))?;
     Ok(wrap(s, on_event))
 }
 

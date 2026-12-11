@@ -21,6 +21,7 @@ pub mod platform;
 pub mod wasm_api;
 
 pub mod demo;
+pub mod errors;
 
 pub use session::{Hosting, IceServer, Options, PairRecord, Session, host, join, reconnect};
 
