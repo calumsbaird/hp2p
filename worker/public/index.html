@@ -130,12 +130,12 @@
       <dt>Encryption</dt>
       <dd>The session is QUIC with TLS 1.3 between the two pinned keys, on every path. Relays and TURN servers only ever see encrypted packets.</dd>
       <dt>What the operator sees</dt>
-      <dd>The Worker keeps metadata only: which routes were tried, which worked, timings and bytes relayed. Never content. The debug report gives you the same view from this side, plus this page's event log.</dd>
+      <dd>Never content. If the operator turns telemetry on, the Worker keeps metadata only: which routes were tried, which worked, timings and bytes relayed. The debug report gives you the same view from this side, plus this page's event log.</dd>
     </dl>
   </section>
 </main>
 
-<footer class="muted small">HP2P (Happy 2P Eyeballs), open source. <a href="https://github.com/calumsbaird/hp2p">Source</a> · <a href="/admin">Operator telemetry</a> · <span class="mono" id="version"></span></footer>
+<footer class="muted small">HP2P (Happy 2P Eyeballs), open source. <a href="https://github.com/calumsbaird/hp2p">Source</a> · <span class="mono" id="version"></span></footer>
 <div class="toast" id="toast" role="status" hidden></div>
 <script type="module" src="app.js"></script>
 </body>

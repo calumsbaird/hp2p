@@ -543,7 +543,6 @@ async fn watch_paths(ctx: Ctx) {
                     let prev = last.clone();
                     if let Some(e) = r.routes.iter_mut().find(|x| x.route == prev) {
                         e.state = RouteState::Ok;
-                        e.at_ms = Some(ms);
                     }
                 }
                 if !route.starts_with("relay-") && r.upgrade_ms.is_none() {
