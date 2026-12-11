@@ -1,5 +1,10 @@
-// HP2P connection manager Worker: pairing, an iroh relay per room, ICE servers, telemetry.
-// It also serves the demo page (public/) as static assets.
+// HP2P connection manager Worker: pairing, an iroh relay per room, ICE servers, and the
+// demo page (public/) as static assets.
+//
+// Telemetry is optional and off unless the deployment binds TELEMETRY (see telemetry.ts and
+// the README). Without it, connection and error reports are accepted and dropped, and nothing
+// is stored. This Worker has no pages or endpoints for reading telemetry: a separate Worker
+// (an ops dashboard) binds the Telemetry Durable Object by script name and calls its methods.
 //
 // Routes:
 //   POST /pair/allocate              -> {nameplate}: reserve a pairing mailbox
@@ -10,16 +15,16 @@
 //   POST /p/<room>/poll/open|send    HTTPS long-polling variant of the relay
 //   GET  /p/<room>/poll/recv
 //   GET  /p/<room>/ice?id&ts&sig     STUN/TURN servers for room members
-//   POST /p/<room>/report            a client's connection report (telemetry)
-//   POST /errors                     a client's error report (telemetry, see errors.ts)
-//   GET  /admin/telemetry            summary + recent events (Bearer ADMIN_TOKEN)
-//   GET  /admin/errors?hours&code    errors grouped by code, with recent ones (Bearer ADMIN_TOKEN)
+//   POST /p/<room>/report            a client's connection report (kept only with TELEMETRY)
+//   POST /errors                     a client's error report (kept only with TELEMETRY; errors.ts)
 //   GET  /health                     health check
-//   anything else                    static assets: the demo page (/), telemetry view (/admin)
+//   anything else                    static assets: the demo page (/)
 
 export { Room } from "./room";
 export { Mailbox } from "./mailbox";
 export { Telemetry } from "./telemetry";
+export type { TelemetryReader } from "./telemetry";
+import { telemetry } from "./telemetry";
 import { limited } from "./limits";
 import { clientError, workerError } from "./errors";
 import type { Room } from "./room";
@@ -29,8 +34,7 @@ import type { Telemetry } from "./telemetry";
 export interface Env {
   ROOM: DurableObjectNamespace<Room>;
   MAILBOX: DurableObjectNamespace<Mailbox>;
-  TELEMETRY: DurableObjectNamespace<Telemetry>;
-  ADMIN_TOKEN?: string;
+  TELEMETRY?: DurableObjectNamespace<Telemetry>; // optional: bind it to keep telemetry
   TURN_KEY_ID?: string;
   TURN_API_TOKEN?: string;
   ICE_SERVERS?: string; // JSON array of RTCIceServer; dev/test override of the STUN list
@@ -109,54 +113,20 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
 
   if (path === "/errors" && request.method === "POST") {
+    if (!telemetry(env)) return new Response(null, { status: 204 });
     const no = await limited(env, "report", request);
     if (no) return no;
     return clientError(request, env);
-  }
-
-  if (path.startsWith("/admin/")) {
-    const denied = adminDenied(request, env, url);
-    if (denied) return denied;
-  }
-
-  if (path === "/admin/errors") {
-    const t = env.TELEMETRY.get(env.TELEMETRY.idFromName("global"));
-    const hours = Number(url.searchParams.get("hours") ?? "24");
-    return Response.json(
-      await t.errors(Date.now() - hours * 3600_000, url.searchParams.get("code") ?? undefined, Number(url.searchParams.get("recent") ?? "50")),
-    );
-  }
-
-  if (path === "/admin/telemetry") {
-    const t = env.TELEMETRY.get(env.TELEMETRY.idFromName("global"));
-    const hours = Number(url.searchParams.get("hours") ?? "24");
-    return Response.json({
-      summary: await t.summary(Date.now() - hours * 3600_000),
-      recent: await t.recent(Number(url.searchParams.get("recent") ?? "50")),
-    });
   }
 
   if (env.ASSETS) return env.ASSETS.fetch(request);
   return new Response("not found", { status: 404 });
 }
 
-// The admin routes need ADMIN_TOKEN (a secret). With no token set they are closed, and the
-// development token only works on localhost.
-function adminDenied(request: Request, env: Env, url: URL): Response | null {
-  const token = env.ADMIN_TOKEN ?? "";
-  if (!token) return new Response("admin token not set (wrangler secret put ADMIN_TOKEN)", { status: 503 });
-  const local = url.hostname === "127.0.0.1" || url.hostname === "localhost";
-  if (token === "dev-only-token" && !local) return new Response("the development admin token only works locally", { status: 403 });
-  const got = request.headers.get("authorization") ?? "";
-  const want = `Bearer ${token}`;
-  let diff = got.length ^ want.length;
-  for (let i = 0; i < Math.min(got.length, want.length); i++) diff |= got.charCodeAt(i) ^ want.charCodeAt(i);
-  return diff === 0 ? null : new Response("unauthorized", { status: 401 });
-}
-
 // A connection report from a client: which routes it tried and what happened. Only the
 // known fields are kept, with bounded sizes, so a client can't store arbitrary data here.
 async function report(request: Request, env: Env): Promise<Response> {
+  if (!telemetry(env)) return new Response(null, { status: 204 });
   const text = await request.text();
   if (text.length > 8192) return new Response("report too large", { status: 413 });
   let r: any;
@@ -188,6 +158,6 @@ async function report(request: Request, env: Env): Promise<Response> {
     country: (request as any).cf?.country,
     asn: (request as any).cf?.asn,
   };
-  await env.TELEMETRY.get(env.TELEMETRY.idFromName("global")).record("connection_report", clean);
+  await telemetry(env)?.record("connection_report", clean);
   return new Response(null, { status: 204 });
 }

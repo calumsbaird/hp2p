@@ -4,7 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --port 8787 --ip 127.0.0.1 --var ADMIN_TOKEN:dev-only-token",
+    "dev": "wrangler dev --port 8787 --ip 127.0.0.1",
+    "dev:test": "wrangler dev -c test/telemetry-on.jsonc --port 8787 --ip 127.0.0.1",
+    "reader:test": "wrangler dev -c test/reader/wrangler.jsonc --port 8790 --ip 127.0.0.1",
     "test": "node test/worker.test.mjs"
   },
   "dependencies": {

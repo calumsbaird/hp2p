@@ -63,7 +63,14 @@ Open the link (or type the code at http://127.0.0.1:8787) to pair a browser with
 
 To reconnect later with no code: `hp2p-node connect home.json` on one side, and **Reconnect** on the page (or `hp2p-node connect laptop.json`) on the other. Each side pinned the other's key at pairing.
 
-Telemetry for the operator is at `/admin` (token `dev-only-token` locally).
+`npm run dev` runs the Worker as shipped, with telemetry off. The Worker tests turn it on and read it the way a dashboard would (a few seconds):
+
+```sh
+cd worker
+npm run dev:test &     # the Worker with telemetry on, :8787
+npm run reader:test &  # test/reader: reads telemetry by script name, :8790
+npm test
+```
 
 ## Layout
 
@@ -85,7 +92,7 @@ npm install github:calumsbaird/hp2p#<commit>
 export { default, Room, Mailbox, Telemetry } from "hp2p/worker";
 ```
 
-Your `wrangler.jsonc` needs, as in `worker/wrangler.jsonc`: the `ROOM`, `MAILBOX` and `TELEMETRY` Durable Objects (SQLite), the five `RL_*` rate limiters, `"assets": { "directory": "./node_modules/hp2p/worker/public", "binding": "ASSETS" }` for the demo page, and the vars `RELAY_DAILY_MB` and `TURN_KEY_ID` (empty for STUN only). Turn on `"observability": { "enabled": true }` so Workers Logs keeps the Worker's exceptions. Secrets: `ADMIN_TOKEN` (the admin pages stay closed, answering 503, until it is set), and `TURN_API_TOKEN` if you use Cloudflare TURN. The built browser package is committed in `worker/public/pkg`; rebuild it with `scripts/build-web.sh` after changing the crate.
+Your `wrangler.jsonc` needs, as in `worker/wrangler.jsonc`: the `ROOM` and `MAILBOX` Durable Objects (SQLite, with `Telemetry` declared in the migration), the five `RL_*` rate limiters, `"assets": { "directory": "./node_modules/hp2p/worker/public", "binding": "ASSETS" }` for the demo page, and the vars `RELAY_DAILY_MB` and `TURN_KEY_ID` (empty for STUN only). Turn on `"observability": { "enabled": true }` so Workers Logs keeps the Worker's exceptions. Secret: `TURN_API_TOKEN` if you use Cloudflare TURN. The built browser package is committed in `worker/public/pkg`; rebuild it with `scripts/build-web.sh` after changing the crate.
 
 ## Post-quantum key exchange
 
@@ -98,19 +105,42 @@ What it doesn't change:
 - **WebRTC's own DTLS layer** is the browser's and stays classical, but it only wraps the QUIC packets, which are already encrypted end to end as above.
 - **Older builds** still connect. A browser library from before this change only offers classical groups, so it and a current build settle on a classical one (`secp384r1` with ring's defaults). Binaries already offered the hybrid through iroh's defaults.
 
-`hp2p status`, `hp2p-node` and the connection report show which exchange a session used (`key exchange X25519MLKEM768`), and `/admin` counts them.
+`hp2p status`, `hp2p-node` and the connection report show which exchange a session used (`key exchange X25519MLKEM768`), and telemetry counts them when it's on.
 
-## Error reports
+## Telemetry and error reports (optional)
 
-When something fails, the `hp2p` daemon and CLI, `hp2p-node`, the browser library and the demo page send a short report to the Worker they use (`POST /errors`): an error code such as `pair.join` or `session.reconnect`, the component, version, platform, the stage it failed at (pairing, relay, upgrade), a random id for that run, a short message and its last 30 log lines. The Worker removes anything that looks like an IP address, a pairing code, a key, an email address or a URL query before storing it, adds country and network (ASN), and keeps it 30 days. Contents, keys and codes are never sent. Each code is sent at most once every 10 minutes per run, and typing mistakes (an unknown peer name, a missing file) aren't sent. Turn it off with `HP2P_NO_ERROR_REPORTS=1`, `set_error_reports(false)` in the library, or `?noreports=1` on the demo page.
+The Worker keeps no telemetry and serves no admin pages out of the box. Clients still send their connection and error reports, and a Worker without telemetry accepts and drops them.
 
-The operator reads them at `/admin` (Errors by code) or as JSON:
+To keep them, bind the `Telemetry` Durable Object in your HP2P Worker's config:
 
-```sh
-curl -H "authorization: Bearer $ADMIN_TOKEN" "https://YOUR-WORKER/admin/errors?hours=24"   # &code=pair.join to filter
+```jsonc
+{ "name": "TELEMETRY", "class_name": "Telemetry" }   // in durable_objects.bindings
 ```
 
-Exceptions in the Worker itself are recorded the same way (`worker.exception`) and logged to Workers Logs.
+It then records connection reports, relay sessions, pairing outcomes, rate limit hits and error reports, metadata only, for 30 days. Nothing in the HP2P Worker reads it back. Read it from your own dashboard Worker, behind your own sign-in, by binding the same class by script name and calling it over RPC:
+
+```jsonc
+// your dashboard's wrangler.jsonc
+"durable_objects": { "bindings": [
+  { "name": "HP2P_TELEMETRY", "class_name": "Telemetry", "script_name": "<your HP2P Worker's name>" }
+] }
+```
+
+```ts
+import type { TelemetryReader } from "hp2p/worker/telemetry";
+const t = env.HP2P_TELEMETRY.get(env.HP2P_TELEMETRY.idFromName("global"));
+await t.errors(Date.now() - 24 * 3600_000, undefined, 50); // errors grouped by code, recent ones with log lines
+await t.summary(Date.now() - 24 * 3600_000);                // routes, timings, key exchange, pairing, relay, rate limits
+await t.recent(100);                                        // newest events
+```
+
+`worker/test/reader` is a minimal example. Both Workers must be on the same Cloudflare account.
+
+### Error reports
+
+When something fails, the `hp2p` daemon and CLI, `hp2p-node`, the browser library and the demo page send a short report to the Worker they use (`POST /errors`): an error code such as `pair.join` or `session.reconnect`, the component, version, platform, the stage it failed at (pairing, relay, upgrade), a random id for that run, a short message and its last 30 log lines. The Worker removes anything that looks like an IP address, a pairing code, a key, an email address or a URL query before storing it, adds country and network (ASN), and, with telemetry on, keeps it 30 days. Contents, keys and codes are never sent. Each code is sent at most once every 10 minutes per run, and typing mistakes (an unknown peer name, a missing file) aren't sent. Turn it off with `HP2P_NO_ERROR_REPORTS=1`, `set_error_reports(false)` in the library, or `?noreports=1` on the demo page.
+
+With telemetry on, `errors()` above lists them by code. Exceptions in the Worker itself are recorded the same way (`worker.exception`), and always logged to Workers Logs when `observability` is enabled.
 
 ## Limits on a public instance
 

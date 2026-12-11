@@ -1,22 +1,23 @@
 // HP2P connection manager: a template to deploy on your own Cloudflare account and domain.
-// `npm run dev` runs it locally on http://127.0.0.1:8787. Before `wrangler deploy`:
-//   wrangler secret put ADMIN_TOKEN       (the admin pages stay closed until it is set;
-//                                          `npm run dev` uses a development token locally)
-//   optionally TURN_KEY_ID here and `wrangler secret put TURN_API_TOKEN` for Cloudflare TURN
+// `npm run dev` runs it locally on http://127.0.0.1:8787. Before `wrangler deploy`, optionally
+// set TURN_KEY_ID here and `wrangler secret put TURN_API_TOKEN` for Cloudflare TURN.
+// Telemetry is off: to keep connection and error reports, add the TELEMETRY binding shown
+// below and read it from your own dashboard Worker (README, "Telemetry").
 {
   "name": "hp2p",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
-  // The demo page and telemetry view. Run ../scripts/build-web.sh first to put the wasm in public/pkg.
+  // The demo page. Run ../scripts/build-web.sh first to put the wasm in public/pkg.
   "assets": { "directory": "./public", "binding": "ASSETS" },
   "durable_objects": {
     "bindings": [
       { "name": "ROOM", "class_name": "Room" },
-      { "name": "MAILBOX", "class_name": "Mailbox" },
-      { "name": "TELEMETRY", "class_name": "Telemetry" }
+      { "name": "MAILBOX", "class_name": "Mailbox" }
+      // Optional telemetry: { "name": "TELEMETRY", "class_name": "Telemetry" }
     ]
   },
   "migrations": [
+    // Telemetry is declared even while unbound, so turning it on later needs no migration.
     { "tag": "v1", "new_sqlite_classes": ["Room", "Mailbox", "Telemetry"] }
   ],
   // Per client IP. Tight on purpose: a public instance is for demos and light use.

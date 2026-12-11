@@ -1,4 +1,5 @@
-// Telemetry: server-side record of how connections were made. Metadata only.
+// Telemetry: server-side record of how connections were made, and error reports. Metadata
+// only. Optional: it is kept only when the deployment binds the TELEMETRY Durable Object.
 //
 // Recorded: relay sessions (transport, protocol version, duration, bytes, country, ASN),
 // pairing outcomes, ICE server hand-outs, and each client's connection report (which
@@ -12,7 +13,28 @@ import type { Env } from "./index";
 
 const KEEP_DAYS = 30;
 
-export class Telemetry extends DurableObject<Env> {
+/** Name of the one Telemetry object. A reader uses idFromName(TELEMETRY_INSTANCE). */
+export const TELEMETRY_INSTANCE = "global";
+
+/** The Telemetry Durable Object, or undefined when this deployment doesn't keep telemetry. */
+export function telemetry(env: Env) {
+  return env.TELEMETRY?.get(env.TELEMETRY.idFromName(TELEMETRY_INSTANCE));
+}
+
+/**
+ * What a separate dashboard Worker can call, over Durable Object RPC, after binding this
+ * class by script name (see the README). All times are milliseconds since the epoch.
+ */
+export interface TelemetryReader {
+  /** Counts since `sinceMs`: pairing, relay, sessions (routes, timings, key exchange), rate limits, errors by code. */
+  summary(sinceMs: number): Promise<unknown>;
+  /** The newest `limit` events of every kind, newest first. */
+  recent(limit: number): Promise<unknown[]>;
+  /** Error reports since `sinceMs`, grouped by code, plus up to `limit` recent ones (optionally one code) with their log lines. */
+  errors(sinceMs: number, code: string | undefined, limit: number): Promise<unknown>;
+}
+
+export class Telemetry extends DurableObject<Env> implements TelemetryReader {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(

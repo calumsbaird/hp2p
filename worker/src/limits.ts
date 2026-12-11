@@ -6,6 +6,7 @@
 // it is not exact accounting. Missing bindings (e.g. a self-hosted runtime) mean no limit.
 
 import type { Env } from "./index";
+import { telemetry } from "./telemetry";
 
 export type LimitKind = "pair" | "mailbox" | "relay" | "report" | "ice";
 
@@ -33,7 +34,7 @@ export async function limited(env: Env, kind: LimitKind, request: Request): Prom
   if (success) return null;
   try {
     const cf = (request as any).cf ?? {};
-    await env.TELEMETRY.get(env.TELEMETRY.idFromName("global")).record("rate_limited", {
+    await telemetry(env)?.record("rate_limited", {
       kind,
       country: cf.country,
       asn: cf.asn,
