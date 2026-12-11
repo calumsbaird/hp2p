@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  DIST: https://get.csbaird.com/hp2p
+  DIST: https://hp2p-dist.csbaird.workers.dev/hp2p
 
 jobs:
   test:
