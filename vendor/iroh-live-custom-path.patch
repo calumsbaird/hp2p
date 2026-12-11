@@ -1,0 +1,48 @@
+diff -ru iroh-1.7.0/src/endpoint.rs b/src/endpoint.rs
+--- a/src/endpoint.rs	2006-07-24 01:21:28.000000000 +0000
++++ b/src/endpoint.rs	2026-12-11 19:05:38.890654000 +0000
+@@ -1702,6 +1702,20 @@
+         &self.inner.metrics
+     }
+ 
++    /// Adds transport addresses for a remote and opens paths to the new custom-transport
++    /// addresses on every live connection to it, without opening a new connection.
++    ///
++    /// Patched in for the p2p prototype: a session that started on the relay can move to a
++    /// custom transport (e.g. a WebRTC data channel) once that transport is up.
++    /// Returns `false` if the remote's actor is gone or the endpoint is closed.
++    #[cfg(feature = "unstable-custom-transports")]
++    pub async fn add_remote_addrs(&self, endpoint_addr: impl Into<EndpointAddr>) -> bool {
++        if self.is_closed() {
++            return false;
++        }
++        matches!(self.inner.resolve_remote(endpoint_addr.into()).await, Ok(Ok(_)))
++    }
++
+     /// Returns addressing information about a recently used remote endpoint.
+     ///
+     /// The returned [`RemoteInfo`] contains a list of all transport addresses for the remote
+diff -ru iroh-1.7.0/src/socket/remote_map/remote_state.rs b/src/socket/remote_map/remote_state.rs
+--- a/src/socket/remote_map/remote_state.rs	2006-07-24 01:21:28.000000000 +0000
++++ b/src/socket/remote_map/remote_state.rs	2026-12-11 19:05:48.867839000 +0000
+@@ -365,7 +365,20 @@
+                 self.handle_msg_add_connection(handle, tx);
+             }
+             RemoteStateMessage::ResolveRemote(addrs, tx) => {
++                // PATCH (p2p-prototype): a custom-transport address (for example a WebRTC
++                // data channel that came up after the session started on the relay) that
++                // is learned while connections are live gets opened on every live
++                // connection, so the path selector can move traffic onto it with no
++                // reconnect. Upstream iroh 1.7.0 only opens paths at connect time.
++                let new_custom: Vec<transports::Addr> =
++                    to_transports_addr(self.state.endpoint_id, addrs.iter().cloned())
++                        .filter(|a| matches!(a, transports::Addr::Custom(_)))
++                        .filter(|a| !self.state.paths.addrs().any(|k| k == a))
++                        .collect();
+                 self.state.handle_msg_resolve_remote(addrs, tx);
++                for addr in new_custom {
++                    self.open_path_on_all_conns(&transports::FourTuple::from_remote(addr));
++                }
+             }
+             RemoteStateMessage::RemoteInfo(tx) => {
+                 let addrs = self.state.paths.to_remote_addrs();

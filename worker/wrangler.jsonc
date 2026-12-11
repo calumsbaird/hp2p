@@ -1,0 +1,36 @@
+// HP2P connection manager: a template to deploy on your own Cloudflare account and domain.
+// `npm run dev` runs it locally on http://127.0.0.1:8787. Before `wrangler deploy`:
+//   wrangler secret put ADMIN_TOKEN       (and remove the dev value below)
+//   optionally TURN_KEY_ID here and `wrangler secret put TURN_API_TOKEN` for Cloudflare TURN
+{
+  "name": "hp2p",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // The demo page and telemetry view. Run ../scripts/build-web.sh first to put the wasm in public/pkg.
+  "assets": { "directory": "./public", "binding": "ASSETS" },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOM", "class_name": "Room" },
+      { "name": "MAILBOX", "class_name": "Mailbox" },
+      { "name": "TELEMETRY", "class_name": "Telemetry" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Room", "Mailbox", "Telemetry"] }
+  ],
+  // Per client IP. Tight on purpose: a public instance is for demos and light use.
+  "ratelimits": [
+    { "name": "RL_PAIR", "namespace_id": "4201", "simple": { "limit": 6, "period": 60 } },
+    { "name": "RL_MAILBOX", "namespace_id": "4202", "simple": { "limit": 60, "period": 60 } },
+    { "name": "RL_RELAY", "namespace_id": "4203", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RL_REPORT", "namespace_id": "4204", "simple": { "limit": 20, "period": 60 } },
+    { "name": "RL_ICE", "namespace_id": "4205", "simple": { "limit": 20, "period": 60 } }
+  ],
+  "vars": {
+    "ADMIN_TOKEN": "dev-only-token",
+    // Cloudflare Realtime TURN key id. Empty means STUN only.
+    "TURN_KEY_ID": "",
+    // Relayed bytes a room may carry per UTC day. Direct paths don't count.
+    "RELAY_DAILY_MB": "1024"
+  }
+}

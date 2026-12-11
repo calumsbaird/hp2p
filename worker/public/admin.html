@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HP2P telemetry</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.45 system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1rem; margin: 1.4rem 0 .4rem; }
+  input, select, button { font: inherit; padding: .35rem .6rem; border-radius: 6px; border: 1px solid #8886; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: .8rem; }
+  .card { border: 1px solid #8884; border-radius: 10px; padding: .7rem .9rem; }
+  table { border-collapse: collapse; width: 100%; } td, th { text-align: left; padding: .2rem .35rem; border-bottom: 1px solid #8883; font-size: 13px; }
+  pre { font: 12px/1.4 ui-monospace, monospace; background: rgba(127,127,127,.1); padding: .6rem; border-radius: 8px; overflow: auto; max-height: 28rem; }
+  .muted { color: #888; }
+</style>
+</head>
+<body>
+<h1>HP2P telemetry</h1>
+<p class="muted">Metadata only: routes, timings, byte counts, country and network (ASN). No addresses, contents, codes or keys.</p>
+<form id="f">
+  <input id="token" type="password" placeholder="admin token" autocomplete="off">
+  <select id="hours"><option value="1">last hour</option><option value="24" selected>last 24 hours</option><option value="168">last 7 days</option></select>
+  <button>Load</button> <span id="status" class="muted"></span>
+</form>
+<div id="out"></div>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+$("token").value = sessionStorage.getItem("hp2p.admin") ?? "";
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const table = (obj) =>
+  obj && Object.keys(obj).length
+    ? "<table>" + Object.entries(obj).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</td></tr>`).join("") + "</table>"
+    : '<span class="muted">none</span>';
+const card = (title, body) => `<div class="card"><b>${esc(title)}</b>${body}</div>`;
+async function load(e) {
+  e?.preventDefault();
+  sessionStorage.setItem("hp2p.admin", $("token").value);
+  $("status").textContent = "loading";
+  const r = await fetch(`/admin/telemetry?hours=${$("hours").value}&recent=100`, { headers: { authorization: `Bearer ${$("token").value}` } });
+  if (!r.ok) { $("status").textContent = `${r.status} ${await r.text()}`; return; }
+  const { summary: s, recent } = await r.json();
+  $("status").textContent = `since ${new Date(s.since).toLocaleString()}`;
+  const blocked = Object.fromEntries(Object.entries(s.sessions.blocked_routes ?? {}).map(([k, v]) => [k, v]));
+  $("out").innerHTML =
+    '<div class="grid">' +
+    card("Events", table(s.events)) +
+    card("Pairing", table(s.pairing)) +
+    card("Relay", table(s.relay)) +
+    card("Started on", table(s.sessions.started_on)) +
+    card("Settled on", table(s.sessions.selected_route)) +
+    card("Time to first byte (ms)", table(s.sessions.first_byte_ms)) +
+    card("Time to upgrade (ms)", table(s.sessions.upgrade_ms)) +
+    card("Blocked routes and why", table(blocked)) +
+    card("Rate limited", table(s.rate_limited)) +
+    "</div><h2>Recent events</h2><pre>" + esc(recent.map((x) => JSON.stringify(x)).join("\n")) + "</pre>";
+}
+$("f").onsubmit = load;
+if ($("token").value) load();
+</script>
+</body>
+</html>

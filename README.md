@@ -2,7 +2,7 @@
 
 Peer to peer connections between any two endpoints, binary or browser, by the fastest path that works.
 
-> **Status: early.** Design notes only. Code comes next.
+> **Status: early prototype.** Pairing, relay start, upgrade to a direct path, reconnect and telemetry work locally. Not yet deployed or tested in a real browser.
 
 Like [Happy Eyeballs](https://www.rfc-editor.org/rfc/rfc8305), HP2P races every route it can and keeps the winner. Unlike it, the race carries on after the session starts, so a connection that began on a relay moves to a faster path as soon as one opens.
 
@@ -16,6 +16,53 @@ Like [Happy Eyeballs](https://www.rfc-editor.org/rfc/rfc8305), HP2P races every 
 - **Pair with a short code or a link.** Devices pair once with a short code, a one-time link or a QR code, then pin each other's keys. No accounts.
 - **Built on iroh.** iroh's QUIC connections carry every session. HP2P adds the Worker relay, a WebRTC transport for browsers and HTTPS polling for strict proxies as iroh transports.
 - **Self-hostable.** Works on your own domain, with or without Cloudflare.
+
+## Try it locally
+
+Needs Rust, Node 22, `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version 0.2.130`.
+
+```sh
+scripts/build-web.sh                  # Rust -> WebAssembly into worker/public/pkg
+cd worker && npm install && npm run dev   # Worker + demo page on http://127.0.0.1:8787
+```
+
+Then, in another terminal:
+
+```sh
+cargo run --release --bin hp2p-node -- host --save home.json   # prints a code, a link and waits
+```
+
+Open the link (or type the code at http://127.0.0.1:8787) to pair a browser with it, or pair a second binary with `hp2p-node join CODE --save laptop.json`. Two browser tabs can pair with each other too. The page shows the route (relay first, then WebRTC or direct UDP), live pings, chat, and the connection report.
+
+To reconnect later with no code: `hp2p-node connect home.json` on one side, and **Reconnect** on the page (or `hp2p-node connect laptop.json`) on the other. Each side pinned the other's key at pairing.
+
+Telemetry for the operator is at `/admin` (token `dev-only-token` locally).
+
+## Layout
+
+- `crates/hp2p`: the library (sessions, pairing, WebRTC and HTTPS-polling transports for iroh, connection reports) and `hp2p-node`. The same crate compiles to WebAssembly for browsers; `src/wasm_api.rs` is the JavaScript API.
+- `worker`: the connection manager as a Cloudflare Worker template: pairing mailboxes, an iroh relay per room (WebSocket and HTTPS polling), ICE servers, rate limits, telemetry, and the demo page. Import it from your own Worker or deploy it as is; account, limits and TURN credentials come from your config and secrets.
+- `vendor/iroh`: iroh 1.7.0 with a small patch. See `vendor/README.md`.
+- `test`: Worker tests are in `worker/test`; `test/browser-in-node.mjs` runs the browser build in Node with a WebRTC polyfill.
+
+## Run your own instance
+
+Import the Worker from your own Worker rather than copying it:
+
+```sh
+npm install github:calumsbaird/hp2p#<commit>
+```
+
+```ts
+// src/index.ts
+export { default, Room, Mailbox, Telemetry } from "hp2p/worker";
+```
+
+Your `wrangler.jsonc` needs, as in `worker/wrangler.jsonc`: the `ROOM`, `MAILBOX` and `TELEMETRY` Durable Objects (SQLite), the five `RL_*` rate limiters, `"assets": { "directory": "./node_modules/hp2p/worker/public", "binding": "ASSETS" }` for the demo page, and the vars `RELAY_DAILY_MB` and `TURN_KEY_ID` (empty for STUN only). Secrets: `ADMIN_TOKEN` (telemetry), and `TURN_API_TOKEN` if you use Cloudflare TURN. The built browser package is committed in `worker/public/pkg`; rebuild it with `scripts/build-web.sh` after changing the crate.
+
+## Limits on a public instance
+
+Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 relay connections, 20 connection reports and 20 ICE requests. Each pair's room may relay 1 GB a day; direct paths don't count. All set in `worker/wrangler.jsonc`.
 
 ## Intent
 

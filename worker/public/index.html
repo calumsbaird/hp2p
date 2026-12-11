@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HP2P demo</title>
+<style>
+  :root { color-scheme: light dark; --muted: #888; --ok: #1a7f37; --warn: #b26a00; --bg2: rgba(127,127,127,.1); }
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; margin: 0 0 .2rem; } h2 { font-size: 1.05rem; margin: 1.4rem 0 .5rem; }
+  .muted { color: var(--muted); } .row { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+  button { font: inherit; padding: .45rem .9rem; border-radius: 8px; border: 1px solid #8884; background: var(--bg2); cursor: pointer; }
+  button.primary { background: #2f6feb; color: #fff; border-color: #2f6feb; }
+  input { font: inherit; padding: .45rem .6rem; border-radius: 8px; border: 1px solid #8886; min-width: 14rem; }
+  .card { border: 1px solid #8884; border-radius: 12px; padding: 1rem; margin: .8rem 0; }
+  .code { font: 600 1.6rem ui-monospace, monospace; letter-spacing: .02em; }
+  .badge { display: inline-block; padding: .1rem .55rem; border-radius: 99px; background: var(--bg2); font-weight: 600; }
+  .badge.direct { background: #1a7f3722; color: var(--ok); } .badge.relay { background: #b26a0022; color: var(--warn); }
+  #log, #chatlog { font: 12.5px/1.4 ui-monospace, monospace; background: var(--bg2); border-radius: 8px; padding: .6rem; max-height: 14rem; overflow: auto; white-space: pre-wrap; }
+  #qr svg { width: 180px; height: 180px; background: #fff; border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; } td, th { text-align: left; padding: .25rem .4rem; border-bottom: 1px solid #8883; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>HP2P demo</h1>
+<p class="muted">Connects this page to another device peer to peer. It starts through the relay at once, then moves to a direct path when the network allows. Everything is end to end encrypted.</p>
+
+<section id="start">
+  <div class="card">
+    <h2 style="margin-top:0">Pair a device</h2>
+    <div class="row">
+      <button class="primary" id="hostBtn">Show a code</button>
+      <span class="muted">or</span>
+      <input id="codeIn" placeholder="type a code, like 42-maple-otter" autocomplete="off">
+      <button id="joinBtn">Join</button>
+    </div>
+    <label class="muted"><input type="checkbox" id="noWebrtc" style="min-width:0"> stay on the relay (no WebRTC)</label>
+  </div>
+  <div class="card" id="hosting" hidden>
+    <div>Code: <span class="code" id="code"></span></div>
+    <p>On the other device, type the code here, open the link, or scan the QR code.<br>
+      <a id="link" target="_blank"></a></p>
+    <div id="qr"></div>
+    <p class="muted">Waiting for the other device. The code works once and expires in 10 minutes.</p>
+  </div>
+  <div class="card" id="savedCard" hidden>
+    <h2 style="margin-top:0">Paired devices</h2>
+    <table id="saved"></table>
+  </div>
+</section>
+
+<section id="live" hidden>
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <div>Route: <span class="badge" id="route">-</span> <span class="muted" id="rtt"></span></div>
+      <div class="muted" id="peer"></div>
+    </div>
+    <div class="row" style="margin-top:.6rem"><span>Ping:</span> <b id="ping">-</b> <span class="muted" id="pingStats"></span></div>
+  </div>
+  <h2>Chat</h2>
+  <div id="chatlog"></div>
+  <form class="row" id="chatForm" style="margin-top:.5rem"><input id="chatIn" placeholder="message" autocomplete="off" style="flex:1"><button>Send</button></form>
+  <h2>Events</h2>
+  <div id="log"></div>
+  <h2>Connection report</h2>
+  <table id="report"></table>
+  <p class="row"><button id="closeBtn">Disconnect</button></p>
+</section>
+
+<p class="muted" style="margin-top:2rem">HP2P (Happy 2P Eyeballs). Operator: <a href="/admin">telemetry</a>.</p>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,295 @@
+// End-to-end checks against a running `wrangler dev` (default http://127.0.0.1:8787).
+//   node test/worker.test.mjs [base-url]
+// Covers: iroh relay handshake (v3 and v2), datagram routing between a WebSocket client and
+// an HTTPS-polling client, bad signatures, EndpointGone, ICE hand-out, pairing mailbox,
+// connection reports and the telemetry summary. End-to-end checks with real iroh clients are
+// hp2p-node and test/browser-in-node.mjs (see the README).
+
+import { ed25519 } from "@noble/curves/ed25519";
+import { blake3 } from "@noble/hashes/blake3";
+import assert from "node:assert/strict";
+
+const BASE = process.argv[2] ?? "http://127.0.0.1:8787";
+const WS_BASE = BASE.replace(/^http/, "ws");
+const te = new TextEncoder();
+const hex = (b) => Buffer.from(b).toString("hex");
+const randHex = (n) => hex(crypto.getRandomValues(new Uint8Array(n)));
+
+function varint(n) {
+  if (n < 64) return Uint8Array.of(n);
+  return Uint8Array.of(0x40 | (n >> 8), n & 0xff);
+}
+function cat(...parts) {
+  const out = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
+function parse(buf) {
+  const b = new Uint8Array(buf);
+  const len = 1 << (b[0] >> 6);
+  let t = b[0] & 0x3f;
+  for (let i = 1; i < len; i++) t = t * 256 + b[i];
+  return { type: t, payload: b.subarray(len) };
+}
+function signChallenge(sk, challenge, relayUrl, version) {
+  const msg =
+    version === "iroh-relay-v3"
+      ? blake3(cat(challenge, te.encode(relayUrl)), { context: te.encode("iroh-relay handshake v3 challenge signature") })
+      : blake3(challenge, { context: te.encode("iroh-relay handshake v1 challenge signature") });
+  return ed25519.sign(msg, sk);
+}
+function clientAuth(sk, challenge, relayUrl, version) {
+  const pk = ed25519.getPublicKey(sk);
+  return cat(varint(1), pk, Uint8Array.of(64), signChallenge(sk, challenge, relayUrl, version));
+}
+
+class Queue {
+  items = [];
+  waiters = [];
+  push(x) {
+    const w = this.waiters.shift();
+    w ? w(x) : this.items.push(x);
+  }
+  next(ms = 5000) {
+    if (this.items.length) return Promise.resolve(this.items.shift());
+    return new Promise((res, rej) => {
+      const t = setTimeout(() => rej(new Error("timeout waiting for frame")), ms);
+      this.waiters.push((x) => {
+        clearTimeout(t);
+        res(x);
+      });
+    });
+  }
+}
+
+async function wsClient(room, { version = "iroh-relay-v3", badSig = false } = {}) {
+  const sk = ed25519.utils.randomPrivateKey();
+  const relayUrl = `${BASE}/p/${room}/`;
+  const ws = new WebSocket(`${WS_BASE}/p/${room}/relay`, [version]);
+  ws.binaryType = "arraybuffer";
+  const q = new Queue();
+  ws.onmessage = (ev) => q.push(parse(ev.data));
+  await new Promise((res, rej) => {
+    ws.onopen = res;
+    ws.onerror = rej;
+  });
+  assert.equal(ws.protocol, version, "server echoes the negotiated protocol");
+  const ch = await q.next();
+  assert.equal(ch.type, 0, "first frame is ServerChallenge");
+  const auth = clientAuth(sk, ch.payload.slice(0, 16), relayUrl, version);
+  if (badSig) auth[auth.length - 1] ^= 0xff;
+  ws.send(auth);
+  const res = await q.next();
+  return { ws, q, sk, id: ed25519.getPublicKey(sk), res };
+}
+
+async function pollClient(room) {
+  const sk = ed25519.utils.randomPrivateKey();
+  const open = await (await fetch(`${BASE}/p/${room}/poll/open`, { method: "POST" })).json();
+  const recv = async (wait = 2000) => {
+    const r = await fetch(`${BASE}/p/${room}/poll/recv?sid=${open.sid}&wait=${wait}`);
+    const b = new Uint8Array(await r.arrayBuffer());
+    const out = [];
+    const dv = new DataView(b.buffer);
+    for (let o = 0; o + 4 <= b.length; ) {
+      const len = dv.getUint32(o);
+      out.push(parse(b.slice(o + 4, o + 4 + len)));
+      o += 4 + len;
+    }
+    return out;
+  };
+  const send = (...frames) => {
+    const body = cat(
+      ...frames.flatMap((f) => {
+        const h = new Uint8Array(4);
+        new DataView(h.buffer).setUint32(0, f.length);
+        return [h, f];
+      }),
+    );
+    return fetch(`${BASE}/p/${room}/poll/send?sid=${open.sid}`, { method: "POST", body });
+  };
+  const [ch] = await recv();
+  assert.equal(ch.type, 0);
+  await send(clientAuth(sk, ch.payload.slice(0, 16), open.relayUrl, open.version));
+  const after = await recv();
+  return { sk, id: ed25519.getPublicKey(sk), recv, send, after, open };
+}
+
+const datagram = (dst, bytes) => cat(varint(4), dst, Uint8Array.of(0), bytes);
+
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
+
+test("WebSocket client authenticates (v3, bound to relay URL)", async () => {
+  const room = randHex(16);
+  const a = await wsClient(room);
+  assert.equal(a.res.type, 2, "ServerConfirmsAuth");
+  assert.equal((await a.q.next()).type, 13, "then Status(Healthy)");
+  a.ws.close();
+});
+
+test("v2 client authenticates (challenge not bound to URL)", async () => {
+  const a = await wsClient(randHex(16), { version: "iroh-relay-v2" });
+  assert.equal(a.res.type, 2);
+  a.ws.close();
+});
+
+test("bad signature is denied", async () => {
+  const a = await wsClient(randHex(16), { badSig: true });
+  assert.equal(a.res.type, 3, "ServerDeniesAuth");
+  const len = a.res.payload[0];
+  assert.match(new TextDecoder().decode(a.res.payload.subarray(1, 1 + len)), /signature/);
+  a.ws.close();
+});
+
+test("datagrams route WebSocket <-> HTTPS polling, then EndpointGone", async () => {
+  const room = randHex(16);
+  const a = await wsClient(room);
+  await a.q.next(); // status
+  const p = await pollClient(room);
+  assert.deepEqual(
+    p.after.map((f) => f.type),
+    [2, 13],
+    "polling client gets ServerConfirmsAuth + Status",
+  );
+  // ws -> poll
+  a.ws.send(datagram(p.id, te.encode("hello poller")));
+  const got = await p.recv();
+  assert.equal(got[0].type, 6, "RelayToClientDatagram");
+  assert.deepEqual(got[0].payload.slice(0, 32), a.id, "carries the sender's endpoint id");
+  assert.equal(new TextDecoder().decode(got[0].payload.slice(33)), "hello poller");
+  // poll -> ws, with a long-poll waiting on the other side first
+  const longPoll = p.recv(5000);
+  await p.send(datagram(a.id, te.encode("hello websocket")));
+  const f = await a.q.next();
+  assert.equal(f.type, 6);
+  assert.deepEqual(f.payload.slice(0, 32), p.id);
+  assert.equal(new TextDecoder().decode(f.payload.slice(33)), "hello websocket");
+  // ws -> poll while a recv is held open
+  a.ws.send(datagram(p.id, te.encode("pushed")));
+  const pushed = await longPoll;
+  assert.equal(new TextDecoder().decode(pushed[0].payload.slice(33)), "pushed");
+  // Ping/pong over polling
+  await p.send(cat(varint(9), Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8)));
+  const pong = await p.recv();
+  assert.equal(pong[0].type, 10);
+  // Disconnect -> EndpointGone to the other side
+  a.ws.close();
+  const gone = await p.recv(5000);
+  assert.equal(gone[0]?.type, 8, "EndpointGone");
+  assert.deepEqual(gone[0].payload.slice(0, 32), a.id);
+});
+
+test("room admits at most 8 endpoints", async () => {
+  const room = randHex(16);
+  const clients = [];
+  for (let i = 0; i < 8; i++) {
+    const c = await wsClient(room);
+    assert.equal(c.res.type, 2);
+    clients.push(c);
+  }
+  const ninth = await wsClient(room);
+  assert.equal(ninth.res.type, 3, "ninth endpoint denied");
+  for (const c of [...clients, ninth]) c.ws.close();
+});
+
+test("ICE servers only for room members with a fresh signature", async () => {
+  const room = randHex(16);
+  const a = await wsClient(room);
+  const ts = Math.floor(Date.now() / 1000);
+  const sig = ed25519.sign(te.encode(`hp2p-ice:${BASE}/p/${room}/:${ts}`), a.sk);
+  const ok = await fetch(`${BASE}/p/${room}/ice?id=${hex(a.id)}&ts=${ts}&sig=${hex(sig)}`);
+  assert.equal(ok.status, 200);
+  const j = await ok.json();
+  assert.ok(j.iceServers[0].urls[0].startsWith("stun:"));
+  const stranger = ed25519.utils.randomPrivateKey();
+  const bad = await fetch(
+    `${BASE}/p/${room}/ice?id=${hex(ed25519.getPublicKey(stranger))}&ts=${ts}&sig=${hex(sig)}`,
+  );
+  assert.equal(bad.status, 403);
+  a.ws.close();
+});
+
+test("pairing mailbox passes messages and records the outcome", async () => {
+  const { nameplate } = await (await fetch(`${BASE}/pair/allocate`, { method: "POST" })).json();
+  assert.match(nameplate, /^\d+$/);
+  const join = async () => {
+    const ws = new WebSocket(`${WS_BASE}/pair/${nameplate}`);
+    const q = new Queue();
+    ws.onmessage = (ev) => q.push(JSON.parse(ev.data));
+    await new Promise((res, rej) => {
+      ws.onopen = res;
+      ws.onerror = rej;
+    });
+    return { ws, q };
+  };
+  const a = await join();
+  assert.equal((await a.q.next()).side, 0);
+  a.ws.send(JSON.stringify({ type: "msg", phase: "pake", body: "aa" })); // held until B arrives
+  const b = await join();
+  assert.equal((await b.q.next()).side, 1);
+  assert.deepEqual(await b.q.next(), { type: "msg", phase: "pake", body: "aa" });
+  assert.equal((await a.q.next()).type, "peer_joined");
+  b.ws.send(JSON.stringify({ type: "msg", phase: "pake", body: "bb" }));
+  assert.deepEqual(await a.q.next(), { type: "msg", phase: "pake", body: "bb" });
+  a.ws.send(JSON.stringify({ type: "outcome", result: "ok" }));
+  b.ws.send(JSON.stringify({ type: "outcome", result: "ok" }));
+  await new Promise((r) => setTimeout(r, 300));
+  const third = new WebSocket(`${WS_BASE}/pair/${nameplate}`);
+  const opened = await new Promise((res) => {
+    third.onopen = () => res(true);
+    third.onerror = () => res(false);
+  });
+  assert.equal(opened, false, "a used code can't be joined again");
+});
+
+test("connection report is sanitised and summarised", async () => {
+  const room = randHex(16);
+  const r = await fetch(`${BASE}/p/${room}/report`, {
+    method: "POST",
+    body: JSON.stringify({
+      pairing: "b2w",
+      side: "browser",
+      started_on: "relay-ws",
+      selected: "webrtc-srflx",
+      first_byte_ms: 180,
+      upgrade_ms: 900,
+      secret: "should be dropped",
+      routes: [
+        { route: "relay-ws", state: "ok", rtt_ms: 40 },
+        { route: "webrtc-host", state: "blocked", reason: "no shared LAN" },
+        { route: "webrtc-srflx", state: "selected", rtt_ms: 18 },
+        { route: "turn-udp", state: "skipped" },
+      ],
+    }),
+  });
+  assert.equal(r.status, 204);
+  const t = await (
+    await fetch(`${BASE}/admin/telemetry?recent=200`, { headers: { authorization: "Bearer dev-only-token" } })
+  ).json();
+  assert.ok(t.summary.sessions.selected_route["webrtc-srflx"] >= 1);
+  assert.ok(t.summary.sessions.blocked_routes["webrtc-host"]["no shared LAN"] >= 1);
+  assert.ok(t.summary.relay.sessions >= 1, "relay sessions recorded on disconnect");
+  assert.ok(t.summary.pairing.paired >= 1);
+  const rep = t.recent.find((e) => e.kind === "connection_report");
+  assert.equal(rep.secret, undefined, "unknown fields are dropped");
+  const unauth = await fetch(`${BASE}/admin/telemetry`);
+  assert.equal(unauth.status, 401);
+});
+
+let failed = 0;
+for (const t of tests) {
+  try {
+    await t.fn();
+    console.log(`ok   ${t.name}`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${t.name}\n     ${e?.stack ?? e}`);
+  }
+}
+console.log(failed ? `${failed} failed` : `all ${tests.length} passed`);
+process.exit(failed ? 1 : 0);

@@ -24,6 +24,12 @@ Connect any two endpoints, binary or browser, by the fastest path that works, en
 - **Built on iroh**, adding the Worker relay, WebRTC and HTTPS polling as iroh transports.
 - **Pair with a short code or one-time link**, then pin keys. No accounts.
 
+## Project split
+
+- **HP2P is a standalone service** with its own Worker and tight rate limits, usable alone and for demos.
+- **It ships libraries, not a shared instance.** A Rust crate, the same crate compiled to WebAssembly for browsers, and a Worker template. Other projects, such as a remote browser, import them and deploy their own Worker.
+- **Rust first.** Browser code is the Rust crate compiled to WebAssembly, with only a thin JavaScript layer.
+
 ## Open questions
 
 - How long an invite lasts, and whether a new device needs approval on an existing one.
