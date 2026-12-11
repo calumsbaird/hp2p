@@ -191,6 +191,26 @@ async function report(request: Request, env: Env): Promise<Response> {
             remote: Array.isArray(r.ice.remote) ? r.ice.remote.slice(0, 12).map((x: unknown) => str(x, 24)) : [],
           }
         : undefined,
+    // ICE candidate pairs (kinds only, no addresses) with the connectivity checks each way,
+    // and a one-line verdict on which way direct checks are lost.
+    pairs: Array.isArray(r.pairs)
+      ? r.pairs.slice(0, 16).map((x: any) => ({
+          local: str(x?.local, 24),
+          remote: str(x?.remote, 24),
+          state: word(x?.state, 16),
+          nominated: x?.nominated === true,
+          sent: num(x?.sent),
+          answered: num(x?.answered),
+          received: num(x?.received),
+          replied: num(x?.replied),
+          rtt_ms: num(x?.rtt_ms),
+        }))
+      : [],
+    direct_verdict: typeof r.direct_verdict === "string" ? scrub(r.direct_verdict, 120) : undefined,
+    direct_notes: Array.isArray(r.direct_notes)
+      ? r.direct_notes.slice(0, 4).filter((x: unknown) => typeof x === "string").map((x: string) => scrub(x, 140))
+      : [],
+    direct_probes: num(r.direct_probes),
     // The device the report came from, from its User-Agent: OS, browser and phone or desktop.
     device: device(request.headers.get("user-agent") ?? "", str(r.side, 8)),
     country: (request as any).cf?.country,
@@ -211,6 +231,13 @@ async function report(request: Request, env: Env): Promise<Response> {
         routes: clean.routes.map((x: any) => `${x.route}:${x.state}${x.reason ? ` (${x.reason})` : ""}`),
         steps: clean.history.map((x: any) => `${x.state}@${x.at_ms}`),
         ice: clean.ice,
+        direct: clean.direct_verdict,
+        direct_notes: clean.direct_notes,
+        direct_probes: clean.direct_probes,
+        pairs: clean.pairs.map(
+          (x: any) =>
+            `${x.local}>${x.remote} ${x.state}${x.nominated ? "*" : ""} sent ${x.sent ?? 0}/answered ${x.answered ?? 0} received ${x.received ?? 0}/replied ${x.replied ?? 0}`,
+        ),
       },
     }),
   );

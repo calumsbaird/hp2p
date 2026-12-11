@@ -11,11 +11,26 @@ use serde::{Deserialize, Serialize};
 /// First byte of a stream: what it is for.
 pub const STREAM_SIGNAL: u8 = 1;
 pub const STREAM_APP: u8 = 2;
+/// One message each way after connecting: what the device is (see `device`). Older
+/// builds ignore stream tags they don't know.
+pub const STREAM_HELLO: u8 = 3;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hello {
+    /// e.g. "Safari 26 on iPhone" or "hp2p app on Linux".
+    pub device: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SignalMsg {
-    Offer { sdp: String },
+    /// `direct_only`: a retry while TURN carries the session, to see if a direct pair
+    /// works now. The answering side leaves TURN out too. Older builds ignore the flag.
+    Offer {
+        sdp: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        direct_only: bool,
+    },
     Answer { sdp: String },
     /// The other side couldn't set up WebRTC at all; carries a short reason.
     Unavailable { reason: String },
@@ -67,6 +82,29 @@ pub fn candidate_types(sdp: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Public IPs from the server-reflexive candidates in an SDP. Used only to tell whether
+/// both ends sit behind the same public address; never reported.
+pub fn srflx_ips(sdp: &str) -> Vec<String> {
+    let mut out = vec![];
+    for line in sdp.lines() {
+        let Some(c) = line.trim().strip_prefix("a=candidate:") else { continue };
+        let f: Vec<&str> = c.split_whitespace().collect();
+        if f.len() >= 8 && f[6] == "typ" && f[7] == "srflx" && !out.iter().any(|x| x == f[4]) {
+            out.push(f[4].to_string());
+        }
+    }
+    out
+}
+
+/// Whether the two SDPs share a reflexive (public) IP; None if either has none.
+pub fn same_public_ip(a: &str, b: &str) -> Option<bool> {
+    let (x, y) = (srflx_ips(a), srflx_ips(b));
+    if x.is_empty() || y.is_empty() {
+        return None;
+    }
+    Some(x.iter().any(|i| y.contains(i)))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -76,5 +114,12 @@ mod tests {
         assert_eq!(c, vec![("host".into(), "udp".into()), ("srflx".into(), "udp".into())]);
         let m = super::candidate_types("a=candidate:3 1 udp 2113937151 3f1c0b2e-1d.local 5000 typ host\r\n");
         assert_eq!(m, vec![("host-mdns".into(), "udp".into())]);
+        let other = "a=candidate:9 1 udp 1 1.2.3.4 7000 typ srflx raddr 0.0.0.0 rport 0\r\n";
+        assert_eq!(super::same_public_ip(sdp, other), Some(true));
+        assert_eq!(super::same_public_ip(sdp, "a=candidate:9 1 udp 1 5.6.7.8 7000 typ srflx\r\n"), Some(false));
+        assert_eq!(super::same_public_ip(sdp, ""), None);
+        // Older builds' offers carry no flag.
+        let m: super::SignalMsg = serde_json::from_str(r#"{"type":"offer","sdp":"x"}"#).unwrap();
+        assert!(matches!(m, super::SignalMsg::Offer { direct_only: false, .. }));
     }
 }

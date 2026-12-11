@@ -26,8 +26,8 @@ use crate::{
     pairing::{self, AnyMailbox, Code, Paired, PollMailbox},
     poll::{POLL_TRANSPORT_ID, PollRelay, poll_transport_addr},
     platform::{self, RtcPeer},
-    report::{ConnState, ConnectionReport, IceSummary, RouteState},
-    signal::{self, STREAM_APP, STREAM_SIGNAL, SignalMsg},
+    report::{ConnState, ConnectionReport, IceSummary, PairStat, RouteState},
+    signal::{self, STREAM_APP, STREAM_HELLO, STREAM_SIGNAL, SignalMsg},
     transport::{DataChannelTransport, WEBRTC_TRANSPORT_ID, webrtc_transport_addr},
 };
 
@@ -175,6 +175,19 @@ pub struct PairRecord {
     pub role: String,
     /// Unix seconds when the pair was made.
     pub paired_at: u64,
+    /// What the other device said it is, e.g. "Safari 26 on iPhone" or "hp2p app on Linux".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_device: Option<String>,
+    /// Unix seconds when this session to it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connected_at: Option<u64>,
+    /// Route the last session was on when this record was taken: "webrtc",
+    /// "iroh-direct-udp", "relay-websocket"...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_route: Option<String>,
+    /// Its connection state then ("direct", "turn", "relay-only"...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_state: Option<String>,
 }
 
 impl PairRecord {
@@ -203,7 +216,7 @@ pub async fn reconnect(mut opts: Options, record: &PairRecord) -> Result<Session
     }
     let local = crate::errors::Stage("local");
     let sk = record.secret().context(local)?;
-    let mut s = Session::establish(opts, sk, record.paired().context(local)?)
+    let mut s = Session::establish_with(opts, sk, record.paired().context(local)?, Some(record))
         .await
         .context(crate::errors::Stage("relay"))?;
     s.saved = true;
@@ -220,6 +233,8 @@ pub struct Session {
     /// True when this session came from a saved pairing rather than a code.
     pub saved: bool,
     record: PairRecord,
+    /// What the peer said it is, once its hello arrives.
+    peer_device: Arc<Mutex<Option<String>>>,
     report: Arc<Mutex<ConnectionReport>>,
     app_streams: tokio::sync::Mutex<mpsc::Receiver<(SendStream, RecvStream)>>,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
@@ -238,6 +253,7 @@ struct Ctx {
     report: Arc<Mutex<ConnectionReport>>,
     events: mpsc::UnboundedSender<String>,
     started: Instant,
+    peer_device: Arc<Mutex<Option<String>>>,
     /// Wakes the WebRTC driver to try again now (direct path lost, network changed).
     retry: Arc<Notify>,
     /// The state changed after the first report went out: send another.
@@ -257,12 +273,12 @@ impl Ctx {
         let why = why.into();
         let (from, moved) = {
             let mut r = self.report.lock().unwrap();
-            let from = r.state;
+            let from = if r.history.is_empty() { "start" } else { r.state.as_str() };
             (from, r.transition(to, why.clone()))
         };
         if moved {
             let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
-            self.event(format!("state: {} -> {}{why}", from.as_str(), to.as_str()));
+            self.event(format!("state: {from} -> {}{why}", to.as_str()));
             self.changed.notify_one();
         }
     }
@@ -277,7 +293,10 @@ impl Ctx {
 const WEBRTC_BACKOFF: [u64; 3] = [5, 15, 45];
 /// Connection reports a session sends at most: the first once things settle, then one
 /// per state change (no more than one every few seconds).
-const MAX_REPORTS: u32 = 6;
+const MAX_REPORTS: u32 = 8;
+/// While TURN carries the session, try a direct-only WebRTC connection again this many
+/// seconds after TURN took over (and whenever the network changes or the page comes back).
+const DIRECT_PROBES: [u64; 3] = [20, 60, 180];
 
 /// The room's relay, without QUIC address discovery: the Worker speaks the relay protocol
 /// over HTTPS only, and a QAD probe would just time out and hold up the first connection.
@@ -310,7 +329,13 @@ fn route_of(addr: &TransportAddr) -> String {
 
 impl Session {
     async fn establish(opts: Options, sk: SecretKey, paired: Paired) -> Result<Session> {
+        Self::establish_with(opts, sk, paired, None).await
+    }
+
+    /// `prev`: the saved pairing being reconnected, so its history carries over.
+    async fn establish_with(opts: Options, sk: SecretKey, paired: Paired, prev: Option<&PairRecord>) -> Result<Session> {
         let room_url: RelayUrl = format!("{}/p/{}/", opts.base(), paired.room).parse()?;
+        let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let record = PairRecord {
             worker: opts.base(),
             room: paired.room.clone(),
@@ -318,10 +343,11 @@ impl Session {
             peer: paired.peer.to_string(),
             peer_is_browser: paired.peer_is_browser,
             role: paired.role.to_string(),
-            paired_at: web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            paired_at: prev.map(|p| p.paired_at).filter(|t| *t > 0).unwrap_or(now),
+            peer_device: prev.and_then(|p| p.peer_device.clone()),
+            last_connected_at: Some(now),
+            last_route: None,
+            last_state: None,
         };
         let me = sk.public();
         let transport = DataChannelTransport::new(me);
@@ -442,6 +468,7 @@ impl Session {
             started,
             retry: Arc::new(Notify::new()),
             changed: Arc::new(Notify::new()),
+            peer_device: Arc::new(Mutex::new(None)),
         };
         ctx.transition(
             ConnState::Relay,
@@ -472,6 +499,31 @@ impl Session {
                                 }
                             });
                         }
+                        STREAM_HELLO => {
+                            let ctx = ctx.clone();
+                            platform::spawn(async move {
+                                let mut len = [0u8; 4];
+                                if recv.read_exact(&mut len).await.is_err() {
+                                    return;
+                                }
+                                let n = u32::from_be_bytes(len) as usize;
+                                if n > 1024 {
+                                    return;
+                                }
+                                let mut buf = vec![0u8; n];
+                                if recv.read_exact(&mut buf).await.is_err() {
+                                    return;
+                                }
+                                if let Ok(h) = serde_json::from_slice::<signal::Hello>(&buf) {
+                                    let d = crate::device::clean(&h.device);
+                                    if !d.is_empty() {
+                                        ctx.event(format!("the other device is {d}"));
+                                        *ctx.peer_device.lock().unwrap() = Some(d);
+                                    }
+                                }
+                                drop(send);
+                            });
+                        }
                         STREAM_APP => {
                             if app_tx.send((send, recv)).await.is_err() {
                                 break;
@@ -479,6 +531,24 @@ impl Session {
                         }
                         _ => {}
                     }
+                }
+            });
+        }
+        // Say what this device is, so the other side's saved pairing can show it.
+        {
+            let ctx = ctx.clone();
+            platform::spawn(async move {
+                let hello = async {
+                    let (mut send, _recv) = ctx.conn.open_bi().await?;
+                    let body = serde_json::to_vec(&signal::Hello { device: platform::device_description() })?;
+                    send.write_all(&[STREAM_HELLO]).await?;
+                    send.write_all(&(body.len() as u32).to_be_bytes()).await?;
+                    send.write_all(&body).await?;
+                    let _ = send.finish();
+                    anyhow::Ok(())
+                };
+                if let Err(e) = hello.await {
+                    tracing::debug!("hello: {e:#}");
                 }
             });
         }
@@ -508,6 +578,7 @@ impl Session {
             role: paired.role,
             saved: false,
             record,
+            peer_device: ctx.peer_device.clone(),
             report: ctx.report.clone(),
             app_streams: tokio::sync::Mutex::new(app_rx),
             events: tokio::sync::Mutex::new(ev_rx),
@@ -517,7 +588,16 @@ impl Session {
 
     /// The pairing to save, so the two devices can reconnect later without a code.
     pub fn pair_record(&self) -> PairRecord {
-        self.record.clone()
+        let mut r = self.record.clone();
+        if let Some(d) = self.peer_device.lock().unwrap().clone() {
+            r.peer_device = Some(d);
+        }
+        // Where the session is now; the page saves this as it changes, so a saved pairing
+        // shows how the last session ended up.
+        let rep = self.report.lock().unwrap();
+        r.last_route = Some(if rep.selected == "none" { rep.started_on.clone() } else { rep.selected.clone() });
+        r.last_state = Some(rep.state.as_str().to_string());
+        r
     }
 
     /// Open an application stream to the peer.
@@ -699,11 +779,14 @@ async fn webrtc_driver(ctx: Ctx) {
             n
         };
         ctx.transition(ConnState::Upgrading, format!("WebRTC attempt {attempt}"));
-        match offer_webrtc(&ctx).await {
+        match offer_webrtc(&ctx, false).await {
             Ok(Offered::Open) => {
                 failures = 0;
+                let opened = Instant::now();
+                let mut probes = 0usize;
                 // Running. watch_paths nudges us if the path is lost; a nudge while the
-                // direct path still carries the session is ignored.
+                // direct path still carries the session is ignored. While TURN carries it,
+                // a nudge or the schedule tries a direct-only connection again.
                 loop {
                     let wait = std::pin::pin!(platform::sleep(Duration::from_secs(10)));
                     let nudge = std::pin::pin!(ctx.retry.notified());
@@ -711,8 +794,17 @@ async fn webrtc_driver(ctx: Ctx) {
                     if ctx.closed() {
                         return;
                     }
-                    match ctx.report.lock().unwrap().state {
-                        ConnState::Direct | ConnState::Turn => continue,
+                    let state = ctx.report.lock().unwrap().state;
+                    match state {
+                        ConnState::Turn => {
+                            let due = DIRECT_PROBES.get(probes).is_some_and(|s| opened.elapsed() >= Duration::from_secs(*s));
+                            if nudged || due {
+                                probes += 1;
+                                direct_probe(&ctx).await;
+                            }
+                            continue;
+                        }
+                        ConnState::Direct => continue,
                         ConnState::Upgrading if !nudged => {}
                         _ if nudged => break,
                         _ => continue,
@@ -778,6 +870,80 @@ async fn ice_or_default(ctx: &Ctx) -> (Vec<IceServer>, String) {
     }
 }
 
+/// The ICE servers for a direct-only try: STUN, no TURN.
+fn direct_ice(ice: &[IceServer]) -> Vec<IceServer> {
+    ice.iter()
+        .filter_map(|s| {
+            let urls: Vec<String> = s.urls.iter().filter(|u| u.starts_with("stun:")).cloned().collect();
+            (!urls.is_empty()).then(|| IceServer { urls, username: None, credential: None })
+        })
+        .collect()
+}
+
+/// While TURN carries the session: try once more for a direct pair, with TURN left out on
+/// both sides. If it opens, the new channel takes over the session from the TURN one.
+async fn direct_probe(ctx: &Ctx) -> bool {
+    let n = {
+        let mut r = ctx.report.lock().unwrap();
+        r.direct_probes += 1;
+        r.direct_probes
+    };
+    ctx.event(format!("trying for a direct pair again while TURN carries the session (retry {n})"));
+    match offer_webrtc(ctx, true).await {
+        Ok(Offered::Open) => true,
+        Ok(Offered::Failed(why)) | Ok(Offered::PeerCant(why)) => {
+            ctx.event(format!("direct retry {n}: {why}; staying on TURN"));
+            false
+        }
+        Err(e) => {
+            ctx.event(format!("direct retry {n}: {e:#}; staying on TURN"));
+            false
+        }
+    }
+}
+
+/// Candidate kinds in an SDP, e.g. "host-mdns/udp", deduplicated.
+fn kinds(sdp: &str) -> Vec<String> {
+    let mut k: Vec<String> = signal::candidate_types(sdp).iter().map(|(t, p)| format!("{t}/{p}")).collect();
+    k.sort();
+    k.dedup();
+    k
+}
+
+/// Put the candidate-pair table and the direct verdict in the report.
+fn note_pairs(ctx: &Ctx, pairs: Vec<PairStat>, local_sdp: &str, remote_sdp: &str) {
+    if pairs.is_empty() {
+        return;
+    }
+    let (verdict, notes) =
+        crate::report::diagnose_direct(&pairs, &kinds(remote_sdp), signal::same_public_ip(local_sdp, remote_sdp));
+    let changed = {
+        let mut r = ctx.report.lock().unwrap();
+        let changed = r.direct_verdict.as_deref() != Some(verdict.as_str()) || r.direct_notes != notes;
+        r.pairs = pairs;
+        r.direct_verdict = Some(verdict.clone());
+        r.direct_notes = notes.clone();
+        changed
+    };
+    if changed {
+        let notes = notes.iter().map(|n| format!("; {n}")).collect::<String>();
+        ctx.event(format!("direct: {verdict}{notes}"));
+        ctx.changed.notify_one();
+    }
+}
+
+/// Keep a peer connection whose channel is open alive, and after a few seconds take its
+/// candidate pairs again: checks still under way at open time have settled by then.
+fn keep_open(ctx: &Ctx, pc: RtcPeer, local_sdp: String, remote_sdp: String) {
+    let ctx = ctx.clone();
+    platform::spawn(async move {
+        platform::sleep(Duration::from_secs(5)).await;
+        let pairs = pc.pair_stats().await;
+        note_pairs(&ctx, pairs, &local_sdp, &remote_sdp);
+        std::mem::forget(pc);
+    });
+}
+
 enum Offered {
     /// The data channel is open and iroh has the path.
     Open,
@@ -787,8 +953,11 @@ enum Offered {
     PeerCant(String),
 }
 
-async fn offer_webrtc(ctx: &Ctx) -> Result<Offered> {
-    let (ice, turn) = ice_or_default(ctx).await;
+async fn offer_webrtc(ctx: &Ctx, direct_only: bool) -> Result<Offered> {
+    let (mut ice, turn) = ice_or_default(ctx).await;
+    if direct_only {
+        ice = direct_ice(&ice);
+    }
     let mut pc = RtcPeer::new(&ice).await?;
     let offer = match pc.offer().await {
         Ok(o) => o,
@@ -800,14 +969,16 @@ async fn offer_webrtc(ctx: &Ctx) -> Result<Offered> {
     let exchange = async {
         let (mut send, mut recv) = ctx.conn.open_bi().await?;
         send.write_all(&[STREAM_SIGNAL]).await?;
-        send.write_all(&signal::encode(&SignalMsg::Offer { sdp: offer.clone() })).await?;
+        send.write_all(&signal::encode(&SignalMsg::Offer { sdp: offer.clone(), direct_only })).await?;
         signal::read(&mut recv).await
     };
     let answer = match exchange.await {
         Ok(SignalMsg::Answer { sdp }) => sdp,
         Ok(SignalMsg::Unavailable { reason }) => {
             pc.close();
-            note_webrtc(ctx, &ice, &turn, &offer, "", Err(anyhow!("peer: {reason}")), None);
+            if !direct_only {
+                note_webrtc(ctx, &ice, &turn, &offer, "", Err(anyhow!("peer: {reason}")), None, false);
+            }
             return Ok(Offered::PeerCant(reason));
         }
         Ok(_) => {
@@ -826,10 +997,14 @@ async fn offer_webrtc(ctx: &Ctx) -> Result<Offered> {
     let res = pc.run_channel(ctx.transport.clone(), ctx.peer, ctx.opts.webrtc_timeout).await;
     let pair = if res.is_ok() { pc.selected_pair().await } else { None };
     let failed = res.as_ref().err().map(|e| format!("{e:#}"));
-    note_webrtc(ctx, &ice, &turn, &offer, &answer, res, pair);
+    note_webrtc(ctx, &ice, &turn, &offer, &answer, res, pair, direct_only);
+    note_pairs(ctx, pc.pair_stats().await, &offer, &answer);
     if let Some(why) = failed {
         pc.close();
         return Ok(Offered::Failed(why));
+    }
+    if direct_only {
+        ctx.transition(ConnState::Direct, "a direct pair worked on a retry; TURN let go".to_string());
     }
     // Tell iroh about the new path; QUIC multipath validates and moves over to it.
     let added = ctx
@@ -837,13 +1012,13 @@ async fn offer_webrtc(ctx: &Ctx) -> Result<Offered> {
         .add_remote_addrs(EndpointAddr::from_parts(ctx.peer, [webrtc_transport_addr(ctx.peer)]))
         .await;
     ctx.event(format!("webrtc data channel open; path added: {added}"));
-    std::mem::forget(pc); // keep the peer connection alive while its channel is open
+    keep_open(ctx, pc, offer, answer);
     Ok(Offered::Open)
 }
 
 async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
-    let offer = match signal::read(&mut recv).await? {
-        SignalMsg::Offer { sdp } => sdp,
+    let (offer, direct_only) = match signal::read(&mut recv).await? {
+        SignalMsg::Offer { sdp, direct_only } => (sdp, direct_only),
         SignalMsg::Retry => {
             // The other side asks us (the joiner) to try WebRTC again.
             if ctx.report.lock().unwrap().role == "join" {
@@ -858,20 +1033,39 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
         send.write_all(&signal::encode(&SignalMsg::Unavailable { reason: "disabled".into() })).await?;
         return Ok(());
     }
-    let attempt = {
-        let mut r = ctx.report.lock().unwrap();
-        r.webrtc_attempts += 1;
-        let n = r.webrtc_attempts;
-        r.set("webrtc", RouteState::Pending, Some(format!("attempt {n}")), None);
-        n
+    // A direct-only retry while TURN carries the session leaves the state alone unless
+    // it works.
+    let fail_state = |why: String| {
+        if !direct_only {
+            ctx.transition(ConnState::RelayOnly, why);
+        }
     };
-    ctx.transition(ConnState::Upgrading, format!("WebRTC attempt {attempt}"));
-    let (ice, turn) = ice_or_default(ctx).await;
+    if direct_only {
+        let n = {
+            let mut r = ctx.report.lock().unwrap();
+            r.direct_probes += 1;
+            r.direct_probes
+        };
+        ctx.event(format!("the other device is trying for a direct pair again (retry {n})"));
+    } else {
+        let attempt = {
+            let mut r = ctx.report.lock().unwrap();
+            r.webrtc_attempts += 1;
+            let n = r.webrtc_attempts;
+            r.set("webrtc", RouteState::Pending, Some(format!("attempt {n}")), None);
+            n
+        };
+        ctx.transition(ConnState::Upgrading, format!("WebRTC attempt {attempt}"));
+    }
+    let (mut ice, turn) = ice_or_default(ctx).await;
+    if direct_only {
+        ice = direct_ice(&ice);
+    }
     let mut pc = match RtcPeer::new(&ice).await {
         Ok(pc) => pc,
         Err(e) => {
             send.write_all(&signal::encode(&SignalMsg::Unavailable { reason: format!("{e}") })).await?;
-            ctx.transition(ConnState::RelayOnly, format!("{e:#}"));
+            fail_state(format!("{e:#}"));
             return Err(e);
         }
     };
@@ -879,7 +1073,7 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
         Ok(a) => a,
         Err(e) => {
             pc.close();
-            ctx.transition(ConnState::RelayOnly, format!("{e:#}"));
+            fail_state(format!("{e:#}"));
             return Err(e);
         }
     };
@@ -891,13 +1085,19 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
     if failed.is_none() {
         ctx.event("webrtc data channel open");
     }
-    note_webrtc(ctx, &ice, &turn, &answer, &offer, res, pair);
+    note_webrtc(ctx, &ice, &turn, &answer, &offer, res, pair, direct_only);
+    note_pairs(ctx, pc.pair_stats().await, &answer, &offer);
     match failed {
         Some(why) => {
             pc.close();
-            ctx.transition(ConnState::RelayOnly, why);
+            fail_state(why);
         }
-        None => std::mem::forget(pc),
+        None => {
+            if direct_only {
+                ctx.transition(ConnState::Direct, "a direct pair worked on a retry; TURN let go".to_string());
+            }
+            keep_open(ctx, pc, answer, offer);
+        }
     }
     Ok(())
 }
@@ -911,8 +1111,25 @@ fn note_webrtc(
     remote_sdp: &str,
     res: Result<()>,
     pair: Option<(String, String)>,
+    probe: bool,
 ) {
     let local = signal::candidate_types(local_sdp);
+    if probe {
+        // A direct-only retry: only the direct row changes.
+        let mut r = ctx.report.lock().unwrap();
+        let n = r.direct_probes;
+        match res {
+            Ok(()) => {
+                let detail = pair.map(|(l, rt)| format!("local {l}, remote {rt} candidate, on retry {n}"));
+                r.set("webrtc-direct", RouteState::Ok, detail.clone().or(Some(format!("worked on retry {n}"))), None);
+                r.set("webrtc", RouteState::Ok, detail, None);
+            }
+            Err(e) => {
+                r.set("webrtc-direct", RouteState::Blocked, Some(format!("retry {n}: {e}; TURN still carries it")), None);
+            }
+        }
+        return;
+    }
     let remote = signal::candidate_types(remote_sdp);
     let has = |v: &[(String, String)], t: &str| v.iter().any(|(ty, _)| ty == t);
     let stun_configured = ice.iter().any(|s| s.urls.iter().any(|u| u.starts_with("stun:")));

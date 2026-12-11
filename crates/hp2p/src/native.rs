@@ -123,6 +123,19 @@ impl MailboxSocket for Mailbox {
     }
 }
 
+/// What this device is, for the peer's saved pairing, e.g. "hp2p app on Linux".
+pub fn device_description() -> String {
+    let os = match std::env::consts::OS {
+        "linux" => "Linux",
+        "macos" => "Mac",
+        "windows" => "Windows",
+        "android" => "Android",
+        "freebsd" => "FreeBSD",
+        other => other,
+    };
+    format!("hp2p app on {os}")
+}
+
 // ------------------------------------------------------------------ WebRTC
 
 const GATHER_CAP: Duration = Duration::from_secs(5);
@@ -295,5 +308,11 @@ impl RtcPeer {
     /// up as "host"), so the native side doesn't guess; the browser side does report them.
     pub async fn selected_pair(&self) -> Option<(String, String)> {
         None
+    }
+
+    /// Candidate pairs with their checks: not available from webrtc-rs for the same
+    /// reason, so the browser side's report carries the table.
+    pub async fn pair_stats(&self) -> Vec<crate::report::PairStat> {
+        vec![]
     }
 }

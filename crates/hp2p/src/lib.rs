@@ -4,6 +4,7 @@
 //! WebSocket first), then upgrades to the best direct route it can find (a WebRTC data
 //! channel, or iroh's own UDP hole punching natively) without interrupting the session,
 //! and reports which routes worked and which were blocked.
+pub mod device;
 pub mod pairing;
 pub mod poll;
 pub mod report;

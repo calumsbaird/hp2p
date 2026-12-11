@@ -283,6 +283,30 @@ function updateState(report, route) {
     const list = (v) => (v.length ? v.join(" ") : "none");
     $("ice").textContent = `ICE · TURN ${ice.turn} · this device: ${list(ice.local)} · other device: ${list(ice.remote)}`;
   }
+  // Which way direct checks get through, from this browser's candidate pairs.
+  const pairs = report.pairs ?? [];
+  $("pairsWrap").hidden = !report.direct_verdict;
+  if (report.direct_verdict) {
+    const probes = report.direct_probes ? ` (${report.direct_probes} direct retr${report.direct_probes > 1 ? "ies" : "y"} so far)` : "";
+    $("directVerdict").textContent = report.direct_verdict + probes;
+    const notes = $("directNotes");
+    notes.textContent = "";
+    for (const n of report.direct_notes ?? []) notes.append(el("li", null, n));
+    const body = $("pairs").tBodies[0];
+    body.textContent = "";
+    for (const p of pairs) {
+      const tr = el("tr");
+      if (p.state === "succeeded") tr.className = p.local.startsWith("relay") || p.remote.startsWith("relay") ? "turn" : "ok";
+      tr.append(
+        el("td", null, p.local),
+        el("td", null, p.remote),
+        el("td", null, `${p.state}${p.nominated ? " ✓" : ""}`),
+        el("td", null, `${p.sent} → ${p.answered}`),
+        el("td", null, `${p.received} → ${p.replied}`),
+      );
+      body.append(tr);
+    }
+  }
 }
 
 function refresh() {
@@ -300,6 +324,17 @@ function refresh() {
   updateTimeline(report);
   updateStats(report, route, rtt);
   updateState(report, route);
+  // Keep the saved pairing current: the other device's description arrives a moment after
+  // connecting, and the route changes as the session climbs.
+  try {
+    const rec = JSON.parse(session.pair_record());
+    const key = `${rec.peer_device}|${rec.last_route}|${rec.last_state}`;
+    if (key !== refresh.saved) {
+      refresh.saved = key;
+      savePairing(rec);
+      if (rec.peer_device) $("peerDevice").textContent = ` (${rec.peer_device})`;
+    }
+  } catch {}
 }
 
 // Coming back to the page, or a network change, is a good moment to try direct again.
@@ -349,10 +384,40 @@ function pairings() {
     return [];
   }
 }
+// Keep a pairing (newest first). A name given here wins; otherwise the saved name stays,
+// or the other device's own description ("Safari 26 on iPhone") is used.
 function savePairing(rec, name) {
+  const old = pairings().find((p) => p.rec.peer === rec.peer);
   const all = pairings().filter((p) => p.rec.peer !== rec.peer);
-  all.unshift({ name, rec, last: Date.now() });
+  const auto = (r) => r.peer_device ?? `Device ${r.peer.slice(0, 8)}`;
+  const keep = old && !old.auto ? old.name : null;
+  const finalName = name ?? keep ?? auto(rec);
+  all.unshift({ name: finalName, auto: !name && !keep, rec, last: Date.now() });
   localStorage.setItem(STORE, JSON.stringify(all.slice(0, 20)));
+}
+
+const ago = (t) => {
+  if (!t) return "never";
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  if (s < 86400 * 14) return `${Math.round(s / 86400)} days ago`;
+  return new Date(t).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+};
+const LAST_HOW = { direct: "direct", turn: "via TURN", relay: "on the relay", "relay-only": "on the relay", upgrading: "on the relay" };
+
+// What a saved pairing shows: what the other device is, when it last connected and how,
+// and when it was paired.
+function pairingDetails(p) {
+  const r = p.rec;
+  const what = r.peer_device ?? (r.peer_is_browser ? "a browser" : "the hp2p app");
+  const last = r.last_connected_at ? r.last_connected_at * 1000 : p.last;
+  const how = r.last_state ? LAST_HOW[r.last_state] ?? r.last_state : r.last_route ? ROUTE_LABEL[r.last_route] ?? r.last_route : null;
+  const bits = [what, `last connected ${ago(last)}${how ? `, ${how}` : ""}`];
+  if (r.paired_at) bits.push(`paired ${ago(r.paired_at * 1000)}`);
+  bits.push(r.role === "host" ? "you showed the code" : "you typed the code");
+  return bits.join(" · ");
 }
 function renderSaved() {
   const all = pairings();
@@ -363,8 +428,9 @@ function renderSaved() {
     const li = el("li");
     const who = el("div");
     who.append(el("span", null, p.name), el("span", "muted small mono", `  ${p.rec.peer.slice(0, 8)}`));
+    who.append(el("div", "muted small", pairingDetails(p)));
     const go = el("button", "small", "Reconnect");
-    go.onclick = () => start(() => reconnect("", JSON.stringify(p.rec), log, options.webrtc), p.name);
+    go.onclick = () => start(() => reconnect("", JSON.stringify(p.rec), log, options.webrtc), p.auto ? undefined : p.name);
     const rm = el("button", "ghost small", "Forget");
     rm.onclick = () => {
       localStorage.setItem(STORE, JSON.stringify(pairings().filter((x) => x.rec.peer !== p.rec.peer)));
@@ -407,7 +473,7 @@ async function start(connect, name) {
     return;
   }
   const rec = JSON.parse(session.pair_record());
-  savePairing(rec, name ?? `Device ${rec.peer.slice(0, 8)}`);
+  savePairing(rec, name);
   history.replaceState(null, "", location.pathname + location.search); // drop the used code
   $("pairStart").hidden = $("hosting").hidden = $("savedWrap").hidden = true;
   $("pairedInfo").hidden = false;

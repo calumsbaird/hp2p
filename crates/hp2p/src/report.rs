@@ -132,9 +132,104 @@ pub struct ConnectionReport {
     pub webrtc_attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ice: Option<IceSummary>,
+    /// ICE candidate pairs of the latest WebRTC attempt, with the checks each way
+    /// (browser side only; the native WebRTC stack doesn't report them). No addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<PairStat>,
+    /// One line on whether a direct (non-TURN) pair worked, and if not which way the
+    /// checks were lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_verdict: Option<String>,
+    /// Why, where it can tell: an unresolved .local name (mDNS), or two devices behind
+    /// one public address whose router doesn't loop traffic back (no hairpin).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_notes: Vec<String>,
+    /// Direct-only WebRTC retries made while TURN carried the session.
+    #[serde(default)]
+    pub direct_probes: u32,
     /// When the session started, for the routes' `at_ms`. Not sent anywhere.
     #[serde(skip)]
     pub t0: Option<web_time::Instant>,
+}
+
+/// One ICE candidate pair, from getStats(): its kind each end, its state, and the
+/// connectivity checks each way. "sent"/"answered" are our checks and the replies we
+/// got; "received"/"replied" are their checks reaching us and our replies to them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PairStat {
+    /// e.g. "srflx/udp"
+    pub local: String,
+    pub remote: String,
+    /// "succeeded", "in-progress", "failed", "waiting", "frozen"
+    pub state: String,
+    #[serde(default)]
+    pub nominated: bool,
+    #[serde(default)]
+    pub sent: u32,
+    #[serde(default)]
+    pub answered: u32,
+    #[serde(default)]
+    pub received: u32,
+    #[serde(default)]
+    pub replied: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+}
+
+impl PairStat {
+    /// Neither end is a TURN relay.
+    pub fn is_direct(&self) -> bool {
+        !self.local.starts_with("relay") && !self.remote.starts_with("relay")
+    }
+}
+
+/// Which way direct checks get lost, and why where it can tell.
+/// `remote_kinds` are the candidate kinds the other side offered ("host-mdns", "srflx"...),
+/// `same_public_ip` whether both sides' reflexive addresses are the same IP.
+pub fn diagnose_direct(pairs: &[PairStat], remote_kinds: &[String], same_public_ip: Option<bool>) -> (String, Vec<String>) {
+    let mut notes = vec![];
+    let direct: Vec<&PairStat> = pairs.iter().filter(|p| p.is_direct()).collect();
+    let has_kind = |k: &str| remote_kinds.iter().any(|x| x.starts_with(k));
+    // mDNS: they offered a hidden local address, but no pair uses a plain one of theirs.
+    if has_kind("host-mdns") && !has_kind("host/") && !pairs.iter().any(|p| p.remote.starts_with("host")) {
+        notes.push("couldn't resolve the other device's .local name (mDNS), so its local address was unusable".into());
+    }
+    let sent: u32 = direct.iter().map(|p| p.sent).sum();
+    let answered: u32 = direct.iter().map(|p| p.answered).sum();
+    let received: u32 = direct.iter().map(|p| p.received).sum();
+    let srflx_lost = direct
+        .iter()
+        .any(|p| p.local.starts_with("srflx") && p.remote.starts_with("srflx") && p.sent > 0 && p.answered == 0)
+        || (direct.iter().any(|p| p.remote.starts_with("srflx")) && answered == 0 && sent > 0);
+    if same_public_ip == Some(true) {
+        if srflx_lost {
+            notes.push("both devices share one public address and the router doesn't loop traffic back to itself (no NAT hairpin)".into());
+        } else {
+            notes.push("both devices share one public address (same network)".into());
+        }
+    }
+    let verdict = if pairs.is_empty() {
+        "no candidate pairs to check".to_string()
+    } else if direct.iter().any(|p| p.state == "succeeded") {
+        if direct.iter().any(|p| p.state == "succeeded" && p.nominated) {
+            "a direct pair works and carries the channel".to_string()
+        } else {
+            "a direct pair works, but TURN was chosen".to_string()
+        }
+    } else if direct.is_empty() {
+        "no direct pair to try: every pair goes through TURN".to_string()
+    } else if sent == 0 && received == 0 {
+        "no direct checks were sent either way".to_string()
+    } else if answered == 0 && received == 0 {
+        "blocked both ways: our checks got no answer and theirs never reached us".to_string()
+    } else if received > 0 && answered == 0 {
+        "their checks reach us, but ours never reach them".to_string()
+    } else if answered > 0 && received == 0 {
+        "our checks reach them, but theirs never reach us".to_string()
+    } else {
+        "checks get through both ways but no direct pair finished".to_string()
+    };
+    (verdict, notes)
 }
 
 impl ConnectionReport {
@@ -195,6 +290,25 @@ impl ConnectionReport {
                 s += &format!("  ({why})");
             }
         }
+        if let Some(v) = &self.direct_verdict {
+            s += &format!("\n  direct: {v}");
+            for n in &self.direct_notes {
+                s += &format!("; {n}");
+            }
+        }
+        for p in &self.pairs {
+            s += &format!(
+                "\n    pair {} -> {} {}{} sent {} answered {} received {} replied {}",
+                p.local,
+                p.remote,
+                p.state,
+                if p.nominated { " (nominated)" } else { "" },
+                p.sent,
+                p.answered,
+                p.received,
+                p.replied
+            );
+        }
         if let Some(ice) = &self.ice {
             s += &format!(
                 "\n  ice: turn {}, local [{}], remote [{}]",
@@ -224,6 +338,29 @@ mod tests {
         let json = serde_json::to_value(&r).unwrap();
         assert!(json.get("t0").is_none());
         assert!(json["routes"][0]["at_ms"].is_number());
+    }
+
+    fn pair(l: &str, r: &str, state: &str, sent: u32, answered: u32, received: u32) -> PairStat {
+        PairStat { local: l.into(), remote: r.into(), state: state.into(), sent, answered, received, ..Default::default() }
+    }
+
+    #[test]
+    fn diagnoses_direction_and_cause() {
+        let kinds = vec!["host-mdns/udp".to_string(), "srflx/udp".into(), "relay/udp".into()];
+        // Calum's case: TURN works, srflx to srflx gets nothing either way, same public IP.
+        let pairs = vec![
+            pair("relay/udp", "srflx/udp", "succeeded", 3, 3, 2),
+            pair("srflx/udp", "srflx/udp", "in-progress", 6, 0, 0),
+        ];
+        let (v, notes) = diagnose_direct(&pairs, &kinds, Some(true));
+        assert!(v.starts_with("blocked both ways"), "{v}");
+        assert!(notes.iter().any(|n| n.contains("mDNS")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("hairpin")), "{notes:?}");
+        // One way only.
+        let (v, _) = diagnose_direct(&[pair("srflx/udp", "srflx/udp", "in-progress", 5, 0, 4)], &kinds, None);
+        assert!(v.starts_with("their checks reach us"), "{v}");
+        let (v, _) = diagnose_direct(&[pair("host/udp", "prflx/udp", "succeeded", 2, 2, 2)], &kinds, None);
+        assert!(v.contains("TURN was chosen"), "{v}");
     }
 
     #[test]

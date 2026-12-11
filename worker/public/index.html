@@ -61,7 +61,7 @@
       </div>
     </div>
     <div id="pairedInfo" hidden>
-      <p>Paired with <span class="mono" id="peer"></span>. Its key is pinned, so only that device can use this pairing again.</p>
+      <p>Paired with <span class="mono" id="peer"></span><span id="peerDevice"></span>. Its key is pinned, so only that device can use this pairing again.</p>
     </div>
     <div id="savedWrap" hidden>
       <h3>Paired before</h3>
@@ -92,6 +92,17 @@
       <button class="ghost small" id="retryBtn" hidden title="Ask both devices to try WebRTC again now">Try direct again</button>
     </div>
     <p class="muted small mono" id="ice" hidden></p>
+    <div class="pairs" id="pairsWrap" hidden>
+      <p class="small"><span class="label">Direct</span> <span id="directVerdict"></span></p>
+      <ul class="small muted" id="directNotes"></ul>
+      <details>
+        <summary class="small muted">Candidate pairs, checks each way</summary>
+        <div class="scroll"><table class="small mono" id="pairs">
+          <thead><tr><th>This device</th><th>Other device</th><th>State</th><th title="Our checks sent, and answers we got back">Ours → answered</th><th title="Their checks that reached us, and our answers">Theirs → we answered</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </details>
+    </div>
     <p class="muted small" id="kx"></p>
     <div class="timeline" id="timeline" aria-hidden="true"><div class="track"></div></div>
 
@@ -147,6 +158,8 @@
       <dd>While you're already connected, the devices try direct paths: WebRTC for browsers, and raw UDP between two installed apps. When the routers block a direct pair, WebRTC goes through a TURN server instead. When one works, the session moves onto it mid-flight, and open streams carry on. If it fails or is lost later, the devices try again after 5, 15 and 45 seconds, and again whenever the page comes back or the network changes.</dd>
       <dt>States</dt>
       <dd>The badge at the top shows where the connection is: on the relay, trying direct, direct, via TURN, or relay only (every direct route failed for now). "Steps so far" lists each change with its time.</dd>
+      <dt>Why direct is blocked</dt>
+      <dd>When a direct pair doesn't work, the Direct line says which way the checks were lost (ours never answered, theirs never arriving, or both), and why where it can tell: the other browser hid its local address behind a .local name this one couldn't look up, or both devices share one public address and the router won't send traffic back into its own network. Browsers only share hidden local addresses, so two browsers on one Wi-Fi may need TURN; the installed app shares real ones. While TURN carries the session, the devices try direct again after 20 seconds, 1 minute and 3 minutes, and whenever the network changes.</dd>
       <dt>Encryption</dt>
       <dd>The session is QUIC with TLS 1.3 between the two pinned keys, on every path. Relays and TURN servers only ever see encrypted packets.</dd>
       <dt>What the operator sees</dt>
