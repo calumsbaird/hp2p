@@ -1,5 +1,4 @@
 target/
 node_modules/
-worker/public/pkg/
 worker/.wrangler/
 *.pairing.json

@@ -45,6 +45,21 @@ Telemetry for the operator is at `/admin` (token `dev-only-token` locally).
 - `vendor/iroh`: iroh 1.7.0 with a small patch. See `vendor/README.md`.
 - `test`: Worker tests are in `worker/test`; `test/browser-in-node.mjs` runs the browser build in Node with a WebRTC polyfill.
 
+## Run your own instance
+
+Import the Worker from your own Worker rather than copying it:
+
+```sh
+npm install github:calumsbaird/hp2p#<commit>
+```
+
+```ts
+// src/index.ts
+export { default, Room, Mailbox, Telemetry } from "hp2p/worker";
+```
+
+Your `wrangler.jsonc` needs, as in `worker/wrangler.jsonc`: the `ROOM`, `MAILBOX` and `TELEMETRY` Durable Objects (SQLite), the five `RL_*` rate limiters, `"assets": { "directory": "./node_modules/hp2p/worker/public", "binding": "ASSETS" }` for the demo page, and the vars `RELAY_DAILY_MB` and `TURN_KEY_ID` (empty for STUN only). Secrets: `ADMIN_TOKEN` (telemetry), and `TURN_API_TOKEN` if you use Cloudflare TURN. The built browser package is committed in `worker/public/pkg`; rebuild it with `scripts/build-web.sh` after changing the crate.
+
 ## Limits on a public instance
 
 Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 relay connections, 20 connection reports and 20 ICE requests. Each pair's room may relay 1 GB a day; direct paths don't count. All set in `worker/wrangler.jsonc`.
