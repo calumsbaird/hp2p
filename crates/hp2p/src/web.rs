@@ -184,17 +184,36 @@ impl RtcPeer {
     }
 
     async fn wait_gathered(&self) -> Result<String> {
-        // Wait for gathering, but stop early once a TURN relay candidate is in; cap 3 s.
-        for _ in 0..60 {
+        // Non-trickle: wait for gathering to finish, at most 5 s. Stop early once a TURN
+        // relay candidate is in together with a reflexive one, or 1.5 s after a relay one
+        // turns up without it: host and reflexive candidates normally come first, and
+        // cutting gathering short of them would lose same-network routes.
+        let mut relay_since = None;
+        for i in 0..100u32 {
             if self.pc.ice_gathering_state() == RtcIceGatheringState::Complete {
                 break;
             }
-            if self.pc.local_description().map(|d| d.sdp().contains(" typ relay")).unwrap_or(false) {
-                break;
+            let sdp = self.pc.local_description().map(|d| d.sdp()).unwrap_or_default();
+            if sdp.contains(" typ relay") {
+                if sdp.contains(" typ srflx") {
+                    break;
+                }
+                let since = *relay_since.get_or_insert(i);
+                if i - since >= 30 {
+                    break;
+                }
             }
             sleep(Duration::from_millis(50)).await;
         }
         Ok(self.pc.local_description().ok_or_else(|| anyhow!("no local description"))?.sdp())
+    }
+
+    /// Close the peer connection (and give up any TURN allocation it holds).
+    pub fn close(&self) {
+        if let Some(dc) = &self.dc {
+            dc.close();
+        }
+        self.pc.close();
     }
 
     async fn set_local(&self, desc: JsValue, ty: RtcSdpType) -> Result<()> {
@@ -267,7 +286,8 @@ impl RtcPeer {
         dc.set_onmessage(Some(onmsg.as_ref().unchecked_ref()));
         onmsg.forget();
         let t2 = transport.clone();
-        let onclose = Closure::<dyn FnMut(JsValue)>::new(move |_| t2.unlink(&peer));
+        let token = link.token.clone();
+        let onclose = Closure::<dyn FnMut(JsValue)>::new(move |_| t2.unlink(&peer, &token));
         dc.set_onclose(Some(onclose.as_ref().unchecked_ref()));
         onclose.forget();
         let mut out = link.outgoing;

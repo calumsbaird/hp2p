@@ -125,7 +125,7 @@ impl MailboxSocket for Mailbox {
 
 // ------------------------------------------------------------------ WebRTC
 
-const GATHER_CAP: Duration = Duration::from_secs(3);
+const GATHER_CAP: Duration = Duration::from_secs(5);
 
 struct Handler {
     gathered: watch::Sender<bool>,
@@ -177,21 +177,38 @@ impl RtcPeer {
     }
 
     async fn wait_gathered(&mut self) -> Result<String> {
-        // Non-trickle: wait for gathering to finish, but stop early once a TURN relay
-        // candidate is in (the slowest kind), and never wait more than 3 s.
-        let deadline = tokio::time::Instant::now() + GATHER_CAP;
+        // Non-trickle: wait for gathering to finish, at most 5 s. Stop early once a TURN
+        // relay candidate is in together with a reflexive one, or 1.5 s after a relay one
+        // turns up without it, so same-network candidates aren't cut off.
+        let start = tokio::time::Instant::now();
+        let deadline = start + GATHER_CAP;
+        let mut relay_since = None;
         loop {
-            if *self.gathered.borrow() || tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if *self.gathered.borrow() || now >= deadline {
                 break;
             }
             if let Some(d) = self.pc.local_description().await {
                 if d.sdp.contains(" typ relay") {
-                    break;
+                    if d.sdp.contains(" typ srflx") {
+                        break;
+                    }
+                    if now - *relay_since.get_or_insert(now) >= Duration::from_millis(1500) {
+                        break;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Ok(self.pc.local_description().await.ok_or_else(|| anyhow!("no local description"))?.sdp)
+    }
+
+    /// Close the peer connection (and give up any TURN allocation it holds).
+    pub fn close(&self) {
+        let pc = self.pc.clone();
+        tokio::spawn(async move {
+            let _ = pc.close().await;
+        });
     }
 
     /// Offerer: create the data channel and an offer with all candidates.
@@ -260,7 +277,9 @@ impl RtcPeer {
                     }
                 }
             }
-            transport.unlink(&peer);
+            if let Some(l) = &link {
+                transport.unlink(&peer, &l.token);
+            }
             let _ = pc.close().await;
             tracing::info!("webrtc data channel closed");
         });
