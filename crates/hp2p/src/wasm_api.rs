@@ -215,6 +215,20 @@ impl Hp2pSession {
         self.s.state().as_str().to_string()
     }
 
+    /// The WebRTC pair carrying the session, as JSON: `{local, remote, rtt_ms}`, each end
+    /// with `type`, `protocol`, `address`, `port` and, for TURN, `relay_protocol` and `url`.
+    /// Undefined until a WebRTC channel has opened.
+    pub fn path_detail(&self) -> Option<String> {
+        self.s.path_detail().map(|v| v.to_string())
+    }
+
+    /// The STUN and TURN servers for this session, as JSON `{iceServers, turn}`, with
+    /// fresh TURN credentials. The page uses it to check each TURN transport.
+    pub async fn ice_servers(&self) -> Result<String, JsError> {
+        let (servers, turn) = self.s.ice_servers().await.map_err(err)?;
+        Ok(serde_json::json!({ "iceServers": servers, "turn": turn }).to_string())
+    }
+
     /// Try the direct route again now (call it when the page comes back to the foreground
     /// or the network changes). Does nothing while a direct path is up or being tried.
     pub async fn retry_direct(&self) {
