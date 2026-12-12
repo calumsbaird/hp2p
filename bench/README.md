@@ -3,7 +3,7 @@
 Runs the route grid across simulated networks (Linux network namespaces) and collects each side's connection report.
 
 - Root namespace is the "internet" (203.0.113.0/24): the Worker, coturn (stand-in for Cloudflare TURN) and `strict-proxy.py` (refuses CONNECT and WebSocket upgrades) on 203.0.113.1.
-- Each client sits behind its own Linux NAT router namespace. Profiles: `open`, `symmetric`, `udp-blocked`, `tcp-only`, `proxy-only`.
+- Each client sits behind its own Linux NAT router namespace. Profiles: `open` (or `cone`), `full`, `symmetric`, `udp-blocked` (or `no-udp`), `tcp-only`, `proxy-only`. `net.sh cut on|off` drops the direct way between the two routers. The pass/fail NAT tests built on this network are in `test/nat`.
 
 Needs root, `iproute2`, `iptables`, `conntrack`, `coturn`, the release `hp2p-node`, `scripts/build-web.sh --node`, and `node-datachannel` installed somewhere (`NDC_ROOT`).
 

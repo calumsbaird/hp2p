@@ -44,6 +44,7 @@ pub mod transports {
             Addr, AddrKind, FourTuple, RecvInfo, Transmit,
             custom::{CustomEndpoint, CustomSender, CustomTransport},
         },
+        treat_custom_transport_as_relay,
     };
 }
 

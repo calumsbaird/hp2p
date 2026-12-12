@@ -320,6 +320,12 @@ struct Ctx {
     retry: Arc<Notify>,
     /// The state changed after the first report went out: send another.
     changed: Arc<Notify>,
+    /// The WebRTC connection carrying the session now. A newer one closes it, so a session
+    /// that re-offers after losing its path doesn't keep every earlier connection open.
+    rtc: Arc<Mutex<Option<Arc<RtcPeer>>>>,
+    /// ICE servers, kept while their TURN credentials are fresh, so a retry every few
+    /// seconds doesn't ask the Worker (and Cloudflare's TURN API) each time.
+    ice: Arc<Mutex<Option<(Instant, Vec<IceServer>, String)>>>,
 }
 
 impl Ctx {
@@ -368,15 +374,36 @@ fn system_proxy() -> Option<String> {
         .find_map(|k| std::env::var(k).ok().filter(|v| v.starts_with("http://") || v.starts_with("https://")))
 }
 
+/// How often a direct path (iroh UDP or WebRTC) is pinged when nothing else is sent on it,
+/// and how long it may stay silent before the session leaves it for another path. iroh's
+/// own are 5 s and 15 s, which stalled a session for about 20 s when its direct path died
+/// without a word (test/nat, "cut"); youros's pipe notices in 3 s. The relay path keeps its
+/// own slow keep-alive (vendored iroh), so this costs the relay nothing.
+pub const PATH_KEEPALIVE: Duration = Duration::from_secs(1);
+pub const PATH_IDLE: Duration = Duration::from_secs(4);
+
 /// Seconds to wait before WebRTC attempt n+1 after n failures in a row. After the last
-/// one, the driver waits for a nudge (the page came back, the network changed).
-const WEBRTC_BACKOFF: [u64; 3] = [5, 15, 45];
+/// one, it keeps trying every [`WEBRTC_RETRY_EVERY`], and at once when nudged (the page
+/// came back, the network changed, a direct path was lost).
+const WEBRTC_BACKOFF: [u64; 4] = [5, 10, 20, 40];
+/// After the backoff: one more WebRTC attempt this often, for as long as the session
+/// lasts. A network that blocked WebRTC may stop blocking it (a hotspot dropped, a VPN
+/// off) without any change this device can see.
+const WEBRTC_RETRY_EVERY: Duration = Duration::from_secs(120);
+/// A WebRTC path lost sooner than this after it opened counts as a failed attempt.
+const LOST_SOON: Duration = Duration::from_secs(30);
 /// Connection reports a session sends at most: the first once things settle, then one
 /// per state change (no more than one every few seconds).
 const MAX_REPORTS: u32 = 8;
 /// While TURN carries the session, try a direct-only WebRTC connection again this many
-/// seconds after TURN took over (and whenever the network changes or the page comes back).
-const DIRECT_PROBES: [u64; 3] = [20, 60, 180];
+/// seconds after TURN took over (and whenever the network changes or the page comes back),
+/// then every [`WEBRTC_RETRY_EVERY`]. Early and often, since TURN often takes over because
+/// a direct path dropped for a moment (test/nat, "cut").
+const DIRECT_PROBES: [u64; 6] = [5, 10, 20, 30, 60, 120];
+/// How long a direct-only probe gets. A direct pair connects in a second or two when it
+/// can, and ICE gives up on a pair that got no answer for about 8 s anyway, so a long
+/// probe only delays the next one.
+const DIRECT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The room's relay, without QUIC address discovery: the Worker speaks the relay protocol
 /// over HTTPS only, and a QAD probe would just time out and hold up the first connection.
@@ -430,6 +457,9 @@ impl Session {
             last_state: None,
         };
         let me = sk.public();
+        // HTTPS polling goes through the Worker like the relay does: pace it like the relay
+        // (vendored iroh), not like a direct path.
+        iroh::endpoint::transports::treat_custom_transport_as_relay(POLL_TRANSPORT_ID);
         let transport = DataChannelTransport::new(me);
         let poll = PollRelay::new(me);
         let proxy: Option<String> = {
@@ -465,6 +495,10 @@ impl Session {
                         // has its own slower one (vendored iroh), so an idle session doesn't
                         // wake the relay every few seconds.
                         .keep_alive_interval(IDLE_KEEPALIVE)
+                        // A direct path (UDP or WebRTC) that goes silent is left for another
+                        // within seconds rather than iroh's 15: see PATH_IDLE.
+                        .default_path_keep_alive_interval(PATH_KEEPALIVE)
+                        .default_path_max_idle_timeout(PATH_IDLE)
                         .build(),
                 );
             #[cfg(target_family = "wasm")]
@@ -624,6 +658,8 @@ impl Session {
             started,
             retry: Arc::new(Notify::new()),
             changed: Arc::new(Notify::new()),
+            rtc: Arc::new(Mutex::new(None)),
+            ice: Arc::new(Mutex::new(None)),
             peer_device: Arc::new(Mutex::new(None)),
             path: Arc::new(Mutex::new(None)),
             public,
@@ -988,6 +1024,7 @@ async fn report_loop(ctx: Ctx) {
 /// Retry message from the other side).
 async fn webrtc_driver(ctx: Ctx) {
     let mut failures = 0usize;
+    let mut quick_losses = 0usize;
     loop {
         if ctx.closed() {
             break;
@@ -1007,11 +1044,14 @@ async fn webrtc_driver(ctx: Ctx) {
                 failures = 0;
                 let opened = Instant::now();
                 let mut probes = 0usize;
+                let mut last_probe: Option<Instant> = None;
                 // Running. watch_paths nudges us if the path is lost; a nudge while the
                 // direct path still carries the session is ignored. While TURN carries it,
                 // a nudge or the schedule tries a direct-only connection again.
+                let mut quiet = Duration::ZERO;
                 loop {
-                    let wait = std::pin::pin!(platform::sleep(Duration::from_secs(10)));
+                    const TICK: Duration = Duration::from_secs(1);
+                    let wait = std::pin::pin!(platform::sleep(TICK));
                     let nudge = std::pin::pin!(ctx.retry.notified());
                     let nudged = matches!(futures::future::select(nudge, wait).await, futures::future::Either::Left(_));
                     if ctx.closed() {
@@ -1020,24 +1060,50 @@ async fn webrtc_driver(ctx: Ctx) {
                     let state = ctx.report.lock().unwrap().state;
                     match state {
                         ConnState::Turn => {
-                            let due = DIRECT_PROBES.get(probes).is_some_and(|s| opened.elapsed() >= Duration::from_secs(*s));
+                            let due = match DIRECT_PROBES.get(probes) {
+                                Some(s) => opened.elapsed() >= Duration::from_secs(*s),
+                                None => last_probe.is_none_or(|t: Instant| t.elapsed() >= WEBRTC_RETRY_EVERY),
+                            };
                             if nudged || due {
                                 probes += 1;
                                 direct_probe(&ctx).await;
+                                last_probe = Some(Instant::now());
                             }
                             continue;
                         }
                         ConnState::Direct => continue,
-                        ConnState::Upgrading if !nudged => {}
+                        ConnState::Upgrading if !nudged => {
+                            quiet += TICK;
+                            if quiet < Duration::from_secs(10) {
+                                continue;
+                            }
+                        }
                         _ if nudged => break,
                         _ => continue,
                     }
-                    // Channel open for 10 s but the session never moved onto it.
+                    // Channel open for 10 s but the session never moved onto it: a failed
+                    // attempt, so the backoff and the slow retry after it still apply.
                     ctx.transition(ConnState::RelayOnly, "data channel open but QUIC stayed on the relay".to_string());
+                    break;
+                }
+                // The connection whose path was lost is let go (and its TURN allocation).
+                let old = ctx.rtc.lock().unwrap().take();
+                if let Some(old) = old {
+                    old.close();
                 }
                 // Give a dying data channel a moment to finish closing.
                 platform::sleep(Duration::from_secs(1)).await;
-                continue;
+                // Offer again at once, unless paths keep being lost soon after they open
+                // (or are never used): then it counts as a failure, so a flapping link
+                // backs off instead of re-offering through the relay every few seconds.
+                if opened.elapsed() >= LOST_SOON {
+                    quick_losses = 0;
+                } else {
+                    quick_losses += 1;
+                }
+                if quick_losses < 2 {
+                    continue;
+                }
             }
             Ok(Offered::PeerCant(why)) => {
                 ctx.transition(ConnState::RelayOnly, format!("peer can't do WebRTC: {why}"));
@@ -1060,9 +1126,15 @@ async fn webrtc_driver(ctx: Ctx) {
                 let _ = futures::future::select(wait, nudge).await;
             }
             None => {
-                ctx.event("WebRTC gave up for now; it tries again when the network changes".to_string());
-                ctx.retry.notified().await;
-                failures = 0;
+                ctx.event(format!(
+                    "trying WebRTC again in {} s, or sooner if the network changes",
+                    WEBRTC_RETRY_EVERY.as_secs()
+                ));
+                let wait = std::pin::pin!(platform::sleep(WEBRTC_RETRY_EVERY));
+                let nudge = std::pin::pin!(ctx.retry.notified());
+                if let futures::future::Either::Left(_) = futures::future::select(nudge, wait).await {
+                    failures = 0;
+                }
             }
         }
     }
@@ -1128,7 +1200,26 @@ async fn public_lookup(
     });
 }
 
+/// How long fetched ICE servers are reused. The Worker asks for TURN credentials that last
+/// an hour.
+const ICE_FRESH: Duration = Duration::from_secs(30 * 60);
+
 async fn fetch_ice(ctx: &Ctx) -> Result<(Vec<IceServer>, String)> {
+    if let Some((at, servers, turn)) = ctx.ice.lock().unwrap().clone()
+        && at.elapsed() < ICE_FRESH
+    {
+        return Ok((servers, turn));
+    }
+    let got = fetch_ice_now(ctx).await?;
+    // Not kept when the Worker couldn't get TURN credentials ("error-NNN"): the next try
+    // asks again rather than going without TURN for half an hour.
+    if !got.1.starts_with("error") {
+        *ctx.ice.lock().unwrap() = Some((Instant::now(), got.0.clone(), got.1.clone()));
+    }
+    Ok(got)
+}
+
+async fn fetch_ice_now(ctx: &Ctx) -> Result<(Vec<IceServer>, String)> {
     let ts = (web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH)?.as_secs()).to_string();
     let msg = format!("hp2p-ice:{}:{ts}", ctx.room_url);
     let sig = ctx.sk.sign(msg.as_bytes());
@@ -1219,13 +1310,19 @@ fn note_pairs(ctx: &Ctx, pairs: Vec<PairStat>, local_sdp: &str, remote_sdp: &str
 /// candidate pairs again: checks still under way at open time have settled by then.
 fn keep_open(ctx: &Ctx, pc: RtcPeer, local_sdp: String, remote_sdp: String) {
     let ctx = ctx.clone();
+    // Kept open while it carries the session; the one before it, if any, is let go now
+    // (this one's channel is already linked in its place).
+    let pc = Arc::new(pc);
+    let old = ctx.rtc.lock().unwrap().replace(pc.clone());
+    if let Some(old) = old {
+        old.close();
+    }
     platform::spawn(async move {
         note_path(&ctx, &pc).await;
         platform::sleep(Duration::from_secs(5)).await;
         let pairs = pc.pair_stats().await;
         note_pairs(&ctx, pairs, &local_sdp, &remote_sdp);
         note_path(&ctx, &pc).await;
-        std::mem::forget(pc);
     });
 }
 
@@ -1293,7 +1390,8 @@ async fn offer_webrtc(ctx: &Ctx, direct_only: bool) -> Result<Offered> {
         pc.close();
         return Err(e);
     }
-    let res = pc.run_channel(ctx.transport.clone(), ctx.peer, ctx.opts.webrtc_timeout).await;
+    let wait = if direct_only { DIRECT_PROBE_TIMEOUT.min(ctx.opts.webrtc_timeout) } else { ctx.opts.webrtc_timeout };
+    let res = pc.run_channel(ctx.transport.clone(), ctx.peer, wait).await;
     let pair = if res.is_ok() { pc.selected_pair().await } else { None };
     let failed = res.as_ref().err().map(|e| format!("{e:#}"));
     note_webrtc(ctx, &ice, &turn, &offer, &answer, res, pair, direct_only);
@@ -1378,7 +1476,8 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
     };
     send.write_all(&signal::encode(&SignalMsg::Answer { sdp: answer.clone() })).await?;
     let _ = send.finish();
-    let res = pc.run_channel(ctx.transport.clone(), ctx.peer, ctx.opts.webrtc_timeout).await;
+    let wait = if direct_only { DIRECT_PROBE_TIMEOUT.min(ctx.opts.webrtc_timeout) } else { ctx.opts.webrtc_timeout };
+    let res = pc.run_channel(ctx.transport.clone(), ctx.peer, wait).await;
     let pair = if res.is_ok() { pc.selected_pair().await } else { None };
     let failed = res.as_ref().err().map(|e| format!("{e:#}"));
     if failed.is_none() {

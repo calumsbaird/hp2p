@@ -9,7 +9,7 @@
 //!       Reconnects to a device paired earlier (a file written by --save), with no code.
 //!
 //! Common options: --worker URL (default $HP2P_WORKER, else hp2p.csbaird.com), --no-webrtc,
-//! --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS.
+//! --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS, --trace (a TRACE line per ping).
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
@@ -26,7 +26,8 @@ const USAGE: &str = "hp2p-node: pair with another device through an HP2P Worker 
   hp2p-node connect FILE [--secs N]        reconnect to a saved pairing, no code
 
 Options: --worker URL (or set HP2P_WORKER; default https://hp2p.csbaird.com),
-         --no-webrtc, --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS";
+         --no-webrtc, --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS,
+         --trace (print every ping: ms since start, round trip, route, state)";
 
 fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
@@ -103,12 +104,23 @@ fn serve(s: Arc<Session>) {
     });
 }
 
-async fn ping_loop(s: &Session, secs: u64) -> Result<()> {
+async fn ping_loop(s: &Session, secs: u64, trace: bool) -> Result<()> {
     let mut p = Pinger::open(s).await?;
     let start = std::time::Instant::now();
     while secs == 0 || start.elapsed() < Duration::from_secs(secs) {
         let rtt = p.ping().await?;
         let i = p.count() - 1;
+        if trace {
+            // One line a ping, for the NAT tests (test/nat): when it was answered, its round
+            // trip, the route under it and the session's state.
+            println!(
+                "TRACE {} {:.1} {} {}",
+                start.elapsed().as_millis(),
+                rtt.as_secs_f64() * 1000.0,
+                s.current_route().0,
+                s.state().as_str()
+            );
+        }
         if i % 8 == 0 {
             let (route, path_rtt) = s.current_route();
             println!(
@@ -123,11 +135,11 @@ async fn ping_loop(s: &Session, secs: u64) -> Result<()> {
     Ok(())
 }
 
-async fn run_session(s: Session, secs: u64) -> Result<()> {
+async fn run_session(s: Session, secs: u64, trace: bool) -> Result<()> {
     let s = Arc::new(s);
     serve(s.clone());
     if s.role == "join" {
-        ping_loop(&s, secs).await
+        ping_loop(&s, secs, trace).await
     } else {
         // The host stays up until the other side closes.
         let _ = s.conn.closed().await;
@@ -191,6 +203,7 @@ async fn run() -> Result<()> {
         opts.webrtc_timeout = Duration::from_secs(t.parse()?);
     }
     let save_to = arg_value(&args, "--save");
+    let trace = args.iter().any(|a| a == "--trace");
     let secs: u64 = arg_value(&args, "--secs").unwrap_or("25".into()).parse()?;
     match args.get(1).map(String::as_str) {
         Some("host") => {
@@ -200,13 +213,13 @@ async fn run() -> Result<()> {
             println!("LINK {base}/#{}", h.code);
             let s = h.wait().await?;
             save(&save_to, &s)?;
-            run_session(s, secs).await
+            run_session(s, secs, trace).await
         }
         Some("join") => {
             let Some(code) = args.get(2) else { bail!("usage: hp2p-node join CODE") };
             let s = hp2p::join(opts, code).await?;
             save(&save_to, &s)?;
-            run_session(s, secs).await
+            run_session(s, secs, trace).await
         }
         Some("connect") => {
             let Some(path) = args.get(2) else { bail!("usage: hp2p-node connect FILE") };
@@ -216,7 +229,7 @@ async fn run() -> Result<()> {
             }
             println!("RECONNECTING as {} to {}", rec.role, &rec.peer[..8]);
             let s = hp2p::reconnect(opts, &rec).await?;
-            run_session(s, secs).await
+            run_session(s, secs, trace).await
         }
         _ => bail!("unknown command\n\n{USAGE}"),
     }
