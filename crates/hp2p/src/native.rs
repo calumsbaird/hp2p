@@ -11,12 +11,12 @@ use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
     peer_connection::{
         PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-        RTCIceGatheringState, RTCIceServer, RTCSessionDescription,
+RTCIceGatheringState, RTCIceServer, RTCSessionDescription,
     },
     runtime::default_runtime,
 };
 
-use crate::{pairing::MailboxSocket, session::IceServer, transport::DataChannelTransport};
+use crate::{session::IceServer, pairing::MailboxSocket, transport::DataChannelTransport};
 
 pub fn spawn<F: std::future::Future<Output = ()> + Send + 'static>(f: F) {
     tokio::spawn(f);
@@ -45,10 +45,7 @@ pub async fn http_get_json(url: &str) -> Result<serde_json::Value> {
     let r = http().get(url).send().await?;
     let status = r.status();
     if !status.is_success() {
-        bail!(
-            "GET {url}: {status}: {}",
-            r.text().await.unwrap_or_default()
-        );
+        bail!("GET {url}: {status}: {}", r.text().await.unwrap_or_default());
     }
     Ok(r.json().await?)
 }
@@ -57,10 +54,7 @@ pub async fn http_post_json(url: &str, body: &serde_json::Value) -> Result<serde
     let r = http().post(url).json(body).send().await?;
     let status = r.status();
     if !status.is_success() {
-        bail!(
-            "POST {url}: {status}: {}",
-            r.text().await.unwrap_or_default()
-        );
+        bail!("POST {url}: {status}: {}", r.text().await.unwrap_or_default());
     }
     Ok(r.json().await.unwrap_or(serde_json::Value::Null))
 }
@@ -89,41 +83,23 @@ pub struct Mailbox(
 
 pub async fn mailbox_connect(url: &str) -> Result<Mailbox> {
     let ws = match PROXY.get() {
-        None => {
-            tokio_tungstenite::connect_async(url)
-                .await
-                .with_context(|| format!("joining {url}"))?
-                .0
-        }
+        None => tokio_tungstenite::connect_async(url).await.with_context(|| format!("joining {url}"))?.0,
         Some(p) => {
             // Through an HTTP proxy: CONNECT to the Worker, then the WebSocket handshake.
             let u = url::Url::parse(url)?;
             let host = u.host_str().ok_or_else(|| anyhow!("no host"))?.to_string();
             let port = u.port_or_known_default().unwrap_or(80);
             let pu = url::Url::parse(p)?;
-            let mut s = tokio::net::TcpStream::connect((
-                pu.host_str().unwrap_or("127.0.0.1"),
-                pu.port().unwrap_or(8080),
-            ))
-            .await?;
+            let mut s = tokio::net::TcpStream::connect((pu.host_str().unwrap_or("127.0.0.1"), pu.port().unwrap_or(8080))).await?;
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            s.write_all(
-                format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes(),
-            )
-            .await?;
+            s.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes()).await?;
             let mut buf = [0u8; 1024];
             let n = s.read(&mut buf).await?;
             let head = String::from_utf8_lossy(&buf[..n]);
             if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-                bail!(
-                    "proxy refused CONNECT: {}",
-                    head.lines().next().unwrap_or("")
-                );
+                bail!("proxy refused CONNECT: {}", head.lines().next().unwrap_or(""));
             }
-            tokio_tungstenite::client_async_tls(url, s)
-                .await
-                .with_context(|| format!("joining {url}"))?
-                .0
+            tokio_tungstenite::client_async_tls(url, s).await.with_context(|| format!("joining {url}"))?.0
         }
     };
     Ok(Mailbox(ws))
@@ -199,28 +175,18 @@ impl RtcPeer {
                 credential: s.credential.clone().unwrap_or_default(),
             })
             .collect();
-        let config = RTCConfigurationBuilder::new()
-            .with_ice_servers(servers)
-            .build();
+        let config = RTCConfigurationBuilder::new().with_ice_servers(servers).build();
         let (gtx, grx) = watch::channel(false);
         let (ctx, crx) = mpsc::channel(4);
         let pc = PeerConnectionBuilder::new()
             .with_configuration(config)
-            .with_handler(Arc::new(Handler {
-                gathered: gtx,
-                channels: ctx,
-            }))
+            .with_handler(Arc::new(Handler { gathered: gtx, channels: ctx }))
             .with_runtime(default_runtime().ok_or_else(|| anyhow!("no webrtc runtime"))?)
             .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
             .build()
             .await
             .map_err(|e| anyhow!("webrtc: {e}"))?;
-        Ok(Self {
-            pc: Arc::new(pc),
-            gathered: grx,
-            incoming_dc: crx,
-            dc: None,
-        })
+        Ok(Self { pc: Arc::new(pc), gathered: grx, incoming_dc: crx, dc: None })
     }
 
     async fn wait_gathered(&mut self) -> Result<String> {
@@ -247,12 +213,7 @@ impl RtcPeer {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Ok(self
-            .pc
-            .local_description()
-            .await
-            .ok_or_else(|| anyhow!("no local description"))?
-            .sdp)
+        Ok(self.pc.local_description().await.ok_or_else(|| anyhow!("no local description"))?.sdp)
     }
 
     /// Close the peer connection (and give up any TURN allocation it holds).
@@ -270,61 +231,32 @@ impl RtcPeer {
             max_retransmits: Some(0),
             ..Default::default()
         };
-        let dc = self
-            .pc
-            .create_data_channel("iroh", Some(init))
-            .await
-            .map_err(|e| anyhow!("webrtc: {e}"))?;
+        let dc = self.pc.create_data_channel("iroh", Some(init)).await.map_err(|e| anyhow!("webrtc: {e}"))?;
         self.dc = Some(dc);
-        let offer = self
-            .pc
-            .create_offer(None)
-            .await
-            .map_err(|e| anyhow!("webrtc: {e}"))?;
-        self.pc
-            .set_local_description(offer)
-            .await
-            .map_err(|e| anyhow!("webrtc: {e}"))?;
+        let offer = self.pc.create_offer(None).await.map_err(|e| anyhow!("webrtc: {e}"))?;
+        self.pc.set_local_description(offer).await.map_err(|e| anyhow!("webrtc: {e}"))?;
         self.wait_gathered().await
     }
 
     /// Answerer: take the offer and produce an answer with all candidates.
     pub async fn answer(&mut self, offer: String) -> Result<String> {
         let desc = RTCSessionDescription::offer(offer).map_err(|e| anyhow!("bad offer: {e}"))?;
-        self.pc
-            .set_remote_description(desc)
-            .await
-            .map_err(|e| anyhow!("webrtc: {e}"))?;
-        let answer = self
-            .pc
-            .create_answer(None)
-            .await
-            .map_err(|e| anyhow!("webrtc: {e}"))?;
-        self.pc
-            .set_local_description(answer)
-            .await
-            .map_err(|e| anyhow!("webrtc: {e}"))?;
+        self.pc.set_remote_description(desc).await.map_err(|e| anyhow!("webrtc: {e}"))?;
+        let answer = self.pc.create_answer(None).await.map_err(|e| anyhow!("webrtc: {e}"))?;
+        self.pc.set_local_description(answer).await.map_err(|e| anyhow!("webrtc: {e}"))?;
         self.wait_gathered().await
     }
 
     /// Offerer: apply the answer.
     pub async fn accept_answer(&mut self, answer: String) -> Result<()> {
         let desc = RTCSessionDescription::answer(answer).map_err(|e| anyhow!("bad answer: {e}"))?;
-        self.pc
-            .set_remote_description(desc)
-            .await
-            .map_err(|e| anyhow!("webrtc: {e}"))?;
+        self.pc.set_remote_description(desc).await.map_err(|e| anyhow!("webrtc: {e}"))?;
         Ok(())
     }
 
     /// Wait for the data channel to open, then wire it into the transport for `peer`.
     /// Resolves once packets can flow; the pump keeps running in the background.
-    pub async fn run_channel(
-        &mut self,
-        transport: DataChannelTransport,
-        peer: EndpointId,
-        timeout: Duration,
-    ) -> Result<()> {
+    pub async fn run_channel(&mut self, transport: DataChannelTransport, peer: EndpointId, timeout: Duration) -> Result<()> {
         let dc = match self.dc.clone() {
             Some(dc) => dc,
             None => tokio::time::timeout(timeout, self.incoming_dc.recv())

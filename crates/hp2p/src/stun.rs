@@ -82,30 +82,15 @@ pub async fn probe() -> Probe {
     use rand::RngCore;
     let sock = match tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
         Ok(s) => s,
-        Err(e) => {
-            return Probe {
-                error: Some(format!("couldn't open a UDP port: {e}")),
-                ..Default::default()
-            };
-        }
+        Err(e) => return Probe { error: Some(format!("couldn't open a UDP port: {e}")), ..Default::default() },
     };
     let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
     let server = match tokio::net::lookup_host(STUN_SERVER).await {
         Ok(mut it) => it.find(SocketAddr::is_ipv4),
-        Err(e) => {
-            return Probe {
-                local_port,
-                error: Some(format!("couldn't look up {STUN_SERVER}: {e}")),
-                ..Default::default()
-            };
-        }
+        Err(e) => return Probe { local_port, error: Some(format!("couldn't look up {STUN_SERVER}: {e}")), ..Default::default() },
     };
     let Some(server) = server else {
-        return Probe {
-            local_port,
-            error: Some(format!("{STUN_SERVER} has no IPv4 address")),
-            ..Default::default()
-        };
+        return Probe { local_port, error: Some(format!("{STUN_SERVER} has no IPv4 address")), ..Default::default() };
     };
     let mut txid = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut txid);
@@ -114,34 +99,18 @@ pub async fn probe() -> Probe {
     // Three tries, 250, 500 and 750 ms apart, in case a packet is lost.
     for wait in [250u64, 500, 750] {
         if let Err(e) = sock.send_to(&req, server).await {
-            return Probe {
-                local_port,
-                error: Some(format!("couldn't send to {STUN_SERVER}: {e}")),
-                ..Default::default()
-            };
+            return Probe { local_port, error: Some(format!("couldn't send to {STUN_SERVER}: {e}")), ..Default::default() };
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
-        while let Ok(Ok((n, from))) =
-            tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
-        {
+        while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
             if from == server
                 && let Some(mapped) = parse_response(&buf[..n], txid)
             {
-                return Probe {
-                    local_port,
-                    mapped: Some(mapped),
-                    error: None,
-                };
+                return Probe { local_port, mapped: Some(mapped), error: None };
             }
         }
     }
-    Probe {
-        local_port,
-        mapped: None,
-        error: Some(format!(
-            "no answer from {STUN_SERVER} over UDP (UDP may be blocked)"
-        )),
-    }
+    Probe { local_port, mapped: None, error: Some(format!("no answer from {STUN_SERVER} over UDP (UDP may be blocked)")) }
 }
 
 #[cfg(test)]
@@ -167,10 +136,7 @@ mod tests {
         m.extend_from_slice(&[0x00, 0x20, 0, 8, 0, 1]);
         m.extend_from_slice(&port.to_be_bytes());
         m.extend_from_slice(&ip);
-        assert_eq!(
-            parse_response(&m, txid),
-            Some("203.0.113.9:54321".parse().unwrap())
-        );
+        assert_eq!(parse_response(&m, txid), Some("203.0.113.9:54321".parse().unwrap()));
         // Another transaction's answer is ignored.
         assert_eq!(parse_response(&m, [4; 12]), None);
     }
@@ -181,9 +147,6 @@ mod tests {
         let mut m = vec![0x01, 0x01, 0, 12, 0x21, 0x12, 0xA4, 0x42];
         m.extend_from_slice(&txid);
         m.extend_from_slice(&[0x00, 0x01, 0, 8, 0, 1, 0x1F, 0x90, 198, 51, 100, 7]);
-        assert_eq!(
-            parse_response(&m, txid),
-            Some("198.51.100.7:8080".parse().unwrap())
-        );
+        assert_eq!(parse_response(&m, txid), Some("198.51.100.7:8080".parse().unwrap()));
     }
 }

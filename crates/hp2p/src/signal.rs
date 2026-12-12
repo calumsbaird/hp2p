@@ -31,13 +31,9 @@ pub enum SignalMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         direct_only: bool,
     },
-    Answer {
-        sdp: String,
-    },
+    Answer { sdp: String },
     /// The other side couldn't set up WebRTC at all; carries a short reason.
-    Unavailable {
-        reason: String,
-    },
+    Unavailable { reason: String },
     /// From the answering side: please try WebRTC again (it came back from the background,
     /// or its network changed). Only the dialing side offers, so the two never offer at once.
     Retry,
@@ -68,9 +64,7 @@ pub async fn read(r: &mut iroh::endpoint::RecvStream) -> Result<SignalMsg> {
 pub fn candidate_types(sdp: &str) -> Vec<(String, String)> {
     let mut out = vec![];
     for line in sdp.lines() {
-        let Some(c) = line.trim().strip_prefix("a=candidate:") else {
-            continue;
-        };
+        let Some(c) = line.trim().strip_prefix("a=candidate:") else { continue };
         let f: Vec<&str> = c.split_whitespace().collect();
         // foundation component transport priority address port "typ" type ...
         if f.len() >= 8 && f[6] == "typ" {
@@ -93,9 +87,7 @@ pub fn candidate_types(sdp: &str) -> Vec<(String, String)> {
 pub fn srflx_ips(sdp: &str) -> Vec<String> {
     let mut out = vec![];
     for line in sdp.lines() {
-        let Some(c) = line.trim().strip_prefix("a=candidate:") else {
-            continue;
-        };
+        let Some(c) = line.trim().strip_prefix("a=candidate:") else { continue };
         let f: Vec<&str> = c.split_whitespace().collect();
         if f.len() >= 8 && f[6] == "typ" && f[7] == "srflx" && !out.iter().any(|x| x == f[4]) {
             out.push(f[4].to_string());
@@ -119,32 +111,15 @@ mod tests {
     fn parses_candidates() {
         let sdp = "v=0\r\na=candidate:1 1 udp 2130706431 192.168.1.2 5000 typ host\r\na=candidate:2 1 UDP 1694498815 1.2.3.4 6000 typ srflx raddr 0.0.0.0 rport 0\r\n";
         let c = super::candidate_types(sdp);
-        assert_eq!(
-            c,
-            vec![
-                ("host".into(), "udp".into()),
-                ("srflx".into(), "udp".into())
-            ]
-        );
-        let m = super::candidate_types(
-            "a=candidate:3 1 udp 2113937151 3f1c0b2e-1d.local 5000 typ host\r\n",
-        );
+        assert_eq!(c, vec![("host".into(), "udp".into()), ("srflx".into(), "udp".into())]);
+        let m = super::candidate_types("a=candidate:3 1 udp 2113937151 3f1c0b2e-1d.local 5000 typ host\r\n");
         assert_eq!(m, vec![("host-mdns".into(), "udp".into())]);
         let other = "a=candidate:9 1 udp 1 1.2.3.4 7000 typ srflx raddr 0.0.0.0 rport 0\r\n";
         assert_eq!(super::same_public_ip(sdp, other), Some(true));
-        assert_eq!(
-            super::same_public_ip(sdp, "a=candidate:9 1 udp 1 5.6.7.8 7000 typ srflx\r\n"),
-            Some(false)
-        );
+        assert_eq!(super::same_public_ip(sdp, "a=candidate:9 1 udp 1 5.6.7.8 7000 typ srflx\r\n"), Some(false));
         assert_eq!(super::same_public_ip(sdp, ""), None);
         // Older builds' offers carry no flag.
         let m: super::SignalMsg = serde_json::from_str(r#"{"type":"offer","sdp":"x"}"#).unwrap();
-        assert!(matches!(
-            m,
-            super::SignalMsg::Offer {
-                direct_only: false,
-                ..
-            }
-        ));
+        assert!(matches!(m, super::SignalMsg::Offer { direct_only: false, .. }));
     }
 }

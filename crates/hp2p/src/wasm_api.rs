@@ -34,10 +34,7 @@ fn err(e: anyhow::Error) -> JsError {
 /// Report a failure to the Worker in the background, then hand it to JavaScript.
 fn reported(worker: &str, code: &str, fallback_stage: &'static str, e: anyhow::Error) -> JsError {
     let stage = crate::errors::stage_of(&e, fallback_stage);
-    crate::errors::spawn_report(
-        worker,
-        crate::errors::ErrorReport::new(code, "browser", stage, &e),
-    );
+    crate::errors::spawn_report(worker, crate::errors::ErrorReport::new(code, "browser", stage, &e));
     err(e)
 }
 
@@ -53,12 +50,7 @@ pub fn set_error_reports(on: bool) {
 pub fn report_error(worker: String, code: String, stage: String, message: String) {
     crate::errors::spawn_report(
         &worker,
-        crate::errors::ErrorReport {
-            code,
-            component: "page".into(),
-            stage,
-            message,
-        },
+        crate::errors::ErrorReport { code, component: "page".into(), stage, message },
     );
 }
 
@@ -86,13 +78,7 @@ fn wrap(s: Session, on_event: Function) -> Hp2pSession {
             let _ = on_event.call1(&JsValue::NULL, &e.into());
         }
     });
-    Hp2pSession {
-        s,
-        pinger: Default::default(),
-        chat: Default::default(),
-        serving: RefCell::new(false),
-        pauses: Default::default(),
-    }
+    Hp2pSession { s, pinger: Default::default(), chat: Default::default(), serving: RefCell::new(false), pauses: Default::default() }
 }
 
 fn opts(worker: String, webrtc: Option<bool>) -> Options {
@@ -103,56 +89,27 @@ fn opts(worker: String, webrtc: Option<bool>) -> Options {
 
 /// Join with the code the other side shows (`42-maple-otter`).
 #[wasm_bindgen]
-pub async fn join(
-    worker: String,
-    code: String,
-    on_event: Function,
-    webrtc: Option<bool>,
-) -> Result<Hp2pSession, JsError> {
-    let s = crate::join(opts(worker.clone(), webrtc), &code)
-        .await
-        .map_err(|e| reported(&worker, "pair.join", "pairing", e))?;
+pub async fn join(worker: String, code: String, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
+    let s = crate::join(opts(worker.clone(), webrtc), &code).await.map_err(|e| reported(&worker, "pair.join", "pairing", e))?;
     Ok(wrap(s, on_event))
 }
 
 /// Host: `on_code` gets the code to show, then this resolves when the other side joins.
 #[wasm_bindgen]
-pub async fn host(
-    worker: String,
-    on_code: Function,
-    on_event: Function,
-    webrtc: Option<bool>,
-) -> Result<Hp2pSession, JsError> {
-    let h = crate::host(opts(worker.clone(), webrtc))
-        .await
-        .map_err(|e| reported(&worker, "pair.host", "pairing", e))?;
+pub async fn host(worker: String, on_code: Function, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
+    let h = crate::host(opts(worker.clone(), webrtc)).await.map_err(|e| reported(&worker, "pair.host", "pairing", e))?;
     let _ = on_code.call1(&JsValue::NULL, &h.code.to_string().into());
-    let s = h
-        .wait()
-        .await
-        .map_err(|e| reported(&worker, "pair.host", "pairing", e))?;
+    let s = h.wait().await.map_err(|e| reported(&worker, "pair.host", "pairing", e))?;
     Ok(wrap(s, on_event))
 }
 
 /// Reconnect to a device paired earlier, using the JSON from `pair_record()`. An empty
 /// `worker` uses the one saved in the record.
 #[wasm_bindgen]
-pub async fn reconnect(
-    worker: String,
-    record_json: String,
-    on_event: Function,
-    webrtc: Option<bool>,
-) -> Result<Hp2pSession, JsError> {
-    let rec: PairRecord =
-        serde_json::from_str(&record_json).map_err(|e| JsError::new(&e.to_string()))?;
-    let base = if worker.is_empty() {
-        rec.worker.clone()
-    } else {
-        worker.clone()
-    };
-    let s = crate::reconnect(opts(worker, webrtc), &rec)
-        .await
-        .map_err(|e| reported(&base, "session.reconnect", "relay", e))?;
+pub async fn reconnect(worker: String, record_json: String, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
+    let rec: PairRecord = serde_json::from_str(&record_json).map_err(|e| JsError::new(&e.to_string()))?;
+    let base = if worker.is_empty() { rec.worker.clone() } else { worker.clone() };
+    let s = crate::reconnect(opts(worker, webrtc), &rec).await.map_err(|e| reported(&base, "session.reconnect", "relay", e))?;
     Ok(wrap(s, on_event))
 }
 
@@ -209,13 +166,7 @@ impl Hp2pSession {
     /// Send a file. `on_progress` gets the bytes sent so far. Resolves with the
     /// milliseconds from opening the stream until the other side confirmed every byte.
     /// With an `id`, the transfer can be held and let go with `pause_transfer`.
-    pub async fn send_file(
-        &self,
-        name: String,
-        data: Vec<u8>,
-        on_progress: Option<Function>,
-        id: Option<String>,
-    ) -> Result<f64, JsError> {
+    pub async fn send_file(&self, name: String, data: Vec<u8>, on_progress: Option<Function>, id: Option<String>) -> Result<f64, JsError> {
         let (tx, rx) = tokio::sync::watch::channel(false);
         if let Some(id) = &id {
             self.pauses.borrow_mut().insert(id.clone(), tx);
@@ -358,9 +309,7 @@ async fn receive_file(
     let set = |o: &js_sys::Object, k: &str, v: JsValue| {
         let _ = js_sys::Reflect::set(o, &k.into(), &v);
     };
-    let Ok(h) = demo::read_file_header(&mut recv).await else {
-        return;
-    };
+    let Ok(h) = demo::read_file_header(&mut recv).await else { return };
     let keep = !h.is_speed_test();
     if keep && h.size > MAX_BROWSER_FILE {
         let o = file_info(&h, 0, true);
@@ -369,8 +318,7 @@ async fn receive_file(
         return;
     }
     call(&file_info(&h, 0, false));
-    let res =
-        demo::receive_file(send, recv, h.size, keep, |n| call(&file_info(&h, n, false))).await;
+    let res = demo::receive_file(send, recv, h.size, keep, |n| call(&file_info(&h, n, false))).await;
     match res {
         Ok((data, d)) => {
             let o = file_info(&h, h.size, true);

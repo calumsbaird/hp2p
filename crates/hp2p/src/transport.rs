@@ -42,10 +42,7 @@ fn parse_addr(addr: &CustomAddr) -> io::Result<EndpointId> {
     if addr.id() != WEBRTC_TRANSPORT_ID {
         return Err(io::Error::other("not a webrtc address"));
     }
-    let b: &[u8; 32] = addr
-        .data()
-        .try_into()
-        .map_err(|_| io::Error::other("bad address length"))?;
+    let b: &[u8; 32] = addr.data().try_into().map_err(|_| io::Error::other("bad address length"))?;
     EndpointId::from_bytes(b).map_err(|_| io::Error::other("bad endpoint id"))
 }
 
@@ -109,15 +106,7 @@ impl DataChannelTransport {
         let (tx, rx) = mpsc::channel(PEER_QUEUE);
         let token = LinkToken(tx.downgrade());
         self.peers.lock().unwrap().out.insert(peer, tx);
-        PeerLink {
-            peer,
-            outgoing: rx,
-            incoming: IncomingSink {
-                peer,
-                tx: self.in_tx.clone(),
-            },
-            token,
-        }
+        PeerLink { peer, outgoing: rx, incoming: IncomingSink { peer, tx: self.in_tx.clone() }, token }
     }
 
     /// Forget a peer's link (its data channel closed). iroh's path to it then fails and the
@@ -140,16 +129,8 @@ impl DataChannelTransport {
 
 impl CustomTransport for DataChannelTransport {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
-        let rx = self
-            .in_rx
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| io::Error::other("already bound"))?;
-        Ok(Box::new(DcEndpoint {
-            t: self.clone(),
-            rx,
-        }))
+        let rx = self.in_rx.lock().unwrap().take().ok_or_else(|| io::Error::other("already bound"))?;
+        Ok(Box::new(DcEndpoint { t: self.clone(), rx }))
     }
 }
 
@@ -165,9 +146,7 @@ impl CustomEndpoint for DcEndpoint {
     }
 
     fn create_sender(&self) -> Arc<dyn CustomSender> {
-        Arc::new(DcSender {
-            peers: self.t.peers.clone(),
-        })
+        Arc::new(DcSender { peers: self.t.peers.clone() })
     }
 
     fn poll_recv(
@@ -186,9 +165,7 @@ impl CustomEndpoint for DcEndpoint {
             let item = if count == 0 {
                 match self.rx.poll_recv(cx) {
                     Poll::Ready(Some(i)) => i,
-                    Poll::Ready(None) => {
-                        return Poll::Ready(Err(io::Error::other("transport closed")));
-                    }
+                    Poll::Ready(None) => return Poll::Ready(Err(io::Error::other("transport closed"))),
                     Poll::Pending => return Poll::Pending,
                 }
             } else {
@@ -207,11 +184,7 @@ impl CustomEndpoint for DcEndpoint {
             recv_infos[count] = RecvInfo::new(webrtc_addr(from), Some(webrtc_addr(self.t.me)));
             count += 1;
         }
-        if count == 0 {
-            Poll::Pending
-        } else {
-            Poll::Ready(Ok(count))
-        }
+        if count == 0 { Poll::Pending } else { Poll::Ready(Ok(count)) }
     }
 }
 
@@ -235,25 +208,14 @@ impl CustomSender for DcSender {
         let peer = parse_addr(dst)?;
         let tx = match self.peers.lock().unwrap().out.get(&peer) {
             Some(tx) => tx.clone(),
-            None => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "no data channel to peer",
-                )));
-            }
+            None => return Poll::Ready(Err(io::Error::new(io::ErrorKind::NotConnected, "no data channel to peer"))),
         };
-        let seg = transmit
-            .segment_size
-            .unwrap_or(transmit.contents.len())
-            .max(1);
+        let seg = transmit.segment_size.unwrap_or(transmit.contents.len()).max(1);
         for chunk in transmit.contents.chunks(seg) {
             match tx.try_send(Bytes::copy_from_slice(chunk)) {
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "data channel closed",
-                    )));
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::NotConnected, "data channel closed")));
                 }
             }
         }

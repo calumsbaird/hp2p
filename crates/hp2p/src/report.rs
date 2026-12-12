@@ -189,31 +189,21 @@ impl PairStat {
 /// Which way direct checks get lost, and why where it can tell.
 /// `remote_kinds` are the candidate kinds the other side offered ("host-mdns", "srflx"...),
 /// `same_public_ip` whether both sides' reflexive addresses are the same IP.
-pub fn diagnose_direct(
-    pairs: &[PairStat],
-    remote_kinds: &[String],
-    same_public_ip: Option<bool>,
-) -> (String, Vec<String>) {
+pub fn diagnose_direct(pairs: &[PairStat], remote_kinds: &[String], same_public_ip: Option<bool>) -> (String, Vec<String>) {
     let mut notes = vec![];
     let direct: Vec<&PairStat> = pairs.iter().filter(|p| p.is_direct()).collect();
     let has_kind = |k: &str| remote_kinds.iter().any(|x| x.starts_with(k));
     // mDNS: they offered a hidden local address, but no pair uses a plain one of theirs.
-    if has_kind("host-mdns")
-        && !has_kind("host/")
-        && !pairs.iter().any(|p| p.remote.starts_with("host"))
-    {
+    if has_kind("host-mdns") && !has_kind("host/") && !pairs.iter().any(|p| p.remote.starts_with("host")) {
         notes.push("couldn't resolve the other device's .local name (mDNS), so its local address was unusable".into());
     }
     let sent: u32 = direct.iter().map(|p| p.sent).sum();
     let answered: u32 = direct.iter().map(|p| p.answered).sum();
     let received: u32 = direct.iter().map(|p| p.received).sum();
-    let srflx_lost =
-        direct.iter().any(|p| {
-            p.local.starts_with("srflx")
-                && p.remote.starts_with("srflx")
-                && p.sent > 0
-                && p.answered == 0
-        }) || (direct.iter().any(|p| p.remote.starts_with("srflx")) && answered == 0 && sent > 0);
+    let srflx_lost = direct
+        .iter()
+        .any(|p| p.local.starts_with("srflx") && p.remote.starts_with("srflx") && p.sent > 0 && p.answered == 0)
+        || (direct.iter().any(|p| p.remote.starts_with("srflx")) && answered == 0 && sent > 0);
     if same_public_ip == Some(true) {
         if srflx_lost {
             notes.push("both devices share one public address and the router doesn't loop traffic back to itself (no NAT hairpin)".into());
@@ -246,21 +236,9 @@ pub fn diagnose_direct(
 }
 
 impl ConnectionReport {
-    pub fn set(
-        &mut self,
-        route: &str,
-        state: RouteState,
-        reason: Option<String>,
-        rtt_ms: Option<f64>,
-    ) {
+    pub fn set(&mut self, route: &str, state: RouteState, reason: Option<String>, rtt_ms: Option<f64>) {
         let now = self.t0.map(|t| t.elapsed().as_secs_f64() * 1000.0);
-        let mut r = Route {
-            route: route.into(),
-            state,
-            reason,
-            rtt_ms,
-            at_ms: now,
-        };
+        let mut r = Route { route: route.into(), state, reason, rtt_ms, at_ms: now };
         if let Some(e) = self.routes.iter_mut().find(|x| x.route == route) {
             // Keep the time the route first reached this state.
             if e.state == state {
@@ -277,23 +255,10 @@ impl ConnectionReport {
         if self.state == to && !self.history.is_empty() {
             return false;
         }
-        let at_ms = self
-            .t0
-            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
+        let at_ms = self.t0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
         self.state = to;
-        let why = why.map(|w| {
-            if w.chars().count() > 120 {
-                w.chars().take(119).chain(['…']).collect()
-            } else {
-                w
-            }
-        });
-        self.history.push(StateChange {
-            state: to,
-            at_ms,
-            why,
-        });
+        let why = why.map(|w| if w.chars().count() > 120 { w.chars().take(119).chain(['…']).collect() } else { w });
+        self.history.push(StateChange { state: to, at_ms, why });
         if self.history.len() > 24 {
             self.history.remove(0);
         }
@@ -320,11 +285,7 @@ impl ConnectionReport {
             s += &format!(", key exchange {kx}");
         }
         for r in &self.routes {
-            s += &format!(
-                "\n  {:<16} {:<9}",
-                r.route,
-                format!("{:?}", r.state).to_lowercase()
-            );
+            s += &format!("\n  {:<16} {:<9}", r.route, format!("{:?}", r.state).to_lowercase());
             if let Some(rtt) = r.rtt_ms {
                 s += &format!(" rtt {rtt:.1} ms");
             }
@@ -372,49 +333,26 @@ mod tests {
 
     #[test]
     fn routes_carry_when_they_changed() {
-        let mut r = ConnectionReport {
-            t0: Some(web_time::Instant::now()),
-            ..Default::default()
-        };
+        let mut r = ConnectionReport { t0: Some(web_time::Instant::now()), ..Default::default() };
         r.set("webrtc", RouteState::Pending, None, None);
         let first = r.routes[0].at_ms.expect("timed");
         std::thread::sleep(std::time::Duration::from_millis(20));
-        r.set(
-            "webrtc",
-            RouteState::Pending,
-            Some("still trying".into()),
-            None,
-        );
+        r.set("webrtc", RouteState::Pending, Some("still trying".into()), None);
         assert_eq!(r.routes[0].at_ms, Some(first), "same state keeps its time");
         r.set("webrtc", RouteState::Ok, None, None);
-        assert!(
-            r.routes[0].at_ms.unwrap() >= first + 15.0,
-            "a new state gets a new time"
-        );
+        assert!(r.routes[0].at_ms.unwrap() >= first + 15.0, "a new state gets a new time");
         let json = serde_json::to_value(&r).unwrap();
         assert!(json.get("t0").is_none());
         assert!(json["routes"][0]["at_ms"].is_number());
     }
 
     fn pair(l: &str, r: &str, state: &str, sent: u32, answered: u32, received: u32) -> PairStat {
-        PairStat {
-            local: l.into(),
-            remote: r.into(),
-            state: state.into(),
-            sent,
-            answered,
-            received,
-            ..Default::default()
-        }
+        PairStat { local: l.into(), remote: r.into(), state: state.into(), sent, answered, received, ..Default::default() }
     }
 
     #[test]
     fn diagnoses_direction_and_cause() {
-        let kinds = vec![
-            "host-mdns/udp".to_string(),
-            "srflx/udp".into(),
-            "relay/udp".into(),
-        ];
+        let kinds = vec!["host-mdns/udp".to_string(), "srflx/udp".into(), "relay/udp".into()];
         // Calum's case: TURN works, srflx to srflx gets nothing either way, same public IP.
         let pairs = vec![
             pair("relay/udp", "srflx/udp", "succeeded", 3, 3, 2),
@@ -425,31 +363,17 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("mDNS")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("hairpin")), "{notes:?}");
         // One way only.
-        let (v, _) = diagnose_direct(
-            &[pair("srflx/udp", "srflx/udp", "in-progress", 5, 0, 4)],
-            &kinds,
-            None,
-        );
+        let (v, _) = diagnose_direct(&[pair("srflx/udp", "srflx/udp", "in-progress", 5, 0, 4)], &kinds, None);
         assert!(v.starts_with("their checks reach us"), "{v}");
-        let (v, _) = diagnose_direct(
-            &[pair("host/udp", "prflx/udp", "succeeded", 2, 2, 2)],
-            &kinds,
-            None,
-        );
+        let (v, _) = diagnose_direct(&[pair("host/udp", "prflx/udp", "succeeded", 2, 2, 2)], &kinds, None);
         assert!(v.contains("TURN was chosen"), "{v}");
     }
 
     #[test]
     fn state_machine_records_each_change_once() {
-        let mut r = ConnectionReport {
-            t0: Some(web_time::Instant::now()),
-            ..Default::default()
-        };
+        let mut r = ConnectionReport { t0: Some(web_time::Instant::now()), ..Default::default() };
         assert!(r.transition(ConnState::Relay, None));
-        assert!(
-            !r.transition(ConnState::Relay, None),
-            "same state twice is one step"
-        );
+        assert!(!r.transition(ConnState::Relay, None), "same state twice is one step");
         assert!(r.transition(ConnState::Upgrading, Some("webrtc attempt 1".into())));
         assert!(r.transition(ConnState::Turn, None));
         assert_eq!(r.history.len(), 3);

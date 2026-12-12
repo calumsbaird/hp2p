@@ -10,9 +10,8 @@ use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    MessageEvent, RtcConfiguration, RtcDataChannel, RtcDataChannelEvent, RtcDataChannelInit,
-    RtcDataChannelType, RtcIceGatheringState, RtcIceServer, RtcPeerConnection, RtcSdpType,
-    RtcSessionDescriptionInit,
+    MessageEvent, RtcConfiguration, RtcDataChannel, RtcDataChannelEvent, RtcDataChannelInit, RtcDataChannelType,
+    RtcIceGatheringState, RtcIceServer, RtcPeerConnection, RtcSdpType, RtcSessionDescriptionInit,
 };
 
 use crate::{pairing::MailboxSocket, session::IceServer, transport::DataChannelTransport};
@@ -28,22 +27,14 @@ pub fn spawn<F: std::future::Future<Output = ()> + 'static>(f: F) {
 pub async fn sleep(d: Duration) {
     let ms = d.as_millis().min(i32::MAX as u128) as i32;
     let p = Promise::new(&mut |resolve, _| {
-        let set_timeout: Function = Reflect::get(&js_sys::global(), &"setTimeout".into())
-            .unwrap()
-            .into();
+        let set_timeout: Function = Reflect::get(&js_sys::global(), &"setTimeout".into()).unwrap().into();
         let _ = set_timeout.call2(&JsValue::NULL, &resolve, &ms.into());
     });
     let _ = JsFuture::from(p).await;
 }
 
-async fn fetch_json(
-    url: &str,
-    method: &str,
-    body: Option<&serde_json::Value>,
-) -> Result<serde_json::Value> {
-    let fetch: Function = Reflect::get(&js_sys::global(), &"fetch".into())
-        .map_err(js_err)?
-        .into();
+async fn fetch_json(url: &str, method: &str, body: Option<&serde_json::Value>) -> Result<serde_json::Value> {
+    let fetch: Function = Reflect::get(&js_sys::global(), &"fetch".into()).map_err(js_err)?.into();
     let init = Object::new();
     Reflect::set(&init, &"method".into(), &method.into()).map_err(js_err)?;
     if let Some(b) = body {
@@ -52,61 +43,35 @@ async fn fetch_json(
         Reflect::set(&h, &"content-type".into(), &"application/json".into()).map_err(js_err)?;
         Reflect::set(&init, &"headers".into(), &h).map_err(js_err)?;
     }
-    let resp = JsFuture::from(Promise::from(
-        fetch
-            .call2(&JsValue::NULL, &url.into(), &init)
-            .map_err(js_err)?,
-    ))
-    .await
-    .map_err(js_err)?;
-    let status = Reflect::get(&resp, &"status".into())
-        .map_err(js_err)?
-        .as_f64()
-        .unwrap_or(0.0) as u16;
-    let text_fn: Function = Reflect::get(&resp, &"text".into()).map_err(js_err)?.into();
-    let text = JsFuture::from(Promise::from(text_fn.call0(&resp).map_err(js_err)?))
+    let resp = JsFuture::from(Promise::from(fetch.call2(&JsValue::NULL, &url.into(), &init).map_err(js_err)?))
         .await
         .map_err(js_err)?;
+    let status = Reflect::get(&resp, &"status".into()).map_err(js_err)?.as_f64().unwrap_or(0.0) as u16;
+    let text_fn: Function = Reflect::get(&resp, &"text".into()).map_err(js_err)?.into();
+    let text = JsFuture::from(Promise::from(text_fn.call0(&resp).map_err(js_err)?)).await.map_err(js_err)?;
     let text = text.as_string().unwrap_or_default();
     if !(200..300).contains(&status) {
         bail!("{method} {url}: {status}: {text}");
     }
-    if text.is_empty() {
-        Ok(serde_json::Value::Null)
-    } else {
-        Ok(serde_json::from_str(&text)?)
-    }
+    if text.is_empty() { Ok(serde_json::Value::Null) } else { Ok(serde_json::from_str(&text)?) }
 }
 
 async fn fetch_bytes(url: &str, method: &str, body: Option<Vec<u8>>) -> Result<Vec<u8>> {
-    let fetch: Function = Reflect::get(&js_sys::global(), &"fetch".into())
-        .map_err(js_err)?
-        .into();
+    let fetch: Function = Reflect::get(&js_sys::global(), &"fetch".into()).map_err(js_err)?.into();
     let init = Object::new();
     Reflect::set(&init, &"method".into(), &method.into()).map_err(js_err)?;
     if let Some(b) = body {
         Reflect::set(&init, &"body".into(), &Uint8Array::from(&b[..])).map_err(js_err)?;
     }
-    let resp = JsFuture::from(Promise::from(
-        fetch
-            .call2(&JsValue::NULL, &url.into(), &init)
-            .map_err(js_err)?,
-    ))
-    .await
-    .map_err(js_err)?;
-    let status = Reflect::get(&resp, &"status".into())
-        .map_err(js_err)?
-        .as_f64()
-        .unwrap_or(0.0) as u16;
+    let resp = JsFuture::from(Promise::from(fetch.call2(&JsValue::NULL, &url.into(), &init).map_err(js_err)?))
+        .await
+        .map_err(js_err)?;
+    let status = Reflect::get(&resp, &"status".into()).map_err(js_err)?.as_f64().unwrap_or(0.0) as u16;
     if !(200..300).contains(&status) {
         bail!("{method} {url}: {status}");
     }
-    let ab: Function = Reflect::get(&resp, &"arrayBuffer".into())
-        .map_err(js_err)?
-        .into();
-    let buf = JsFuture::from(Promise::from(ab.call0(&resp).map_err(js_err)?))
-        .await
-        .map_err(js_err)?;
+    let ab: Function = Reflect::get(&resp, &"arrayBuffer".into()).map_err(js_err)?.into();
+    let buf = JsFuture::from(Promise::from(ab.call0(&resp).map_err(js_err)?)).await.map_err(js_err)?;
     Ok(Uint8Array::new(&buf).to_vec())
 }
 
@@ -221,17 +186,11 @@ impl RtcPeer {
         let pc = RtcPeerConnection::new_with_configuration(&cfg).map_err(js_err)?;
         let incoming_dc = Rc::new(RefCell::new(None));
         let slot = incoming_dc.clone();
-        let ondc =
-            Closure::<dyn FnMut(RtcDataChannelEvent)>::new(move |ev: RtcDataChannelEvent| {
-                *slot.borrow_mut() = Some(ev.channel());
-            });
+        let ondc = Closure::<dyn FnMut(RtcDataChannelEvent)>::new(move |ev: RtcDataChannelEvent| {
+            *slot.borrow_mut() = Some(ev.channel());
+        });
         pc.set_ondatachannel(Some(ondc.as_ref().unchecked_ref()));
-        Ok(Self {
-            pc,
-            dc: None,
-            incoming_dc,
-            _ondc: ondc,
-        })
+        Ok(Self { pc, dc: None, incoming_dc, _ondc: ondc })
     }
 
     async fn wait_gathered(&self) -> Result<String> {
@@ -244,11 +203,7 @@ impl RtcPeer {
             if self.pc.ice_gathering_state() == RtcIceGatheringState::Complete {
                 break;
             }
-            let sdp = self
-                .pc
-                .local_description()
-                .map(|d| d.sdp())
-                .unwrap_or_default();
+            let sdp = self.pc.local_description().map(|d| d.sdp()).unwrap_or_default();
             if sdp.contains(" typ relay") {
                 if sdp.contains(" typ srflx") {
                     break;
@@ -260,11 +215,7 @@ impl RtcPeer {
             }
             sleep(Duration::from_millis(50)).await;
         }
-        Ok(self
-            .pc
-            .local_description()
-            .ok_or_else(|| anyhow!("no local description"))?
-            .sdp())
+        Ok(self.pc.local_description().ok_or_else(|| anyhow!("no local description"))?.sdp())
     }
 
     /// Close the peer connection (and give up any TURN allocation it holds).
@@ -276,24 +227,17 @@ impl RtcPeer {
     }
 
     async fn set_local(&self, desc: JsValue, ty: RtcSdpType) -> Result<()> {
-        let sdp = Reflect::get(&desc, &"sdp".into())
-            .map_err(js_err)?
-            .as_string()
-            .unwrap_or_default();
+        let sdp = Reflect::get(&desc, &"sdp".into()).map_err(js_err)?.as_string().unwrap_or_default();
         let init = RtcSessionDescriptionInit::new(ty);
         init.set_sdp(&sdp);
-        JsFuture::from(self.pc.set_local_description(&init))
-            .await
-            .map_err(js_err)?;
+        JsFuture::from(self.pc.set_local_description(&init)).await.map_err(js_err)?;
         Ok(())
     }
 
     async fn set_remote(&self, sdp: String, ty: RtcSdpType) -> Result<()> {
         let init = RtcSessionDescriptionInit::new(ty);
         init.set_sdp(&sdp);
-        JsFuture::from(self.pc.set_remote_description(&init))
-            .await
-            .map_err(js_err)?;
+        JsFuture::from(self.pc.set_remote_description(&init)).await.map_err(js_err)?;
         Ok(())
     }
 
@@ -301,22 +245,15 @@ impl RtcPeer {
         let init = RtcDataChannelInit::new();
         init.set_ordered(false);
         init.set_max_retransmits(0);
-        self.dc = Some(
-            self.pc
-                .create_data_channel_with_data_channel_dict("iroh", &init),
-        );
-        let offer = JsFuture::from(self.pc.create_offer())
-            .await
-            .map_err(js_err)?;
+        self.dc = Some(self.pc.create_data_channel_with_data_channel_dict("iroh", &init));
+        let offer = JsFuture::from(self.pc.create_offer()).await.map_err(js_err)?;
         self.set_local(offer, RtcSdpType::Offer).await?;
         self.wait_gathered().await
     }
 
     pub async fn answer(&mut self, offer: String) -> Result<String> {
         self.set_remote(offer, RtcSdpType::Offer).await?;
-        let answer = JsFuture::from(self.pc.create_answer())
-            .await
-            .map_err(js_err)?;
+        let answer = JsFuture::from(self.pc.create_answer()).await.map_err(js_err)?;
         self.set_local(answer, RtcSdpType::Answer).await?;
         self.wait_gathered().await
     }
@@ -325,12 +262,7 @@ impl RtcPeer {
         self.set_remote(answer, RtcSdpType::Answer).await
     }
 
-    pub async fn run_channel(
-        &mut self,
-        transport: DataChannelTransport,
-        peer: EndpointId,
-        timeout: Duration,
-    ) -> Result<()> {
+    pub async fn run_channel(&mut self, transport: DataChannelTransport, peer: EndpointId, timeout: Duration) -> Result<()> {
         let steps = (timeout.as_millis() / 50) as usize;
         let mut dc = self.dc.clone();
         let mut i = 0;
@@ -393,17 +325,12 @@ impl RtcPeer {
     /// Every candidate pair from getStats(), with the checks each way. Candidate kinds
     /// and protocols only, never addresses. At most 16, the busiest first.
     pub async fn pair_stats(&self) -> Vec<crate::report::PairStat> {
-        let Some(all) = self.stats().await else {
-            return vec![];
-        };
-        let get =
-            |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_string());
+        let Some(all) = self.stats().await else { return vec![] };
+        let get = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_string());
         let num = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_f64());
         let kind = |id: Option<String>| -> String {
             let Some(id) = id else { return "?".into() };
-            let Some(c) = all.iter().find(|s| get(s, "id").as_deref() == Some(&id)) else {
-                return "?".into();
-            };
+            let Some(c) = all.iter().find(|s| get(s, "id").as_deref() == Some(&id)) else { return "?".into() };
             let mut ty = get(c, "candidateType").unwrap_or_else(|| "?".into());
             // An mDNS name that resolved still reads "host"; one we never learned shows up
             // as the address the checks came from ("prflx").
@@ -419,10 +346,7 @@ impl RtcPeer {
                 local: kind(get(p, "localCandidateId")),
                 remote: kind(get(p, "remoteCandidateId")),
                 state: get(p, "state").unwrap_or_default(),
-                nominated: Reflect::get(p, &"nominated".into())
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                nominated: Reflect::get(p, &"nominated".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false),
                 sent: num(p, "requestsSent").unwrap_or(0.0) as u32,
                 answered: num(p, "responsesReceived").unwrap_or(0.0) as u32,
                 received: num(p, "requestsReceived").unwrap_or(0.0) as u32,
@@ -452,15 +376,9 @@ impl RtcPeer {
     /// the Worker.
     pub async fn path_detail(&self) -> Option<serde_json::Value> {
         let all = self.stats().await?;
-        let get =
-            |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_string());
+        let get = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_string());
         let num = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_f64());
-        let flag = |o: &JsValue, k: &str| {
-            Reflect::get(o, &k.into())
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        };
+        let flag = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_bool()).unwrap_or(false);
         // The transport's selectedCandidatePairId where the browser gives it, else the
         // nominated pair that succeeded.
         let sel_id = all
@@ -471,16 +389,11 @@ impl RtcPeer {
             get(s, "type").as_deref() == Some("candidate-pair")
                 && match &sel_id {
                     Some(id) => get(s, "id").as_deref() == Some(id.as_str()),
-                    None => {
-                        get(s, "state").as_deref() == Some("succeeded")
-                            && (flag(s, "nominated") || flag(s, "selected"))
-                    }
+                    None => get(s, "state").as_deref() == Some("succeeded") && (flag(s, "nominated") || flag(s, "selected")),
                 }
         })?;
         let cand = |id: Option<String>| -> serde_json::Value {
-            let Some(c) =
-                id.and_then(|id| all.iter().find(|s| get(s, "id").as_deref() == Some(&id)))
-            else {
+            let Some(c) = id.and_then(|id| all.iter().find(|s| get(s, "id").as_deref() == Some(&id))) else {
                 return serde_json::Value::Null;
             };
             serde_json::json!({
@@ -503,29 +416,17 @@ impl RtcPeer {
     /// Local and remote candidate types of the selected pair, from getStats().
     pub async fn selected_pair(&self) -> Option<(String, String)> {
         let all = self.stats().await?;
-        let get =
-            |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_string());
+        let get = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_string());
         let pair = all.iter().find(|s| {
             get(s, "type").as_deref() == Some("candidate-pair")
                 && get(s, "state").as_deref() == Some("succeeded")
-                && (Reflect::get(s, &"nominated".into())
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                    || Reflect::get(s, &"selected".into())
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false))
+                && (Reflect::get(s, &"nominated".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+                    || Reflect::get(s, &"selected".into()).ok().and_then(|v| v.as_bool()).unwrap_or(false))
         })?;
         let ty = |id: Option<String>| {
             let id = id?;
-            all.iter()
-                .find(|s| get(s, "id").as_deref() == Some(&id))
-                .and_then(|s| get(s, "candidateType"))
+            all.iter().find(|s| get(s, "id").as_deref() == Some(&id)).and_then(|s| get(s, "candidateType"))
         };
-        Some((
-            ty(get(pair, "localCandidateId"))?,
-            ty(get(pair, "remoteCandidateId"))?,
-        ))
+        Some((ty(get(pair, "localCandidateId"))?, ty(get(pair, "remoteCandidateId"))?))
     }
 }

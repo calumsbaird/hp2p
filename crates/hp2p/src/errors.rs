@@ -38,10 +38,7 @@ pub fn set_enabled(on: bool) {
 pub fn enabled() -> bool {
     #[cfg(not(target_family = "wasm"))]
     for k in ["HP2P_NO_REPORTS", "HP2P_NO_ERROR_REPORTS"] {
-        if std::env::var(k)
-            .map(|v| !v.is_empty() && v != "0")
-            .unwrap_or(false)
-        {
+        if std::env::var(k).map(|v| !v.is_empty() && v != "0").unwrap_or(false) {
             return false;
         }
     }
@@ -71,10 +68,7 @@ pub fn log(line: impl Into<String>) {
 /// The last lines of the log, oldest first.
 pub fn tail() -> Vec<String> {
     let l = LOG.lock().unwrap();
-    l.iter()
-        .skip(l.len().saturating_sub(SEND_LINES))
-        .cloned()
-        .collect()
+    l.iter().skip(l.len().saturating_sub(SEND_LINES)).cloned().collect()
 }
 
 fn platform() -> String {
@@ -103,12 +97,7 @@ pub struct ErrorReport {
 
 impl ErrorReport {
     pub fn new(code: &str, component: &str, stage: &str, err: &anyhow::Error) -> Self {
-        Self {
-            code: code.into(),
-            component: component.into(),
-            stage: stage.into(),
-            message: format!("{err:#}"),
-        }
+        Self { code: code.into(), component: component.into(), stage: stage.into(), message: format!("{err:#}") }
     }
 }
 

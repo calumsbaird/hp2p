@@ -52,21 +52,12 @@ pub fn describe_user_agent(ua: &str) -> String {
             break;
         }
     }
-    if os.is_empty() {
-        name
-    } else {
-        format!("{name} on {os}")
-    }
+    if os.is_empty() { name } else { format!("{name} on {os}") }
 }
 
 /// Keep a description from the peer short and printable.
 pub fn clean(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_LEN)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    s.chars().filter(|c| !c.is_control()).take(MAX_LEN).collect::<String>().trim().to_string()
 }
 
 #[cfg(test)]
@@ -96,14 +87,8 @@ mod tests {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
                 "Edge 158 on Windows",
             ),
-            (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 15.1; rv:146.0) Gecko/20100101 Firefox/146.0",
-                "Firefox 146 on Mac",
-            ),
-            (
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/158.0 Mobile/15E148 Safari/604.1",
-                "Chrome 158 on iPhone",
-            ),
+            ("Mozilla/5.0 (Macintosh; Intel Mac OS X 15.1; rv:146.0) Gecko/20100101 Firefox/146.0", "Firefox 146 on Mac"),
+            ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/158.0 Mobile/15E148 Safari/604.1", "Chrome 158 on iPhone"),
             ("something else", "Browser"),
         ];
         for (ua, want) in cases {

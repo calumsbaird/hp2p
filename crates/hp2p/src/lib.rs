@@ -37,9 +37,5 @@ pub use session::{Hosting, IceServer, Options, PairRecord, Session, host, join, 
 /// An SVG QR code for an invite link.
 pub fn qr_svg(text: &str) -> anyhow::Result<String> {
     let code = qrcode::QrCode::new(text.as_bytes())?;
-    Ok(code
-        .render::<qrcode::render::svg::Color>()
-        .min_dimensions(200, 200)
-        .quiet_zone(true)
-        .build())
+    Ok(code.render::<qrcode::render::svg::Color>().min_dimensions(200, 200).quiet_zone(true).build())
 }

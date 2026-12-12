@@ -24,8 +24,8 @@ use web_time::Instant;
 
 use crate::{
     pairing::{self, AnyMailbox, Code, Paired, PollMailbox},
-    platform::{self, RtcPeer},
     poll::{POLL_TRANSPORT_ID, PollRelay, poll_transport_addr},
+    platform::{self, RtcPeer},
     report::{ConnState, ConnectionReport, IceSummary, PairStat, RouteState},
     signal::{self, STREAM_APP, STREAM_HELLO, STREAM_SIGNAL, SignalMsg},
     transport::{DataChannelTransport, WEBRTC_TRANSPORT_ID, webrtc_transport_addr},
@@ -77,34 +77,18 @@ pub struct Options {
 
 impl Options {
     pub fn new(worker: impl Into<String>) -> Self {
-        Self {
-            worker: worker.into(),
-            webrtc: true,
-            iroh_direct: true,
-            webrtc_timeout: Duration::from_secs(15),
-            websocket_timeout: Duration::from_secs(3),
-            proxy: None,
-            secret_key: None,
-        }
+        Self { worker: worker.into(), webrtc: true, iroh_direct: true, webrtc_timeout: Duration::from_secs(15), websocket_timeout: Duration::from_secs(3), proxy: None, secret_key: None }
     }
     /// The Worker's base URL; [`crate::DEFAULT_WORKER`] when none was given.
     pub fn base(&self) -> String {
-        let w = if self.worker.trim().is_empty() {
-            crate::DEFAULT_WORKER
-        } else {
-            self.worker.as_str()
-        };
+        let w = if self.worker.trim().is_empty() { crate::DEFAULT_WORKER } else { self.worker.as_str() };
         w.trim_end_matches('/').to_string()
     }
     fn ws_base(&self) -> String {
         let b = self.base();
-        if let Some(r) = b.strip_prefix("https://") {
-            format!("wss://{r}")
-        } else if let Some(r) = b.strip_prefix("http://") {
-            format!("ws://{r}")
-        } else {
-            b
-        }
+        if let Some(r) = b.strip_prefix("https://") { format!("wss://{r}") }
+        else if let Some(r) = b.strip_prefix("http://") { format!("ws://{r}") }
+        else { b }
     }
 }
 
@@ -137,53 +121,30 @@ async fn open_mailbox(opts: &Options, nameplate: u32) -> Result<AnyMailbox> {
         Some(Err(e)) => tracing::info!("pairing mailbox WebSocket failed, polling instead: {e:#}"),
         None => tracing::info!("pairing mailbox WebSocket timed out, polling instead"),
     }
-    Ok(AnyMailbox::Polling(
-        PollMailbox::join(&format!("{}/pair/{nameplate}", opts.base())).await?,
-    ))
+    Ok(AnyMailbox::Polling(PollMailbox::join(&format!("{}/pair/{nameplate}", opts.base())).await?))
 }
 
 /// Reserve a code on the Worker. Show `code` to the user, then call [`Hosting::wait`].
 pub async fn host(opts: Options) -> Result<Hosting> {
     use_proxy(&opts);
     let pairing = crate::errors::Stage("pairing");
-    let v = platform::http_post_json(
-        &format!("{}/pair/allocate", opts.base()),
-        &serde_json::json!({}),
-    )
-    .await
-    .context(pairing)?;
-    let n: u32 = v["nameplate"]
-        .as_str()
-        .ok_or_else(|| anyhow!("no nameplate"))
-        .context(pairing)?
-        .parse()
+    let v = platform::http_post_json(&format!("{}/pair/allocate", opts.base()), &serde_json::json!({}))
+        .await
         .context(pairing)?;
+    let n: u32 = v["nameplate"].as_str().ok_or_else(|| anyhow!("no nameplate")).context(pairing)?.parse().context(pairing)?;
     let code = Code::random(n);
     let mailbox = open_mailbox(&opts, n).await.context(pairing)?;
     let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
-    Ok(Hosting {
-        code,
-        mailbox,
-        sk,
-        opts,
-    })
+    Ok(Hosting { code, mailbox, sk, opts })
 }
 
 impl Hosting {
     pub async fn wait(mut self) -> Result<Session> {
-        let paired = pairing::run(
-            &mut self.mailbox,
-            &self.code,
-            true,
-            self.sk.public(),
-            IS_BROWSER,
-        )
-        .await
-        .context(crate::errors::Stage("pairing"))?;
-        drop(self.mailbox);
-        Session::establish(self.opts, self.sk, paired)
+        let paired = pairing::run(&mut self.mailbox, &self.code, true, self.sk.public(), IS_BROWSER)
             .await
-            .context(crate::errors::Stage("relay"))
+            .context(crate::errors::Stage("pairing"))?;
+        drop(self.mailbox);
+        Session::establish(self.opts, self.sk, paired).await.context(crate::errors::Stage("relay"))
     }
 }
 
@@ -193,13 +154,9 @@ pub async fn join(opts: Options, code: &str) -> Result<Session> {
     let code = Code::parse(code).context(pairing)?;
     let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
     let mut mb = open_mailbox(&opts, code.nameplate).await.context(pairing)?;
-    let paired = pairing::run(&mut mb, &code, false, sk.public(), IS_BROWSER)
-        .await
-        .context(pairing)?;
+    let paired = pairing::run(&mut mb, &code, false, sk.public(), IS_BROWSER).await.context(pairing)?;
     drop(mb);
-    Session::establish(opts, sk, paired)
-        .await
-        .context(crate::errors::Stage("relay"))
+    Session::establish(opts, sk, paired).await.context(crate::errors::Stage("relay"))
 }
 
 /// A pairing to keep: enough to reconnect later with no code. Both sides pin each other's
@@ -242,12 +199,7 @@ impl PairRecord {
             "join" => "join",
             r => bail!("unknown role {r}"),
         };
-        Ok(Paired {
-            room: self.room.clone(),
-            peer: self.peer.parse()?,
-            role,
-            peer_is_browser: self.peer_is_browser,
-        })
+        Ok(Paired { room: self.room.clone(), peer: self.peer.parse()?, role, peer_is_browser: self.peer_is_browser })
     }
     fn secret(&self) -> Result<SecretKey> {
         let b: [u8; 32] = data_encoding::HEXLOWER
@@ -318,12 +270,7 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// means its old connection is dead even if QUIC hasn't noticed yet (that takes up to
 /// [`SESSION_GRACE`]): keep the new connection and close the old one. Anyone else is
 /// turned away, as when the session started.
-async fn watch_newer(
-    endpoint: Endpoint,
-    peer: EndpointId,
-    current: Connection,
-    slot: Arc<Mutex<Option<Connection>>>,
-) {
+async fn watch_newer(endpoint: Endpoint, peer: EndpointId, current: Connection, slot: Arc<Mutex<Option<Connection>>>) {
     use futures::future::{Either, select};
     loop {
         let incoming = {
@@ -388,11 +335,7 @@ impl Ctx {
         let why = why.into();
         let (from, moved) = {
             let mut r = self.report.lock().unwrap();
-            let from = if r.history.is_empty() {
-                "start"
-            } else {
-                r.state.as_str()
-            };
+            let from = if r.history.is_empty() { "start" } else { r.state.as_str() };
             (from, r.transition(to, why.clone()))
         };
         if moved {
@@ -422,11 +365,7 @@ pub const IDLE_KEEPALIVE: Duration = Duration::from_secs(50);
 fn system_proxy() -> Option<String> {
     ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
         .iter()
-        .find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
-        })
+        .find_map(|k| std::env::var(k).ok().filter(|v| v.starts_with("http://") || v.starts_with("https://")))
 }
 
 /// Seconds to wait before WebRTC attempt n+1 after n failures in a row. After the last
@@ -474,17 +413,9 @@ impl Session {
     }
 
     /// `prev`: the saved pairing being reconnected, so its history carries over.
-    async fn establish_with(
-        opts: Options,
-        sk: SecretKey,
-        paired: Paired,
-        prev: Option<&PairRecord>,
-    ) -> Result<Session> {
+    async fn establish_with(opts: Options, sk: SecretKey, paired: Paired, prev: Option<&PairRecord>) -> Result<Session> {
         let room_url: RelayUrl = format!("{}/p/{}/", opts.base(), paired.room).parse()?;
-        let now = web_time::SystemTime::now()
-            .duration_since(web_time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let record = PairRecord {
             worker: opts.base(),
             room: paired.room.clone(),
@@ -515,11 +446,7 @@ impl Session {
         // from the UDP port iroh is about to bind, so iroh can offer it to the other app
         // for hole punching (the Worker relay can't answer iroh's own address check).
         #[cfg(not(target_family = "wasm"))]
-        let probe = if opts.iroh_direct {
-            Some(crate::stun::probe().await)
-        } else {
-            None
-        };
+        let probe = if opts.iroh_direct { Some(crate::stun::probe().await) } else { None };
         let public = Arc::new(Mutex::new(serde_json::Value::Null));
         let builder = |fixed_port: Option<u16>| -> Result<iroh::endpoint::Builder> {
             #[allow(unused_mut)]
@@ -602,21 +529,11 @@ impl Session {
 
         // Routes that will be tried in the background start as pending.
         if IS_BROWSER {
-            report.set(
-                "iroh-direct-udp",
-                RouteState::Skipped,
-                Some("browsers can't send raw UDP".into()),
-                None,
-            );
+            report.set("iroh-direct-udp", RouteState::Skipped, Some("browsers can't send raw UDP".into()), None);
         } else if opts.iroh_direct {
             report.set("iroh-direct-udp", RouteState::Pending, None, None);
         } else {
-            report.set(
-                "iroh-direct-udp",
-                RouteState::Skipped,
-                Some("disabled".into()),
-                None,
-            );
+            report.set("iroh-direct-udp", RouteState::Skipped, Some("disabled".into()), None);
         }
         if opts.webrtc {
             report.set("webrtc", RouteState::Pending, None, None);
@@ -624,9 +541,7 @@ impl Session {
 
         // The relay WebSocket normally comes up in a few ms. If it doesn't, the network is
         // probably breaking WebSockets (a strict proxy): fall back to HTTPS long-polling.
-        let ws_ok = n0_future_timeout(opts.websocket_timeout, endpoint.online())
-            .await
-            .is_some();
+        let ws_ok = n0_future_timeout(opts.websocket_timeout, endpoint.online()).await.is_some();
         let mut polling = false;
         if ws_ok {
             report.set("relay-websocket", RouteState::Ok, None, None);
@@ -634,10 +549,7 @@ impl Session {
             report.set(
                 "relay-websocket",
                 RouteState::Blocked,
-                Some(format!(
-                    "no WebSocket to the Worker within {} ms",
-                    opts.websocket_timeout.as_millis()
-                )),
+                Some(format!("no WebSocket to the Worker within {} ms", opts.websocket_timeout.as_millis())),
                 None,
             );
             match poll.start(&room_url, &sk).await {
@@ -647,48 +559,28 @@ impl Session {
                     report.set("relay-polling", RouteState::Ok, None, None);
                 }
                 Err(e) => {
-                    report.set(
-                        "relay-polling",
-                        RouteState::Failed,
-                        Some(format!("{e:#}")),
-                        None,
-                    );
+                    report.set("relay-polling", RouteState::Failed, Some(format!("{e:#}")), None);
                     bail!("couldn't reach the Worker by WebSocket or HTTPS polling: {e:#}");
                 }
             }
         }
         if !polling {
-            report.set(
-                "relay-polling",
-                RouteState::Skipped,
-                Some("WebSocket worked".into()),
-                None,
-            );
+            report.set("relay-polling", RouteState::Skipped, Some("WebSocket worked".into()), None);
         }
         let conn = if paired.role == "join" {
-            let via = if polling {
-                poll_transport_addr(paired.peer)
-            } else {
-                TransportAddr::Relay(room_url.clone())
-            };
+            let via = if polling { poll_transport_addr(paired.peer) } else { TransportAddr::Relay(room_url.clone()) };
             let addr = EndpointAddr::from_parts(paired.peer, [via]);
             // A host that's up answers in a second or two. Don't wait out the whole
             // session grace for one that isn't: fail, and let the caller try again.
             n0_future_timeout(DIAL_TIMEOUT, endpoint.connect(addr, ALPN))
                 .await
                 .ok_or_else(|| {
-                    anyhow!(
-                        "the other device didn't answer within {} s; it may be offline",
-                        DIAL_TIMEOUT.as_secs()
-                    )
+                    anyhow!("the other device didn't answer within {} s; it may be offline", DIAL_TIMEOUT.as_secs())
                 })?
                 .context("connecting through the relay")?
         } else {
             loop {
-                let inc = endpoint
-                    .accept()
-                    .await
-                    .ok_or_else(|| anyhow!("endpoint closed"))?;
+                let inc = endpoint.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
                 let c = match inc.await {
                     Ok(c) => c,
                     Err(e) => {
@@ -703,36 +595,14 @@ impl Session {
                 c.close(1u32.into(), b"not paired");
             }
         };
-        let setup = Setup {
-            opts,
-            sk,
-            paired,
-            record,
-            endpoint,
-            transport,
-            room_url,
-            public,
-            report,
-            polling,
-        };
+        let setup = Setup { opts, sk, paired, record, endpoint, transport, room_url, public, report, polling };
         Ok(Self::start(setup, conn, started, false))
     }
 
     /// Run a session on a connection that is up: the first one, or (host only) a newer
     /// one the same peer opened on this endpoint, which takes over from the old one.
     fn start(setup: Setup, conn: Connection, started: Instant, resumed: bool) -> Session {
-        let Setup {
-            opts,
-            sk,
-            paired,
-            record,
-            endpoint,
-            transport,
-            room_url,
-            public,
-            report,
-            polling,
-        } = setup.clone();
+        let Setup { opts, sk, paired, record, endpoint, transport, room_url, public, report, polling } = setup.clone();
         let mut report = report;
         report.t0 = Some(started);
         let first_byte = started.elapsed().as_secs_f64() * 1000.0;
@@ -760,33 +630,15 @@ impl Session {
         };
         ctx.transition(
             ConnState::Relay,
-            Some(
-                if polling {
-                    "relay over HTTPS polling"
-                } else {
-                    "relay over WebSocket"
-                }
-                .to_string(),
-            ),
+            Some(if polling { "relay over HTTPS polling" } else { "relay over WebSocket" }.to_string()),
         );
         if resumed {
-            ctx.event(
-                "the other device reconnected; carrying on with its new connection".to_string(),
-            );
+            ctx.event("the other device reconnected; carrying on with its new connection".to_string());
         } else {
             ctx.event(format!(
                 "connected through the relay ({}) in {first_byte:.0} ms, key exchange {}",
-                if polling {
-                    "HTTPS polling"
-                } else {
-                    "WebSocket"
-                },
-                ctx.report
-                    .lock()
-                    .unwrap()
-                    .key_exchange
-                    .as_deref()
-                    .unwrap_or("unknown"),
+                if polling { "HTTPS polling" } else { "WebSocket" },
+                ctx.report.lock().unwrap().key_exchange.as_deref().unwrap_or("unknown"),
             ));
         }
 
@@ -795,9 +647,7 @@ impl Session {
             let ctx = ctx.clone();
             platform::spawn(async move {
                 loop {
-                    let Ok((send, mut recv)) = ctx.conn.accept_bi().await else {
-                        break;
-                    };
+                    let Ok((send, mut recv)) = ctx.conn.accept_bi().await else { break };
                     let mut tag = [0u8; 1];
                     if recv.read_exact(&mut tag).await.is_err() {
                         continue;
@@ -852,9 +702,7 @@ impl Session {
             platform::spawn(async move {
                 let hello = async {
                     let (mut send, _recv) = ctx.conn.open_bi().await?;
-                    let body = serde_json::to_vec(&signal::Hello {
-                        device: platform::device_description(),
-                    })?;
+                    let body = serde_json::to_vec(&signal::Hello { device: platform::device_description() })?;
                     send.write_all(&[STREAM_HELLO]).await?;
                     send.write_all(&(body.len() as u32).to_be_bytes()).await?;
                     send.write_all(&body).await?;
@@ -876,12 +724,7 @@ impl Session {
             let ctx = ctx.clone();
             platform::spawn(async move { webrtc_driver(ctx).await });
         } else if !opts.webrtc {
-            ctx.report.lock().unwrap().set(
-                "webrtc",
-                RouteState::Skipped,
-                Some("disabled".into()),
-                None,
-            );
+            ctx.report.lock().unwrap().set("webrtc", RouteState::Skipped, Some("disabled".into()), None);
         }
         // Report once things have settled, then again when the state changes.
         {
@@ -940,11 +783,7 @@ impl Session {
         // Where the session is now; the page saves this as it changes, so a saved pairing
         // shows how the last session ended up.
         let rep = self.report.lock().unwrap();
-        r.last_route = Some(if rep.selected == "none" {
-            rep.started_on.clone()
-        } else {
-            rep.selected.clone()
-        });
+        r.last_route = Some(if rep.selected == "none" { rep.started_on.clone() } else { rep.selected.clone() });
         r.last_state = Some(rep.state.as_str().to_string());
         r
     }
@@ -986,9 +825,7 @@ impl Session {
     /// The other device's addresses that iroh knows (direct UDP candidates, the relay and
     /// WebRTC), for this device's own page and status.
     pub async fn peer_addrs(&self) -> Vec<String> {
-        let Some(info) = self.endpoint.remote_info(self.peer).await else {
-            return vec![];
-        };
+        let Some(info) = self.endpoint.remote_info(self.peer).await else { return vec![] };
         info.addrs()
             .filter_map(|a| match a.addr() {
                 TransportAddr::Ip(ip) => Some(ip.to_string()),
@@ -1030,16 +867,14 @@ impl Session {
                 anyhow::Ok(())
             };
             if let Err(e) = ask.await {
-                self.ctx
-                    .event(format!("couldn't ask the peer to retry WebRTC: {e:#}"));
+                self.ctx.event(format!("couldn't ask the peer to retry WebRTC: {e:#}"));
             }
         }
     }
 
     /// End the session.
     pub async fn close(&self) {
-        self.ctx
-            .transition(ConnState::Closed, Some("closed here".to_string()));
+        self.ctx.transition(ConnState::Closed, Some("closed here".to_string()));
         self.conn.close(0u32.into(), b"bye");
         self.endpoint.close().await;
     }
@@ -1072,10 +907,7 @@ async fn watch_paths(ctx: Ctx) {
             if route != last {
                 let ms = ctx.started.elapsed().as_secs_f64() * 1000.0;
                 let rtt_ms = rtt.map(|r| r.as_secs_f64() * 1000.0);
-                ctx.event(format!(
-                    "session now on {route} (rtt {:.1} ms) at t+{ms:.0} ms",
-                    rtt_ms.unwrap_or(0.0)
-                ));
+                ctx.event(format!("session now on {route} (rtt {:.1} ms) at t+{ms:.0} ms", rtt_ms.unwrap_or(0.0)));
                 let via_turn = {
                     let mut r = ctx.report.lock().unwrap();
                     if !last.is_empty() {
@@ -1088,39 +920,18 @@ async fn watch_paths(ctx: Ctx) {
                         r.upgrade_ms = Some(ms);
                     }
                     r.selected = route.clone();
-                    let detail = r
-                        .routes
-                        .iter()
-                        .find(|x| x.route == route)
-                        .and_then(|x| x.reason.clone());
+                    let detail = r.routes.iter().find(|x| x.route == route).and_then(|x| x.reason.clone());
                     r.set(&route, RouteState::Selected, detail, rtt_ms);
-                    r.routes
-                        .iter()
-                        .any(|x| x.route == "webrtc-turn" && x.state == RouteState::Ok)
-                        && !r
-                            .routes
-                            .iter()
-                            .any(|x| x.route == "webrtc-direct" && x.state == RouteState::Ok)
+                    r.routes.iter().any(|x| x.route == "webrtc-turn" && x.state == RouteState::Ok)
+                        && !r.routes.iter().any(|x| x.route == "webrtc-direct" && x.state == RouteState::Ok)
                 };
                 if route.starts_with("relay-") {
                     if !last.is_empty() && !last.starts_with("relay-") {
                         // A direct path carried the session and went away: back to the
                         // relay, and try again.
                         ctx.transition(ConnState::RelayOnly, format!("{last} lost"));
-                        if ctx
-                            .report
-                            .lock()
-                            .unwrap()
-                            .routes
-                            .iter()
-                            .any(|x| x.route == last)
-                        {
-                            ctx.report.lock().unwrap().set(
-                                &last,
-                                RouteState::Failed,
-                                Some("path lost".into()),
-                                None,
-                            );
+                        if ctx.report.lock().unwrap().routes.iter().any(|x| x.route == last) {
+                            ctx.report.lock().unwrap().set(&last, RouteState::Failed, Some("path lost".into()), None);
                         }
                         ctx.retry.notify_one();
                     }
@@ -1146,11 +957,7 @@ async fn report_loop(ctx: Ctx) {
     loop {
         let r = {
             let mut g = ctx.report.lock().unwrap().clone();
-            for x in g
-                .routes
-                .iter_mut()
-                .filter(|x| x.state == RouteState::Pending)
-            {
+            for x in g.routes.iter_mut().filter(|x| x.state == RouteState::Pending) {
                 x.reason.get_or_insert("still trying".into());
             }
             g
@@ -1190,12 +997,7 @@ async fn webrtc_driver(ctx: Ctx) {
             r.webrtc_attempts += 1;
             let n = r.webrtc_attempts;
             if n > 1 {
-                r.set(
-                    "webrtc",
-                    RouteState::Pending,
-                    Some(format!("attempt {n}")),
-                    None,
-                );
+                r.set("webrtc", RouteState::Pending, Some(format!("attempt {n}")), None);
             }
             n
         };
@@ -1211,19 +1013,14 @@ async fn webrtc_driver(ctx: Ctx) {
                 loop {
                     let wait = std::pin::pin!(platform::sleep(Duration::from_secs(10)));
                     let nudge = std::pin::pin!(ctx.retry.notified());
-                    let nudged = matches!(
-                        futures::future::select(nudge, wait).await,
-                        futures::future::Either::Left(_)
-                    );
+                    let nudged = matches!(futures::future::select(nudge, wait).await, futures::future::Either::Left(_));
                     if ctx.closed() {
                         return;
                     }
                     let state = ctx.report.lock().unwrap().state;
                     match state {
                         ConnState::Turn => {
-                            let due = DIRECT_PROBES
-                                .get(probes)
-                                .is_some_and(|s| opened.elapsed() >= Duration::from_secs(*s));
+                            let due = DIRECT_PROBES.get(probes).is_some_and(|s| opened.elapsed() >= Duration::from_secs(*s));
                             if nudged || due {
                                 probes += 1;
                                 direct_probe(&ctx).await;
@@ -1236,10 +1033,7 @@ async fn webrtc_driver(ctx: Ctx) {
                         _ => continue,
                     }
                     // Channel open for 10 s but the session never moved onto it.
-                    ctx.transition(
-                        ConnState::RelayOnly,
-                        "data channel open but QUIC stayed on the relay".to_string(),
-                    );
+                    ctx.transition(ConnState::RelayOnly, "data channel open but QUIC stayed on the relay".to_string());
                 }
                 // Give a dying data channel a moment to finish closing.
                 platform::sleep(Duration::from_secs(1)).await;
@@ -1266,9 +1060,7 @@ async fn webrtc_driver(ctx: Ctx) {
                 let _ = futures::future::select(wait, nudge).await;
             }
             None => {
-                ctx.event(
-                    "WebRTC gave up for now; it tries again when the network changes".to_string(),
-                );
+                ctx.event("WebRTC gave up for now; it tries again when the network changes".to_string());
                 ctx.retry.notified().await;
                 failures = 0;
             }
@@ -1316,28 +1108,15 @@ async fn public_lookup(
             (None, "skipped: traffic goes through a proxy".to_string())
         } else {
             match platform::http_get_json(&url).await {
-                Ok(v) => match v["ip"]
-                    .as_str()
-                    .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
-                {
+                Ok(v) => match v["ip"].as_str().and_then(|ip| ip.parse::<std::net::IpAddr>().ok()) {
                     Some(std::net::IpAddr::V4(ip)) => {
                         let cand = std::net::SocketAddrV4::new(ip, port);
                         if stun != Some(cand) {
                             endpoint.add_external_addr(cand.into()).await;
                         }
-                        (
-                            Some(cand.to_string()),
-                            if stun == Some(cand) {
-                                "same as STUN".into()
-                            } else {
-                                "added".into()
-                            },
-                        )
+                        (Some(cand.to_string()), if stun == Some(cand) { "same as STUN".into() } else { "added".into() })
                     }
-                    Some(std::net::IpAddr::V6(_)) => (
-                        None,
-                        "the Worker saw IPv6, which iroh already offers".into(),
-                    ),
+                    Some(std::net::IpAddr::V6(_)) => (None, "the Worker saw IPv6, which iroh already offers".into()),
                     None => (None, "no address in the answer".into()),
                 },
                 Err(e) => (None, format!("couldn't ask the Worker: {e:#}")),
@@ -1350,10 +1129,7 @@ async fn public_lookup(
 }
 
 async fn fetch_ice(ctx: &Ctx) -> Result<(Vec<IceServer>, String)> {
-    let ts = (web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)?
-        .as_secs())
-    .to_string();
+    let ts = (web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH)?.as_secs()).to_string();
     let msg = format!("hp2p-ice:{}:{ts}", ctx.room_url);
     let sig = ctx.sk.sign(msg.as_bytes());
     let url = format!(
@@ -1371,9 +1147,7 @@ async fn ice_or_default(ctx: &Ctx) -> (Vec<IceServer>, String) {
     match fetch_ice(ctx).await {
         Ok(x) => x,
         Err(e) => {
-            ctx.event(format!(
-                "couldn't get ICE servers, trying with host candidates only: {e:#}"
-            ));
+            ctx.event(format!("couldn't get ICE servers, trying with host candidates only: {e:#}"));
             (vec![], "unavailable".into())
         }
     }
@@ -1383,17 +1157,8 @@ async fn ice_or_default(ctx: &Ctx) -> (Vec<IceServer>, String) {
 fn direct_ice(ice: &[IceServer]) -> Vec<IceServer> {
     ice.iter()
         .filter_map(|s| {
-            let urls: Vec<String> = s
-                .urls
-                .iter()
-                .filter(|u| u.starts_with("stun:"))
-                .cloned()
-                .collect();
-            (!urls.is_empty()).then(|| IceServer {
-                urls,
-                username: None,
-                credential: None,
-            })
+            let urls: Vec<String> = s.urls.iter().filter(|u| u.starts_with("stun:")).cloned().collect();
+            (!urls.is_empty()).then(|| IceServer { urls, username: None, credential: None })
         })
         .collect()
 }
@@ -1406,9 +1171,7 @@ async fn direct_probe(ctx: &Ctx) -> bool {
         r.direct_probes += 1;
         r.direct_probes
     };
-    ctx.event(format!(
-        "trying for a direct pair again while TURN carries the session (retry {n})"
-    ));
+    ctx.event(format!("trying for a direct pair again while TURN carries the session (retry {n})"));
     match offer_webrtc(ctx, true).await {
         Ok(Offered::Open) => true,
         Ok(Offered::Failed(why)) | Ok(Offered::PeerCant(why)) => {
@@ -1424,10 +1187,7 @@ async fn direct_probe(ctx: &Ctx) -> bool {
 
 /// Candidate kinds in an SDP, e.g. "host-mdns/udp", deduplicated.
 fn kinds(sdp: &str) -> Vec<String> {
-    let mut k: Vec<String> = signal::candidate_types(sdp)
-        .iter()
-        .map(|(t, p)| format!("{t}/{p}"))
-        .collect();
+    let mut k: Vec<String> = signal::candidate_types(sdp).iter().map(|(t, p)| format!("{t}/{p}")).collect();
     k.sort();
     k.dedup();
     k
@@ -1438,15 +1198,11 @@ fn note_pairs(ctx: &Ctx, pairs: Vec<PairStat>, local_sdp: &str, remote_sdp: &str
     if pairs.is_empty() {
         return;
     }
-    let (verdict, notes) = crate::report::diagnose_direct(
-        &pairs,
-        &kinds(remote_sdp),
-        signal::same_public_ip(local_sdp, remote_sdp),
-    );
+    let (verdict, notes) =
+        crate::report::diagnose_direct(&pairs, &kinds(remote_sdp), signal::same_public_ip(local_sdp, remote_sdp));
     let changed = {
         let mut r = ctx.report.lock().unwrap();
-        let changed =
-            r.direct_verdict.as_deref() != Some(verdict.as_str()) || r.direct_notes != notes;
+        let changed = r.direct_verdict.as_deref() != Some(verdict.as_str()) || r.direct_notes != notes;
         r.pairs = pairs;
         r.direct_verdict = Some(verdict.clone());
         r.direct_notes = notes.clone();
@@ -1476,21 +1232,13 @@ fn keep_open(ctx: &Ctx, pc: RtcPeer, local_sdp: String, remote_sdp: String) {
 /// Keep the pair in use (with addresses, for this page only) and, when it goes through
 /// TURN, the transport to the TURN server in the report.
 async fn note_path(ctx: &Ctx, pc: &RtcPeer) {
-    let Some(p) = pc.path_detail().await else {
-        return;
-    };
+    let Some(p) = pc.path_detail().await else { return };
     let turn = ["local", "remote"].iter().find_map(|k| {
         let c = &p[*k];
         (c["type"] == "relay").then(|| c["relay_protocol"].as_str().unwrap_or("?").to_string())
     });
     // The remote end's relay transport isn't visible here; only ours is.
-    let turn = if p["local"]["type"] == "relay" {
-        turn
-    } else if turn.is_some() {
-        Some("other side".into())
-    } else {
-        None
-    };
+    let turn = if p["local"]["type"] == "relay" { turn } else if turn.is_some() { Some("other side".into()) } else { None };
     ctx.report.lock().unwrap().turn_transport = turn;
     *ctx.path.lock().unwrap() = Some(p);
 }
@@ -1520,11 +1268,7 @@ async fn offer_webrtc(ctx: &Ctx, direct_only: bool) -> Result<Offered> {
     let exchange = async {
         let (mut send, mut recv) = ctx.conn.open_bi().await?;
         send.write_all(&[STREAM_SIGNAL]).await?;
-        send.write_all(&signal::encode(&SignalMsg::Offer {
-            sdp: offer.clone(),
-            direct_only,
-        }))
-        .await?;
+        send.write_all(&signal::encode(&SignalMsg::Offer { sdp: offer.clone(), direct_only })).await?;
         signal::read(&mut recv).await
     };
     let answer = match exchange.await {
@@ -1532,16 +1276,7 @@ async fn offer_webrtc(ctx: &Ctx, direct_only: bool) -> Result<Offered> {
         Ok(SignalMsg::Unavailable { reason }) => {
             pc.close();
             if !direct_only {
-                note_webrtc(
-                    ctx,
-                    &ice,
-                    &turn,
-                    &offer,
-                    "",
-                    Err(anyhow!("peer: {reason}")),
-                    None,
-                    false,
-                );
+                note_webrtc(ctx, &ice, &turn, &offer, "", Err(anyhow!("peer: {reason}")), None, false);
             }
             return Ok(Offered::PeerCant(reason));
         }
@@ -1558,14 +1293,8 @@ async fn offer_webrtc(ctx: &Ctx, direct_only: bool) -> Result<Offered> {
         pc.close();
         return Err(e);
     }
-    let res = pc
-        .run_channel(ctx.transport.clone(), ctx.peer, ctx.opts.webrtc_timeout)
-        .await;
-    let pair = if res.is_ok() {
-        pc.selected_pair().await
-    } else {
-        None
-    };
+    let res = pc.run_channel(ctx.transport.clone(), ctx.peer, ctx.opts.webrtc_timeout).await;
+    let pair = if res.is_ok() { pc.selected_pair().await } else { None };
     let failed = res.as_ref().err().map(|e| format!("{e:#}"));
     note_webrtc(ctx, &ice, &turn, &offer, &answer, res, pair, direct_only);
     note_pairs(ctx, pc.pair_stats().await, &offer, &answer);
@@ -1574,18 +1303,12 @@ async fn offer_webrtc(ctx: &Ctx, direct_only: bool) -> Result<Offered> {
         return Ok(Offered::Failed(why));
     }
     if direct_only {
-        ctx.transition(
-            ConnState::Direct,
-            "a direct pair worked on a retry; TURN let go".to_string(),
-        );
+        ctx.transition(ConnState::Direct, "a direct pair worked on a retry; TURN let go".to_string());
     }
     // Tell iroh about the new path; QUIC multipath validates and moves over to it.
     let added = ctx
         .endpoint
-        .add_remote_addrs(EndpointAddr::from_parts(
-            ctx.peer,
-            [webrtc_transport_addr(ctx.peer)],
-        ))
+        .add_remote_addrs(EndpointAddr::from_parts(ctx.peer, [webrtc_transport_addr(ctx.peer)]))
         .await;
     ctx.event(format!("webrtc data channel open; path added: {added}"));
     keep_open(ctx, pc, offer, answer);
@@ -1606,10 +1329,7 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
         _ => bail!("expected an offer"),
     };
     if !ctx.opts.webrtc {
-        send.write_all(&signal::encode(&SignalMsg::Unavailable {
-            reason: "disabled".into(),
-        }))
-        .await?;
+        send.write_all(&signal::encode(&SignalMsg::Unavailable { reason: "disabled".into() })).await?;
         return Ok(());
     }
     // A direct-only retry while TURN carries the session leaves the state alone unless
@@ -1625,20 +1345,13 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
             r.direct_probes += 1;
             r.direct_probes
         };
-        ctx.event(format!(
-            "the other device is trying for a direct pair again (retry {n})"
-        ));
+        ctx.event(format!("the other device is trying for a direct pair again (retry {n})"));
     } else {
         let attempt = {
             let mut r = ctx.report.lock().unwrap();
             r.webrtc_attempts += 1;
             let n = r.webrtc_attempts;
-            r.set(
-                "webrtc",
-                RouteState::Pending,
-                Some(format!("attempt {n}")),
-                None,
-            );
+            r.set("webrtc", RouteState::Pending, Some(format!("attempt {n}")), None);
             n
         };
         ctx.transition(ConnState::Upgrading, format!("WebRTC attempt {attempt}"));
@@ -1650,10 +1363,7 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
     let mut pc = match RtcPeer::new(&ice).await {
         Ok(pc) => pc,
         Err(e) => {
-            send.write_all(&signal::encode(&SignalMsg::Unavailable {
-                reason: format!("{e}"),
-            }))
-            .await?;
+            send.write_all(&signal::encode(&SignalMsg::Unavailable { reason: format!("{e}") })).await?;
             fail_state(format!("{e:#}"));
             return Err(e);
         }
@@ -1666,19 +1376,10 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
             return Err(e);
         }
     };
-    send.write_all(&signal::encode(&SignalMsg::Answer {
-        sdp: answer.clone(),
-    }))
-    .await?;
+    send.write_all(&signal::encode(&SignalMsg::Answer { sdp: answer.clone() })).await?;
     let _ = send.finish();
-    let res = pc
-        .run_channel(ctx.transport.clone(), ctx.peer, ctx.opts.webrtc_timeout)
-        .await;
-    let pair = if res.is_ok() {
-        pc.selected_pair().await
-    } else {
-        None
-    };
+    let res = pc.run_channel(ctx.transport.clone(), ctx.peer, ctx.opts.webrtc_timeout).await;
+    let pair = if res.is_ok() { pc.selected_pair().await } else { None };
     let failed = res.as_ref().err().map(|e| format!("{e:#}"));
     if failed.is_none() {
         ctx.event("webrtc data channel open");
@@ -1692,10 +1393,7 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
         }
         None => {
             if direct_only {
-                ctx.transition(
-                    ConnState::Direct,
-                    "a direct pair worked on a retry; TURN let go".to_string(),
-                );
+                ctx.transition(ConnState::Direct, "a direct pair worked on a retry; TURN let go".to_string());
             }
             keep_open(ctx, pc, answer, offer);
         }
@@ -1721,37 +1419,20 @@ fn note_webrtc(
         let n = r.direct_probes;
         match res {
             Ok(()) => {
-                let detail =
-                    pair.map(|(l, rt)| format!("local {l}, remote {rt} candidate, on retry {n}"));
-                r.set(
-                    "webrtc-direct",
-                    RouteState::Ok,
-                    detail.clone().or(Some(format!("worked on retry {n}"))),
-                    None,
-                );
+                let detail = pair.map(|(l, rt)| format!("local {l}, remote {rt} candidate, on retry {n}"));
+                r.set("webrtc-direct", RouteState::Ok, detail.clone().or(Some(format!("worked on retry {n}"))), None);
                 r.set("webrtc", RouteState::Ok, detail, None);
             }
             Err(e) => {
-                r.set(
-                    "webrtc-direct",
-                    RouteState::Blocked,
-                    Some(format!("retry {n}: {e}; TURN still carries it")),
-                    None,
-                );
+                r.set("webrtc-direct", RouteState::Blocked, Some(format!("retry {n}: {e}; TURN still carries it")), None);
             }
         }
         return;
     }
     let remote = signal::candidate_types(remote_sdp);
     let has = |v: &[(String, String)], t: &str| v.iter().any(|(ty, _)| ty == t);
-    let stun_configured = ice
-        .iter()
-        .any(|s| s.urls.iter().any(|u| u.starts_with("stun:")));
-    let turn_configured = ice.iter().any(|s| {
-        s.urls
-            .iter()
-            .any(|u| u.starts_with("turn:") || u.starts_with("turns:"))
-    });
+    let stun_configured = ice.iter().any(|s| s.urls.iter().any(|u| u.starts_with("stun:")));
+    let turn_configured = ice.iter().any(|s| s.urls.iter().any(|u| u.starts_with("turn:") || u.starts_with("turns:")));
     let mut r = ctx.report.lock().unwrap();
     let kinds = |v: &[(String, String)]| {
         let mut k: Vec<String> = v.iter().map(|(t, p)| format!("{t}/{p}")).collect();
@@ -1759,47 +1440,23 @@ fn note_webrtc(
         k.dedup();
         k
     };
-    r.ice = Some(IceSummary {
-        turn: turn.to_string(),
-        local: kinds(&local),
-        remote: kinds(&remote),
-    });
+    r.ice = Some(IceSummary { turn: turn.to_string(), local: kinds(&local), remote: kinds(&remote) });
 
     // STUN: did we learn our public address?
     if !stun_configured {
-        r.set(
-            "stun",
-            RouteState::Skipped,
-            Some("no STUN server configured".into()),
-            None,
-        );
+        r.set("stun", RouteState::Skipped, Some("no STUN server configured".into()), None);
     } else if has(&local, "srflx") {
         r.set("stun", RouteState::Ok, None, None);
     } else {
-        r.set(
-            "stun",
-            RouteState::Blocked,
-            Some("no reflexive address: UDP to STUN blocked".into()),
-            None,
-        );
+        r.set("stun", RouteState::Blocked, Some("no reflexive address: UDP to STUN blocked".into()), None);
     }
     // TURN: did we get a relay candidate?
     if !turn_configured {
-        r.set(
-            "webrtc-turn",
-            RouteState::Skipped,
-            Some(format!("no TURN credentials ({turn})")),
-            None,
-        );
+        r.set("webrtc-turn", RouteState::Skipped, Some(format!("no TURN credentials ({turn})")), None);
     } else if has(&local, "relay") {
         r.set("webrtc-turn", RouteState::Ok, None, None);
     } else {
-        r.set(
-            "webrtc-turn",
-            RouteState::Blocked,
-            Some("TURN server unreachable".into()),
-            None,
-        );
+        r.set("webrtc-turn", RouteState::Blocked, Some("TURN server unreachable".into()), None);
     }
     match res {
         Ok(()) if pair.is_none() => {
@@ -1814,9 +1471,7 @@ fn note_webrtc(
         Ok(()) => {
             let (lt, rt) = pair.clone().unwrap_or_default();
             let via_turn = lt == "relay" || rt == "relay";
-            let detail = pair
-                .as_ref()
-                .map(|_| format!("local {lt}, remote {rt} candidate"));
+            let detail = pair.as_ref().map(|_| format!("local {lt}, remote {rt} candidate"));
             if via_turn {
                 r.set("webrtc-turn", RouteState::Ok, detail.clone(), None);
                 r.set(
@@ -1836,10 +1491,7 @@ fn note_webrtc(
                 "no ICE candidates gathered".to_string()
             } else if remote.is_empty() {
                 "peer gathered no ICE candidates".to_string()
-            } else if !has(&local, "relay")
-                && !has(&remote, "relay")
-                && !has(&local, "host")
-                && !has(&remote, "host")
+            } else if !has(&local, "relay") && !has(&remote, "relay") && !has(&local, "host") && !has(&remote, "host")
             {
                 // Same network or not, only hidden (.local) host addresses and public
                 // ones: needs mDNS to resolve or the router to loop traffic back.
@@ -1854,16 +1506,8 @@ fn note_webrtc(
     drop(r);
     ctx.event(format!(
         "webrtc candidates: local [{}], remote [{}]",
-        local
-            .iter()
-            .map(|(t, p)| format!("{t}/{p}"))
-            .collect::<Vec<_>>()
-            .join(" "),
-        remote
-            .iter()
-            .map(|(t, p)| format!("{t}/{p}"))
-            .collect::<Vec<_>>()
-            .join(" ")
+        local.iter().map(|(t, p)| format!("{t}/{p}")).collect::<Vec<_>>().join(" "),
+        remote.iter().map(|(t, p)| format!("{t}/{p}")).collect::<Vec<_>>().join(" ")
     ));
 }
 
@@ -1880,18 +1524,12 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
         kx_group::SECP256R1,
         kx_group::SECP384R1,
     ];
-    Arc::new(rustls::crypto::CryptoProvider {
-        kx_groups,
-        ..default_provider()
-    })
+    Arc::new(rustls::crypto::CryptoProvider { kx_groups, ..default_provider() })
 }
 
 /// The key exchange group the handshake agreed on, e.g. "X25519MLKEM768" or "X25519".
 fn key_exchange(conn: &Connection) -> Option<String> {
-    let data = conn
-        .handshake_data()?
-        .downcast::<noq_proto::crypto::rustls::HandshakeData>()
-        .ok()?;
+    let data = conn.handshake_data()?.downcast::<noq_proto::crypto::rustls::HandshakeData>().ok()?;
     data.negotiated_key_exchange_group.map(|g| format!("{g:?}"))
 }
 

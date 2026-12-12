@@ -101,27 +101,16 @@ impl PollRelay {
     /// Open a polling session on the room's relay and authenticate as `sk`.
     pub async fn start(&self, room: &RelayUrl, sk: &SecretKey) -> Result<()> {
         let base = room.to_string();
-        let open =
-            platform::http_post_json(&format!("{base}poll/open"), &serde_json::json!({})).await?;
-        let sid = open["sid"]
-            .as_str()
-            .ok_or_else(|| anyhow!("no sid"))?
-            .to_string();
-        let canonical = open["relayUrl"]
-            .as_str()
-            .ok_or_else(|| anyhow!("no relayUrl"))?
-            .to_string();
+        let open = platform::http_post_json(&format!("{base}poll/open"), &serde_json::json!({})).await?;
+        let sid = open["sid"].as_str().ok_or_else(|| anyhow!("no sid"))?.to_string();
+        let canonical = open["relayUrl"].as_str().ok_or_else(|| anyhow!("no relayUrl"))?.to_string();
         let recv_url = format!("{base}poll/recv?sid={sid}&wait=20000");
         let send_url = format!("{base}poll/send?sid={sid}");
 
         // Handshake: challenge -> signed ClientAuth -> confirmation.
-        let body =
-            platform::http_get_bytes(&format!("{base}poll/recv?sid={sid}&wait=5000")).await?;
+        let body = platform::http_get_bytes(&format!("{base}poll/recv?sid={sid}&wait=5000")).await?;
         let frames = unrecords(&body);
-        let ch = frames
-            .iter()
-            .find(|f| f.first() == Some(&SERVER_CHALLENGE))
-            .ok_or_else(|| anyhow!("no challenge"))?;
+        let ch = frames.iter().find(|f| f.first() == Some(&SERVER_CHALLENGE)).ok_or_else(|| anyhow!("no challenge"))?;
         let challenge = &ch[1..];
         let mut material = challenge.to_vec();
         material.extend(canonical.as_bytes());
@@ -134,14 +123,11 @@ impl PollRelay {
         platform::http_post_bytes(&send_url, records(&[auth])).await?;
         let mut confirmed = false;
         for _ in 0..3 {
-            let body =
-                platform::http_get_bytes(&format!("{base}poll/recv?sid={sid}&wait=5000")).await?;
+            let body = platform::http_get_bytes(&format!("{base}poll/recv?sid={sid}&wait=5000")).await?;
             for f in unrecords(&body) {
                 match f.first() {
                     Some(&SERVER_CONFIRMS_AUTH) => confirmed = true,
-                    Some(&SERVER_DENIES_AUTH) => {
-                        bail!("relay denied us: {}", String::from_utf8_lossy(&f[2..]))
-                    }
+                    Some(&SERVER_DENIES_AUTH) => bail!("relay denied us: {}", String::from_utf8_lossy(&f[2..])),
                     _ => {}
                 }
             }
@@ -152,8 +138,7 @@ impl PollRelay {
         if !confirmed {
             bail!("relay didn't confirm the polling session");
         }
-        self.active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.active.store(true, std::sync::atomic::Ordering::Relaxed);
 
         // Receive loop.
         let in_tx = self.in_tx.clone();
@@ -200,12 +185,7 @@ impl PollRelay {
         });
 
         // Send loop: batch whatever is queued into one request.
-        let mut out_rx = self
-            .out_rx
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| anyhow!("already started"))?;
+        let mut out_rx = self.out_rx.lock().unwrap().take().ok_or_else(|| anyhow!("already started"))?;
         let me = self.me;
         platform::spawn(async move {
             while let Some(first) = out_rx.recv().await {
@@ -241,25 +221,14 @@ impl PollRelay {
 }
 
 fn parse_addr(addr: &CustomAddr) -> io::Result<EndpointId> {
-    let b: &[u8; 32] = addr
-        .data()
-        .try_into()
-        .map_err(|_| io::Error::other("bad address length"))?;
+    let b: &[u8; 32] = addr.data().try_into().map_err(|_| io::Error::other("bad address length"))?;
     EndpointId::from_bytes(b).map_err(|_| io::Error::other("bad endpoint id"))
 }
 
 impl CustomTransport for PollRelay {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
-        let rx = self
-            .in_rx
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| io::Error::other("already bound"))?;
-        Ok(Box::new(PollEndpoint {
-            t: self.clone(),
-            rx,
-        }))
+        let rx = self.in_rx.lock().unwrap().take().ok_or_else(|| io::Error::other("already bound"))?;
+        Ok(Box::new(PollEndpoint { t: self.clone(), rx }))
     }
 }
 
@@ -307,11 +276,7 @@ impl CustomEndpoint for PollEndpoint {
             recv_infos[count] = RecvInfo::new(poll_addr(from), Some(poll_addr(self.t.me)));
             count += 1;
         }
-        if count == 0 {
-            Poll::Pending
-        } else {
-            Poll::Ready(Ok(count))
-        }
+        if count == 0 { Poll::Pending } else { Poll::Ready(Ok(count)) }
     }
 }
 
@@ -332,16 +297,10 @@ impl CustomSender for PollSender {
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
         if !self.t.is_active() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "polling relay not started",
-            )));
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::NotConnected, "polling relay not started")));
         }
         let peer = parse_addr(dst)?;
-        let seg = transmit
-            .segment_size
-            .unwrap_or(transmit.contents.len())
-            .max(1);
+        let seg = transmit.segment_size.unwrap_or(transmit.contents.len()).max(1);
         for c in transmit.contents.chunks(seg) {
             let _ = self.t.out_tx.try_send((peer, Bytes::copy_from_slice(c)));
         }
