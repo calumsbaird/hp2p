@@ -862,7 +862,11 @@ async fn report_loop(ctx: Ctx) {
             ctx.event(r.pretty());
         }
         let url = format!("{}report", ctx.room_url);
-        if let Err(e) = platform::http_post_json(&url, &serde_json::to_value(&r).unwrap()).await {
+        // The same switch as error reports: HP2P_NO_REPORTS, `hp2p up --no-reports`, or the
+        // page's ?noreports.
+        if crate::errors::enabled()
+            && let Err(e) = platform::http_post_json(&url, &serde_json::to_value(&r).unwrap()).await
+        {
             ctx.event(format!("couldn't send the connection report: {e:#}"));
         }
         sent += 1;

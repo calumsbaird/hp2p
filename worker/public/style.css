@@ -223,3 +223,9 @@ body:not(.live) #tryCard { display: none; }
 .addrbox p { margin: .25rem 0; overflow-wrap: anywhere; }
 .transfers .top button { margin-left: .5rem; }
 .transfers li.paused .bar i { opacity: .45; }
+
+/* A one-line command with its Copy button. */
+.cmd { display: flex; gap: .5rem; align-items: center; margin: .35rem 0 .6rem; padding: .45rem .6rem; border-radius: 10px; background: var(--accent-soft); text-align: left; }
+.cmd code { flex: 1; overflow-wrap: anywhere; user-select: all; }
+details.linux { margin-top: .9rem; }
+details.linux summary { cursor: pointer; }
