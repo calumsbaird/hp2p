@@ -325,6 +325,7 @@ function refresh() {
   updateStats(report, route, rtt);
   updateState(report, route);
   updatePath(report);
+  updatePeerAddrs();
   if (session.state?.() === "closed") {
     resume("the session closed");
     return;
@@ -351,6 +352,27 @@ function endText(c) {
   return `${CAND_NAME[c.type] ?? c.type ?? "?"} ${c.protocol ?? ""} ${c.address ?? "?"}:${c.port ?? "?"}${via}`.replace(/\s+/g, " ");
 }
 let lastPath = null;
+// The other device's direct addresses (an installed app's public address, from STUN or the
+// Worker, and its local ones), read every few seconds while connected.
+let peerAddrs = null;
+async function updatePeerAddrs() {
+  const s = session;
+  if (!s?.peer_addrs || Date.now() - (updatePeerAddrs.at ?? 0) < 3000 || updatePeerAddrs.busy) return;
+  updatePeerAddrs.at = Date.now();
+  updatePeerAddrs.busy = true;
+  try {
+    peerAddrs = JSON.parse(await s.peer_addrs());
+  } catch {
+    peerAddrs = null;
+  }
+  updatePeerAddrs.busy = false;
+  if (s !== session) return;
+  $("addrBox").hidden = false;
+  $("peerAddrs").textContent = peerAddrs?.length
+    ? `Other device offers: ${peerAddrs.join(", ")}`
+    : "Other device offers no direct addresses (it's a browser, or its app has direct UDP off).";
+}
+
 function updatePath(report) {
   const sel = report.selected;
   const webrtc = sel === "webrtc-direct" || sel === "webrtc-turn";
@@ -475,15 +497,51 @@ $("retryBtn").onclick = () => retryDirect("button");
 
 // ---------- ping ----------
 
+// Ping fast (every half second) while someone is looking: the first minute after a tap or
+// a key, with Details open, or during a transfer. Otherwise every 30 s, and not at all while
+// the tab is hidden. Over the relay every ping wakes its Durable Object, so an idle page
+// lets it sleep; the session itself stays up on QUIC's own keepalive.
+const FAST_PING_MS = 500;
+const IDLE_PING_MS = 30000;
+let lastActive = Date.now();
+let wakePing = null;
+const pingNap = (ms) =>
+  new Promise((r) => {
+    const t = setTimeout(r, ms);
+    wakePing = () => (clearTimeout(t), (wakePing = null), r());
+  });
+function activity() {
+  const idle = !pingBusy();
+  lastActive = Date.now();
+  if (idle) wakePing?.();
+}
+for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) addEventListener(ev, activity, { passive: true });
+document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && activity());
+$("moreDetails").addEventListener("toggle", activity);
+function pingBusy() {
+  return (
+    Date.now() - lastActive < 60000 ||
+    $("moreDetails").open ||
+    transfers.some((t) => !t.finished && !t.error)
+  );
+}
+
 async function pingLoop(s) {
   while (session === s) {
+    if (document.visibilityState === "hidden") {
+      await pingNap(60000);
+      continue;
+    }
     try {
       const v = await s.ping();
+      heard();
       pings.push(Math.round(v * 10) / 10);
       if (pings.length > 60) pings.shift();
       const sorted = [...pings].sort((a, b) => a - b);
       $("sPing").textContent = `${v.toFixed(1)} ms`;
-      $("sPing").title = `median ${sorted[sorted.length >> 1].toFixed(1)} ms over the last ${pings.length}`;
+      $("sPing").title = `median ${sorted[sorted.length >> 1].toFixed(1)} ms over the last ${pings.length}${
+        pingBusy() ? "" : "; idle, so pinging every 30 s"
+      }`;
       const max = Math.max(...pings, 1);
       $("sparkLine").setAttribute(
         "points",
@@ -492,11 +550,48 @@ async function pingLoop(s) {
     } catch (e) {
       $("sPing").textContent = "failed";
       log(`ping: ${e.message ?? e}`);
-      await new Promise((r) => setTimeout(r, 1000));
+      await pingNap(1000);
     }
-    await new Promise((r) => setTimeout(r, 500));
+    await pingNap(pingBusy() ? FAST_PING_MS : IDLE_PING_MS);
   }
 }
+
+// ---------- last heard ----------
+// When the other device last answered (a ping, a message or a file). Shown under the status
+// once it's been quiet for a while or the session dropped, and kept with the saved pairing.
+let lastHeard = 0;
+let lastPeer = null;
+function heard() {
+  const now = Date.now();
+  lastHeard = now;
+  if (lastPeer && now - (heard.saved ?? 0) > 30000) {
+    heard.saved = now;
+    const all = pairings();
+    const p = all.find((x) => x.rec.peer === lastPeer);
+    if (p) {
+      p.seen = now;
+      localStorage.setItem(STORE, JSON.stringify(all));
+    }
+  }
+}
+const sinceShort = (t) => {
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (s < 60) return `${s} s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60 ? `${s % 60} s ` : ""}ago`;
+  return ago(t);
+};
+function drawSeen() {
+  const line = $("seenLine");
+  const st = $("status").dataset.state;
+  const dropped = ["connecting", "error", "closed"].includes(st);
+  const quiet = Date.now() - lastHeard > Math.max(45000, pingBusy() ? 0 : IDLE_PING_MS + 15000);
+  const show = !!lastHeard && !!lastPeer && (dropped || quiet);
+  line.hidden = !show;
+  if (!show) return;
+  const p = pairings().find((x) => x.rec.peer === lastPeer);
+  line.textContent = `Last heard from ${p?.name ?? "the other device"} ${sinceShort(lastHeard)}`;
+}
+setInterval(drawSeen, 1000);
 
 // ---------- pairing ----------
 
@@ -538,6 +633,7 @@ function pairingDetails(p) {
   const last = r.last_connected_at ? r.last_connected_at * 1000 : p.last;
   const how = r.last_state ? LAST_HOW[r.last_state] ?? r.last_state : r.last_route ? ROUTE_LABEL[r.last_route] ?? r.last_route : null;
   const bits = [what, `last connected ${ago(last)}${how ? `, ${how}` : ""}`];
+  if (p.seen && p.seen > last + 60000) bits.push(`last heard ${ago(p.seen)}`);
   if (r.paired_at) bits.push(`paired ${ago(r.paired_at * 1000)}`);
   bits.push(r.role === "host" ? "you showed the code" : "you typed the code");
   return bits.join(" · ");
@@ -607,6 +703,9 @@ function attach(s, name) {
   $("pairStart").hidden = $("hosting").hidden = $("savedWrap").hidden = true;
   $("pairedInfo").hidden = false;
   $("peer").textContent = session.peer().slice(0, 16);
+  if (lastPeer !== rec.peer) lastHeard = 0;
+  lastPeer = rec.peer;
+  heard();
   $("closeBtn").hidden = false;
   $("turnCheckBtn").disabled = !session.ice_servers;
   $("tryCard").dataset.live = "true";
@@ -715,6 +814,7 @@ function chatLine(who, m) {
   box.scrollTop = 1e9;
 }
 function onChat(m) {
+  heard();
   chatLine("them", m);
 }
 $("chatForm").onsubmit = async (e) => {
@@ -757,6 +857,8 @@ function drawTransfer(t) {
   } else if (t.finished) {
     t.ui.li.className = "done";
     t.ui.r.textContent = `${bytes(t.size)} in ${ms(t.ms)} · ${rate(t.size, t.ms)} · ${routeName(lastReport ?? { routes: [] }, t.route)}`;
+  } else if (t.paused) {
+    t.ui.r.textContent = `${bytes(t.done_bytes)} of ${bytes(t.size)} · paused`;
   } else {
     t.ui.r.textContent = `${bytes(t.done_bytes)} of ${bytes(t.size)} · ${rate(t.done_bytes, elapsed)}`;
   }
@@ -766,11 +868,32 @@ async function sendBytes(name, data, label) {
   if (!session) return;
   const t = transferRow({ dir: "out", name: label ?? name, size: data.length, done_bytes: 0, started: performance.now() });
   transfers.push(t);
+  const s = session;
+  const id = `t${transfers.length}-${Date.now()}`;
+  // Pause holds the file between chunks; the session stays up and the other side waits.
+  const pause = el("button", "ghost small", "Pause");
+  pause.onclick = () => {
+    const want = !t.paused;
+    if (!s.pause_transfer?.(id, want)) return;
+    t.paused = want;
+    if (want) t.pausedAt = performance.now();
+    else t.started += performance.now() - t.pausedAt; // the rate leaves out the pause
+    pause.textContent = want ? "Resume" : "Pause";
+    t.ui.li.classList.toggle("paused", want);
+    drawTransfer(t);
+  };
+  if (data.length > 1024 * 1024) t.ui.r.after(pause);
+  activity();
   try {
-    t.ms = await session.send_file(name, data, (n) => {
-      t.done_bytes = n;
-      drawTransfer(t);
-    });
+    t.ms = await s.send_file(
+      name,
+      data,
+      (n) => {
+        t.done_bytes = n;
+        drawTransfer(t);
+      },
+      id,
+    );
     t.done_bytes = data.length;
     t.finished = true;
     t.route = session.route();
@@ -779,11 +902,14 @@ async function sendBytes(name, data, label) {
     t.error = `failed: ${e.message ?? e}`;
     log(`send ${label ?? name}: ${e.message ?? e}`);
   }
+  pause.remove();
+  t.ui.li.classList.remove("paused");
   drawTransfer(t);
 }
 
 const incoming = new Map();
 function onFile(f) {
+  heard();
   const key = f.name;
   let t = incoming.get(key);
   if (!t) {
@@ -875,6 +1001,8 @@ function debugReport() {
     })),
     report: lastReport,
     path: lastPath, // the winning WebRTC pair, with addresses: this report is yours
+    peer_addrs: peerAddrs, // the other device's direct addresses, when it's an installed app
+    last_heard_ms_ago: lastHeard ? Date.now() - lastHeard : null,
     turn_check: turnCheck,
     events,
   };

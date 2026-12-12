@@ -10,6 +10,7 @@ pub mod poll;
 pub mod report;
 pub mod session;
 pub mod signal;
+pub mod stun;
 pub mod transport;
 
 #[cfg(not(target_family = "wasm"))]

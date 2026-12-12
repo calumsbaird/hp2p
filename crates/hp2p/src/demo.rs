@@ -117,7 +117,20 @@ pub async fn read_chat(recv: &mut RecvStream) -> Option<String> {
 
 /// Send `data` as a file named `name`. `progress` gets the bytes sent so far, at most
 /// every 100 ms. Returns once the other side confirms it has every byte.
-pub async fn send_file(s: &Session, name: &str, data: &[u8], mut progress: impl FnMut(u64)) -> Result<Duration> {
+pub async fn send_file(s: &Session, name: &str, data: &[u8], progress: impl FnMut(u64)) -> Result<Duration> {
+    let (_keep, never) = tokio::sync::watch::channel(false);
+    send_file_pausable(s, name, data, progress, never).await
+}
+
+/// [`send_file`], held between chunks while `paused` reads true. While held, nothing more
+/// goes out on the stream; the session stays up as usual, and the other side just waits.
+pub async fn send_file_pausable(
+    s: &Session,
+    name: &str,
+    data: &[u8],
+    mut progress: impl FnMut(u64),
+    mut paused: tokio::sync::watch::Receiver<bool>,
+) -> Result<Duration> {
     let name: String = name.chars().filter(|c| !c.is_control()).collect();
     let mut name = name.as_str();
     while name.len() > MAX_NAME {
@@ -133,6 +146,12 @@ pub async fn send_file(s: &Session, name: &str, data: &[u8], mut progress: impl 
     let mut last = Instant::now();
     let mut sent = 0u64;
     for c in data.chunks(CHUNK) {
+        while *paused.borrow_and_update() {
+            progress(sent);
+            if paused.changed().await.is_err() {
+                break;
+            }
+        }
         send.write_all(c).await?;
         sent += c.len() as u64;
         if last.elapsed() >= Duration::from_millis(100) {

@@ -67,6 +67,7 @@
       <div class="stat"><div class="label">Upgraded after</div><div class="value mono" id="sUpgrade">–</div><div class="hint" id="sUpgradeHint">to a direct path</div></div>
     </div>
     <p class="path mono small" id="pathLine" hidden></p>
+    <p class="seen small" id="seenLine" hidden></p>
     <div class="row actions">
       <button class="ghost small" id="retryBtn" hidden title="Ask both devices to try WebRTC again now">Try direct again</button>
       <button class="ghost small" id="copyReport" title="Copies a JSON debug report: routes, timings, ping, transfers and events. It never includes keys or the pairing code.">Copy debug report</button>
@@ -84,6 +85,11 @@
         <table class="small mono kv"><tbody id="pathTable"></tbody></table>
       </div>
       <p class="muted small mono" id="ice" hidden></p>
+      <div class="addrbox" id="addrBox" hidden>
+        <span class="label">Public addresses</span>
+        <p class="small muted">An installed app asks Cloudflare's STUN server, and the Worker, for its public address, and offers it to the other app so both can punch through their routers. A browser finds its own through WebRTC (the pairs below).</p>
+        <p class="small mono" id="peerAddrs"></p>
+      </div>
       <div class="pairs" id="pairsWrap" hidden>
         <p class="small"><span class="label">Direct</span> <span id="directVerdict"></span></p>
         <ul class="small muted" id="directNotes"></ul>
