@@ -5,3 +5,4 @@ node_modules
 bench/results/
 worker/.dev.vars
 test/nat/out/
+__pycache__/
