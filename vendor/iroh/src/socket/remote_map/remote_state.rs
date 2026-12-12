@@ -419,6 +419,10 @@ impl RemoteStateActor {
         conn: noq::Connection,
         tx: oneshot::Sender<PathStateReceiver>,
     ) {
+        // HP2P patch: a new connection starts with fast upgrade checks, whatever the
+        // backoff reached on an earlier one to the same remote.
+        self.state.upgrade_backoff = UPGRADE_FAST_INTERVAL;
+        self.state.next_upgrade_check = Instant::now();
         let (path_state_sender, path_state_receiver) = PathStateSender::new();
         self.state.metrics.num_conns_opened.inc();
         // Remove any conflicting stable_ids from the local state.
@@ -656,9 +660,13 @@ impl RemoteStateActor {
                     ?reason
                 );
 
-                // HP2P patch: an IP path gone (the network dropped it, or it went silent):
-                // check for a way back soon, and often at first, instead of in a minute.
-                if network_path.is_ip() {
+                // HP2P patch: the IP path carrying traffic gone, or the connection's last
+                // one (the network dropped it, or it went silent): check for a way back
+                // soon, and often at first, instead of in a minute. Not when iroh closes
+                // a spare IP path itself while another carries on, or it would hole
+                // punch every few seconds.
+                let was_selected = self.state.selected_path.as_ref() == Some(&network_path);
+                if network_path.is_ip() && (was_selected || !conn_state.paths.values().any(|a| a.is_ip())) {
                     self.state.upgrade_backoff = UPGRADE_FAST_INTERVAL;
                     self.state.next_upgrade_check = Instant::now() + UPGRADE_FAST_INTERVAL;
                 }

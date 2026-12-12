@@ -243,6 +243,12 @@ def matrix_test(kind, pa, pb, want):
                 assert hit - first <= DIRECT_WITHIN, f"direct only after {hit - first:.1f} s"
             got = kind_of(tr[-1][3])
             assert got == want, f"ended on {tr[-1][2]} ({tr[-1][3]}), want {want}"
+            on_relay = tr[-1][2].startswith("relay-")
+            if want == "relay":
+                # "upgrading" too: with no UDP it keeps trying WebRTC now and then, on the relay.
+                assert on_relay and tr[-1][3] in ("relay", "relay-only", "upgrading"), f"ended {tr[-1][2]} ({tr[-1][3]})"
+            else:
+                assert not on_relay, f"{tr[-1][3]} but the route is {tr[-1][2]}"
             assert "failed=0" in j.wait_for("RESULT", 1) or kind == "binary", "pings failed"
             return f"{tr[-1][2]}, {len(tr)} pings"
         finally:
@@ -254,7 +260,8 @@ def matrix_test(kind, pa, pb, want):
 
 def gap_after(tr, t):
     """The longest wait between two answered pings from t on (a ping stuck on a dead path)."""
-    ts = [x[0] for x in tr if x[0] >= t - 1]
+    # Up to now, so a stall still going counts.
+    ts = [x[0] for x in tr if x[0] >= t - 1] + [time.monotonic()]
     return max((b - a for a, b in zip(ts, ts[1:])), default=0)
 
 
@@ -326,10 +333,10 @@ def main():
         raise SystemExit("needs root (network namespaces)")
     words = sys.argv[1:]
     chosen = [t for t in TESTS if all(w in t[0] for w in words)]
-    setup()
     failed = 0
     results = []
     try:
+        setup()
         for name, kind, run in chosen:
             if kind == "browser" and not can_browser():
                 print(f"SKIP {name}: no browser build (scripts/build-web.sh --node) or NDC_ROOT", flush=True)

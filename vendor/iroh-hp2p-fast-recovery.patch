@@ -11,7 +11,7 @@ index 1647c38..18cc665 100644
  }
  
 diff --git a/src/socket.rs b/src/socket.rs
-index 61d0ad4..2f372ad 100644
+index 61d0ad4..179ad63 100644
 --- a/src/socket.rs
 +++ b/src/socket.rs
 @@ -134,6 +134,26 @@ pub(crate) const RELAY_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(120
@@ -21,7 +21,7 @@ index 61d0ad4..2f372ad 100644
 +/// HP2P patch: ids of custom transports that are relays in all but name (HP2P's HTTPS
 +/// polling to its Worker), whose paths get the relay's slow keep-alive and long idle
 +/// timeout instead of a direct path's fast ones. See
-+/// [`crate::endpoint::transports::treat_as_relay`].
++/// [`treat_custom_transport_as_relay`].
 +static RELAY_LIKE_CUSTOM: std::sync::RwLock<Vec<u64>> = std::sync::RwLock::new(Vec::new());
 +
 +/// HP2P patch: paths over the custom transport `id` are treated as relay paths for keep-alive
@@ -42,7 +42,7 @@ index 61d0ad4..2f372ad 100644
  ///
  /// We expect 1 relay path, and then leave space for ~3 IP and custom transport paths.
 diff --git a/src/socket/remote_map/remote_state.rs b/src/socket/remote_map/remote_state.rs
-index 46f9bc5..e3bd1cf 100644
+index 46f9bc5..413753f 100644
 --- a/src/socket/remote_map/remote_state.rs
 +++ b/src/socket/remote_map/remote_state.rs
 @@ -65,6 +65,13 @@ const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
@@ -119,13 +119,28 @@ index 46f9bc5..e3bd1cf 100644
                          .collect();
                  self.state.handle_msg_resolve_remote(addrs, tx);
                  for addr in new_custom {
-@@ -639,6 +656,13 @@ impl RemoteStateActor {
+@@ -402,6 +419,10 @@ impl RemoteStateActor {
+         conn: noq::Connection,
+         tx: oneshot::Sender<PathStateReceiver>,
+     ) {
++        // HP2P patch: a new connection starts with fast upgrade checks, whatever the
++        // backoff reached on an earlier one to the same remote.
++        self.state.upgrade_backoff = UPGRADE_FAST_INTERVAL;
++        self.state.next_upgrade_check = Instant::now();
+         let (path_state_sender, path_state_receiver) = PathStateSender::new();
+         self.state.metrics.num_conns_opened.inc();
+         // Remove any conflicting stable_ids from the local state.
+@@ -639,6 +660,17 @@ impl RemoteStateActor {
                      ?reason
                  );
  
-+                // HP2P patch: an IP path gone (the network dropped it, or it went silent):
-+                // check for a way back soon, and often at first, instead of in a minute.
-+                if network_path.is_ip() {
++                // HP2P patch: the IP path carrying traffic gone, or the connection's last
++                // one (the network dropped it, or it went silent): check for a way back
++                // soon, and often at first, instead of in a minute. Not when iroh closes
++                // a spare IP path itself while another carries on, or it would hole
++                // punch every few seconds.
++                let was_selected = self.state.selected_path.as_ref() == Some(&network_path);
++                if network_path.is_ip() && (was_selected || !conn_state.paths.values().any(|a| a.is_ip())) {
 +                    self.state.upgrade_backoff = UPGRADE_FAST_INTERVAL;
 +                    self.state.next_upgrade_check = Instant::now() + UPGRADE_FAST_INTERVAL;
 +                }
@@ -133,7 +148,7 @@ index 46f9bc5..e3bd1cf 100644
                  // If the remote closed our selected path, select a new one.
                  self.select_path();
              }
-@@ -798,6 +822,11 @@ impl RemoteStateActor {
+@@ -798,6 +830,11 @@ impl RemoteStateActor {
              debug!("connections are not good enough, triggering holepunching");
              self.trigger_holepunching();
          }
@@ -145,7 +160,7 @@ index 46f9bc5..e3bd1cf 100644
      }
  }
  
-@@ -1024,7 +1053,10 @@ impl State {
+@@ -1024,7 +1061,10 @@ impl State {
              %network_path,
          );
          conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);

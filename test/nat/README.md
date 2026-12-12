@@ -30,13 +30,15 @@ Both run for the binary and for the browser build (wasm in Node with node-datach
 | test | before | after |
 |---|---|---|
 | binary: longest ping wait after the cut | about 20 s | 5.1 s |
-| binary: direct again after the cut (open) | not within 45 s | 4.6–5.4 s |
+| binary: direct again after the cut (open) | not within 45 s | 4.6–10.5 s |
 | binary: direct again (blocked from the start) | 17.6 s | 2.7 s |
-| browser: longest ping wait after the cut | not measured | 4.3–4.4 s |
+| browser: longest ping wait after the cut | not measured | 4.1–4.4 s |
 | browser: direct again after the cut (open) | not within 45 s (stuck on the relay) | 3.5–4.3 s |
-| browser: direct again (blocked) | not measured | 4.2–5.7 s |
+| browser: direct again (blocked) | not measured | 4.2–14.9 s |
 
 For comparison, youros's own pipe recovered in 1.7 s (open) and 0.02 s (blocked), and failed over in 3 s. Stock iroh took 38–51 s and 15 s.
+
+The spread is where the way comes back within the retry schedule: iroh's hole-punch checks run 5, 10, 20 s apart after a direct path is lost, and a browser on TURN probes for a direct pair 5, 10, 20 and 30 s after TURN took over, each probe given 8 s.
 
 ## Run it
 

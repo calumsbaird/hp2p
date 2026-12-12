@@ -40,7 +40,7 @@ jobs:
           cargo build --release --locked --bin hp2p-node
           scripts/build-web.sh --node
       - name: NAT tests
-        run: sudo --preserve-env=PATH NDC_ROOT=/tmp/ndc python3 test/nat/nat.py
+        run: sudo env "PATH=$PATH" NDC_ROOT=/tmp/ndc python3 test/nat/nat.py
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
