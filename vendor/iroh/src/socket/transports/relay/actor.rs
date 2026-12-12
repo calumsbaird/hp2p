@@ -70,9 +70,14 @@ const RELAY_INACTIVE_CLEANUP_TIME: Duration = Duration::from_secs(60);
 
 /// Interval in which we ping the relay server to ensure the connection is alive.
 ///
-/// The default QUIC max_idle_timeout is 30s, so setting that to half this time gives some
-/// chance of recovering.
-const PING_INTERVAL: Duration = Duration::from_secs(15);
+/// HP2P patch: 45s (stock 15s). HP2P's relay is a Cloudflare Durable Object that sleeps
+/// between messages, and each ping wakes it; 45s stays well inside the time Cloudflare
+/// keeps a quiet WebSocket open, and inside HP2P's 120s idle timeout.
+const PING_INTERVAL: Duration = Duration::from_secs(45);
+
+/// How long one send to the relay server may take before the connection counts as broken.
+/// (Stock iroh reuses [`PING_INTERVAL`] for this; HP2P keeps it at the stock 15s.)
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Number of datagrams which can be sent to the relay server in one batch.
 ///
@@ -854,7 +859,7 @@ impl ActiveRelayActor {
         client_stream: &mut iroh_relay::client::ClientStream,
     ) -> Result<(), RelayConnectionError> {
         // we use the same time as for our ping interval
-        let send_timeout = PING_INTERVAL;
+        let send_timeout = SEND_TIMEOUT;
 
         let mut timeout = pin!(time::sleep(send_timeout));
         let mut sending_fut = pin!(sending_fut);

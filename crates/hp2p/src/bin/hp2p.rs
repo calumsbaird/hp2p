@@ -604,18 +604,18 @@ async fn handle(
                 .unwrap()
                 .iter()
                 .map(|(name, p)| {
-                    let (route, rtt, report) = match &p.session {
+                    let (route, rtt, report, public) = match &p.session {
                         Some(s) => {
                             let (r, rtt) = s.current_route();
-                            (r, rtt.map(|d| d.as_secs_f64() * 1000.0), serde_json::to_value(s.report()).ok())
+                            (r, rtt.map(|d| d.as_secs_f64() * 1000.0), serde_json::to_value(s.report()).ok(), s.public_addrs())
                         }
-                        None => ("none".into(), None, None),
+                        None => ("none".into(), None, None, Value::Null),
                     };
                     json!({
                         "name": name, "hostname": p.file.hostname, "id": p.file.record.peer,
                         "browser": p.file.record.peer_is_browser, "role": p.file.record.role,
                         "state": p.state, "for_secs": p.since.elapsed().as_secs(), "connects": p.connects,
-                        "route": route, "rtt_ms": rtt, "report": report, "last_error": p.last_error,
+                        "route": route, "rtt_ms": rtt, "report": report, "last_error": p.last_error, "public": public,
                     })
                 })
                 .collect();
@@ -934,6 +934,17 @@ fn print_status(v: &Value) {
                 let why = route["reason"].as_str().map(|w| format!(" ({w})")).unwrap_or_default();
                 let rtt = route["rtt_ms"].as_f64().map(|r| format!(" {r:.1} ms")).unwrap_or_default();
                 println!("  {:<16} {}{rtt}{why}", route["route"].as_str().unwrap_or("?"), route["state"].as_str().unwrap_or("?"));
+            }
+            // This machine's public address candidates for hole punching.
+            let pb = &p["public"];
+            if pb.is_object() {
+                let port = pb["local_port"].as_u64().map(|p| p.to_string()).unwrap_or_else(|| "?".into());
+                let stun = pb["stun"].as_str().map(String::from).unwrap_or_else(|| {
+                    format!("none ({})", pb["stun_error"].as_str().unwrap_or("no answer"))
+                });
+                let seen = pb["worker_seen"].as_str().map(|a| format!("{a} ({})", pb["worker_note"].as_str().unwrap_or("")))
+                    .unwrap_or_else(|| format!("none ({})", pb["worker_note"].as_str().unwrap_or("?")));
+                println!("  public address: STUN {stun}; Worker saw {seen}; local UDP port {port}");
             }
         } else if let Some(e) = p["last_error"].as_str() {
             println!("  last error: {e}");

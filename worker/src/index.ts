@@ -17,6 +17,8 @@
 //   GET  /p/<room>/ice?id&ts&sig     STUN/TURN servers for room members
 //   POST /p/<room>/report            a client's connection report (kept only with TELEMETRY)
 //   POST /errors                     a client's error report (kept only with TELEMETRY; errors.ts)
+//   GET  /whoami                     {ip}: the caller's own public address, for an installed
+//                                    app's hole-punching candidate (not logged or stored)
 //   GET  /health                     health check
 //   anything else                    static assets: the demo page (/)
 
@@ -77,6 +79,15 @@ async function route(request: Request, env: Env): Promise<Response> {
   const path = url.pathname;
 
   if (path === "/health") return new Response("hp2p connection manager: ok\n");
+
+  // An installed app asks what public address its requests come from, and offers it to the
+  // paired app as a direct-path candidate (with its own UDP port). The address goes back to
+  // the caller only: it isn't logged, stored or put in telemetry.
+  if (path === "/whoami" && request.method === "GET") {
+    const no = await limited(env, "ice", request);
+    if (no) return no;
+    return Response.json({ ip: request.headers.get("cf-connecting-ip") ?? null }, { headers: { "cache-control": "no-store" } });
+  }
 
   if (path === "/pair/allocate" && request.method === "POST") {
     const no = await limited(env, "pair", request);

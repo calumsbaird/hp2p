@@ -35,7 +35,7 @@ use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
     socket::{
-        Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
+        Metrics as SocketMetrics, RELAY_PATH_KEEP_ALIVE, RELAY_PATH_MAX_IDLE_TIMEOUT,
         remote_map::remote_state::path_watcher::PathStateSender,
         transports::{self, OwnedTransmit, TransportsSender},
     },
@@ -1024,10 +1024,14 @@ impl State {
             %network_path,
         );
         conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);
-        if network_path.is_relay()
-            && let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT))
-        {
-            debug!(?e, "failed to set relay path idle timeout");
+        if network_path.is_relay() {
+            if let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT)) {
+                debug!(?e, "failed to set relay path idle timeout");
+            }
+            // HP2P patch: a slow heartbeat on the relay path, so the relay can sleep.
+            if let Err(e) = path.set_keep_alive_interval(Some(RELAY_PATH_KEEP_ALIVE)) {
+                debug!(?e, "failed to set relay path keep-alive");
+            }
         }
 
         self.set_path_status(conn_id, path, &network_path);

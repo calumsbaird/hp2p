@@ -256,6 +256,9 @@ struct Ctx {
     peer_device: Arc<Mutex<Option<String>>>,
     /// The WebRTC pair in use with addresses and ports, for this device's own page only.
     path: Arc<Mutex<Option<serde_json::Value>>>,
+    /// Installed apps: this device's public address candidates (STUN and what the Worker
+    /// saw), for this device's own status and debug report only.
+    public: Arc<Mutex<serde_json::Value>>,
     /// Wakes the WebRTC driver to try again now (direct path lost, network changed).
     retry: Arc<Notify>,
     /// The state changed after the first report went out: send another.
@@ -294,6 +297,11 @@ impl Ctx {
 /// a network switch, a laptop lid closed for a moment). Within it the same session carries
 /// on, open streams included; after it, the apps reconnect from the saved pairing.
 pub const SESSION_GRACE: Duration = Duration::from_secs(120);
+
+/// How often an idle session pings, at most, over the relay. Each ping wakes the relay's
+/// Durable Object, so between pings it can sleep. Well inside [`SESSION_GRACE`] and inside
+/// the time Cloudflare lets a quiet WebSocket stay open.
+pub const IDLE_KEEPALIVE: Duration = Duration::from_secs(50);
 
 /// The system's HTTP proxy for HTTPS, from the usual environment variables.
 #[cfg(not(target_family = "wasm"))]
@@ -367,31 +375,84 @@ impl Session {
         let me = sk.public();
         let transport = DataChannelTransport::new(me);
         let poll = PollRelay::new(me);
-        #[allow(unused_mut)]
-        let mut b = Endpoint::builder(presets::Minimal)
-            .crypto_provider(crypto_provider())
-            .secret_key(sk.clone())
-            .relay_mode(RelayMode::Custom(relay_map(&room_url)))
-            .add_custom_transport(Arc::new(transport.clone()))
-            .add_custom_transport(Arc::new(poll.clone()))
-            .alpns(vec![ALPN.to_vec()])
-            .transport_config(
-                iroh::endpoint::QuicTransportConfig::builder()
-                    .max_idle_timeout(Some(SESSION_GRACE.try_into().expect("grace fits")))
-                    .build(),
-            );
+        let proxy: Option<String> = {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                opts.proxy.clone().or_else(system_proxy)
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                None
+            }
+        };
+        // Installed apps: ask Cloudflare's STUN server for this device's public address,
+        // from the UDP port iroh is about to bind, so iroh can offer it to the other app
+        // for hole punching (the Worker relay can't answer iroh's own address check).
         #[cfg(not(target_family = "wasm"))]
-        if !opts.iroh_direct {
-            b = b.clear_ip_transports();
-        }
-        // An HTTP proxy for everything that goes to the Worker: the one given, or else the
-        // system's (HTTPS_PROXY, then ALL_PROXY), as on most company networks.
+        let probe = if opts.iroh_direct { Some(crate::stun::probe().await) } else { None };
+        let public = Arc::new(Mutex::new(serde_json::Value::Null));
+        let builder = |fixed_port: Option<u16>| -> Result<iroh::endpoint::Builder> {
+            #[allow(unused_mut)]
+            let mut b = Endpoint::builder(presets::Minimal)
+                .crypto_provider(crypto_provider())
+                .secret_key(sk.clone())
+                .relay_mode(RelayMode::Custom(relay_map(&room_url)))
+                .add_custom_transport(Arc::new(transport.clone()))
+                .add_custom_transport(Arc::new(poll.clone()))
+                .alpns(vec![ALPN.to_vec()])
+                .transport_config(
+                    iroh::endpoint::QuicTransportConfig::builder()
+                        .max_idle_timeout(Some(SESSION_GRACE.try_into().expect("grace fits")))
+                        // The whole connection is pinged only this often when nothing else is
+                        // sent. Direct paths keep their own 5 s keepalive, and the relay path
+                        // has its own slower one (vendored iroh), so an idle session doesn't
+                        // wake the relay every few seconds.
+                        .keep_alive_interval(IDLE_KEEPALIVE)
+                        .build(),
+                );
+            #[cfg(target_family = "wasm")]
+            let _ = (fixed_port, &proxy);
+            #[cfg(not(target_family = "wasm"))]
+            {
+                if !opts.iroh_direct {
+                    b = b.clear_ip_transports();
+                } else if let Some(port) = fixed_port {
+                    b = b
+                        .clear_ip_transports()
+                        .bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
+                        .map_err(|e| anyhow!("{e}"))?
+                        .bind_addr_with_opts(
+                            std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+                            iroh::endpoint::BindOpts::default().set_is_required(false),
+                        )
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                // An HTTP proxy for everything that goes to the Worker: the one given, or else
+                // the system's (HTTPS_PROXY, then ALL_PROXY), as on most company networks.
+                if let Some(p) = proxy.as_ref() {
+                    b = b.proxy_url(p.parse()?);
+                    platform::set_proxy(p);
+                }
+            }
+            Ok(b)
+        };
         #[cfg(not(target_family = "wasm"))]
-        if let Some(p) = opts.proxy.clone().or_else(system_proxy).as_ref() {
-            b = b.proxy_url(p.parse()?);
-            platform::set_proxy(p);
+        let fixed_port = probe.as_ref().map(|p| p.local_port).filter(|p| *p != 0);
+        #[cfg(target_family = "wasm")]
+        let fixed_port: Option<u16> = None;
+        let endpoint = match builder(fixed_port)?.bind().await {
+            Ok(e) => e,
+            // The probe's port was taken in the moment between: bind anywhere instead.
+            Err(e) if fixed_port.is_some() => {
+                tracing::warn!("couldn't bind the probed UDP port ({e}); binding any port");
+                builder(None)?.bind().await.context("binding endpoint")?
+            }
+            Err(e) => return Err(anyhow::Error::from(e).context("binding endpoint")),
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(probe) = probe {
+            public_lookup(&opts, &endpoint, probe, proxy.is_some(), public.clone()).await;
         }
-        let endpoint = b.bind().await.context("binding endpoint")?;
 
         let started = Instant::now();
         let mut report = ConnectionReport {
@@ -491,6 +552,7 @@ impl Session {
             changed: Arc::new(Notify::new()),
             peer_device: Arc::new(Mutex::new(None)),
             path: Arc::new(Mutex::new(None)),
+            public,
         };
         ctx.transition(
             ConnState::Relay,
@@ -648,6 +710,24 @@ impl Session {
     /// own page; not part of the report the Worker gets.
     pub fn path_detail(&self) -> Option<serde_json::Value> {
         self.ctx.path.lock().unwrap().clone()
+    }
+
+    /// Installed apps: this device's public address candidates for hole punching (from
+    /// Cloudflare's STUN server and from what the Worker saw). Null in a browser.
+    pub fn public_addrs(&self) -> serde_json::Value {
+        self.ctx.public.lock().unwrap().clone()
+    }
+
+    /// The other device's addresses that iroh knows (direct UDP candidates, the relay and
+    /// WebRTC), for this device's own page and status.
+    pub async fn peer_addrs(&self) -> Vec<String> {
+        let Some(info) = self.endpoint.remote_info(self.peer).await else { return vec![] };
+        info.addrs()
+            .filter_map(|a| match a.addr() {
+                TransportAddr::Ip(ip) => Some(ip.to_string()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The STUN and TURN servers the Worker hands this session (fresh TURN credentials),
@@ -878,6 +958,66 @@ async fn webrtc_driver(ctx: Ctx) {
             }
         }
     }
+}
+
+/// Installed apps: hands iroh this device's public address candidates, from the STUN
+/// probe and from the address the Worker sees, and keeps them for the status output. The
+/// addresses stay on this device: they go to the paired app (through iroh, end to end
+/// encrypted) and nowhere else, and never into the report or the event log.
+#[cfg(not(target_family = "wasm"))]
+async fn public_lookup(
+    opts: &Options,
+    endpoint: &Endpoint,
+    probe: crate::stun::Probe,
+    proxied: bool,
+    public: Arc<Mutex<serde_json::Value>>,
+) {
+    let port = endpoint
+        .bound_sockets()
+        .iter()
+        .find(|a| a.is_ipv4())
+        .map(|a| a.port())
+        .unwrap_or(probe.local_port);
+    let stun = probe.mapped.filter(|_| port == probe.local_port);
+    if let Some(m) = stun {
+        endpoint.add_external_addr(m.into()).await;
+        tracing::info!("public address from STUN: {m}");
+    }
+    *public.lock().unwrap() = serde_json::json!({
+        "local_port": port,
+        "stun": stun.map(|m| m.to_string()),
+        "stun_error": probe.error,
+        "worker_seen": null,
+        "worker_note": "looking it up",
+    });
+    // The address the Worker sees, paired with iroh's own UDP port: right for routers
+    // that keep the port (no STUN needed), and a second try when STUN was blocked. Not
+    // through a proxy, where the Worker sees the proxy's address.
+    let url = format!("{}/whoami", opts.base());
+    let endpoint = endpoint.clone();
+    platform::spawn(async move {
+        let (seen, note) = if proxied {
+            (None, "skipped: traffic goes through a proxy".to_string())
+        } else {
+            match platform::http_get_json(&url).await {
+                Ok(v) => match v["ip"].as_str().and_then(|ip| ip.parse::<std::net::IpAddr>().ok()) {
+                    Some(std::net::IpAddr::V4(ip)) => {
+                        let cand = std::net::SocketAddrV4::new(ip, port);
+                        if stun != Some(cand) {
+                            endpoint.add_external_addr(cand.into()).await;
+                        }
+                        (Some(cand.to_string()), if stun == Some(cand) { "same as STUN".into() } else { "added".into() })
+                    }
+                    Some(std::net::IpAddr::V6(_)) => (None, "the Worker saw IPv6, which iroh already offers".into()),
+                    None => (None, "no address in the answer".into()),
+                },
+                Err(e) => (None, format!("couldn't ask the Worker: {e:#}")),
+            }
+        };
+        let mut p = public.lock().unwrap();
+        p["worker_seen"] = seen.into();
+        p["worker_note"] = note.into();
+    });
 }
 
 async fn fetch_ice(ctx: &Ctx) -> Result<(Vec<IceServer>, String)> {

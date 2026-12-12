@@ -124,9 +124,15 @@ pub(crate) const PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 5-15s, during which no relay traffic flows. Once the interface recovers, the relay
 /// actor reconnects (DNS + TCP + TLS + WebSocket upgrade), which adds another 1-2s.
 ///
-/// Set to match the connection-level idle timeout (30s) so the relay path survives
-/// as long as the connection itself.
-pub(crate) const RELAY_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Set to match the connection-level idle timeout so the relay path survives
+/// as long as the connection itself. (HP2P patch: 120s, HP2P's session grace; stock 30s.)
+pub(crate) const RELAY_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often an idle relay path is pinged. (HP2P patch; stock iroh pings every path every
+/// [`HEARTBEAT_INTERVAL`].) HP2P's relay is a Cloudflare Durable Object that sleeps between
+/// messages, so a 5s heartbeat through it would keep it awake for as long as a session is
+/// open, even one that has moved to a direct path. Direct paths keep the 5s heartbeat.
+pub(crate) const RELAY_PATH_KEEP_ALIVE: Duration = Duration::from_secs(50);
 
 /// Maximum number of concurrent QUIC multipath paths per connection.
 ///

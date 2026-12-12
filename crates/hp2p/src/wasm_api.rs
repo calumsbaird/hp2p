@@ -66,6 +66,8 @@ pub struct Hp2pSession {
     pinger: Rc<tokio::sync::Mutex<Option<Pinger>>>,
     chat: Rc<tokio::sync::Mutex<Option<ChatOut>>>,
     serving: RefCell<bool>,
+    /// Pause switches for files being sent, by the id the page gave each one.
+    pauses: Rc<RefCell<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>>,
 }
 
 fn wrap(s: Session, on_event: Function) -> Hp2pSession {
@@ -76,7 +78,7 @@ fn wrap(s: Session, on_event: Function) -> Hp2pSession {
             let _ = on_event.call1(&JsValue::NULL, &e.into());
         }
     });
-    Hp2pSession { s, pinger: Default::default(), chat: Default::default(), serving: RefCell::new(false) }
+    Hp2pSession { s, pinger: Default::default(), chat: Default::default(), serving: RefCell::new(false), pauses: Default::default() }
 }
 
 fn opts(worker: String, webrtc: Option<bool>) -> Options {
@@ -163,15 +165,49 @@ impl Hp2pSession {
 
     /// Send a file. `on_progress` gets the bytes sent so far. Resolves with the
     /// milliseconds from opening the stream until the other side confirmed every byte.
-    pub async fn send_file(&self, name: String, data: Vec<u8>, on_progress: Option<Function>) -> Result<f64, JsError> {
-        let d = demo::send_file(&self.s, &name, &data, |n| {
-            if let Some(f) = &on_progress {
-                let _ = f.call1(&JsValue::NULL, &(n as f64).into());
-            }
-        })
-        .await
-        .map_err(err)?;
-        Ok(d.as_secs_f64() * 1000.0)
+    /// With an `id`, the transfer can be held and let go with `pause_transfer`.
+    pub async fn send_file(&self, name: String, data: Vec<u8>, on_progress: Option<Function>, id: Option<String>) -> Result<f64, JsError> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        if let Some(id) = &id {
+            self.pauses.borrow_mut().insert(id.clone(), tx);
+        }
+        let r = demo::send_file_pausable(
+            &self.s,
+            &name,
+            &data,
+            |n| {
+                if let Some(f) = &on_progress {
+                    let _ = f.call1(&JsValue::NULL, &(n as f64).into());
+                }
+            },
+            rx,
+        )
+        .await;
+        if let Some(id) = &id {
+            self.pauses.borrow_mut().remove(id);
+        }
+        Ok(r.map_err(err)?.as_secs_f64() * 1000.0)
+    }
+
+    /// Hold (`paused` true) or let go (false) a file being sent with that `id`. False when
+    /// there's no such transfer (it already finished).
+    pub fn pause_transfer(&self, id: String, paused: bool) -> bool {
+        match self.pauses.borrow().get(&id) {
+            Some(tx) => tx.send(paused).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Installed apps only: this device's public address candidates, as JSON. In a
+    /// browser it's always null (WebRTC finds the address itself).
+    pub fn public_addrs(&self) -> String {
+        self.s.public_addrs().to_string()
+    }
+
+    /// The other device's direct addresses that iroh knows, as a JSON array of
+    /// `ip:port` strings. Empty when the other device is a browser.
+    pub async fn peer_addrs(&self) -> String {
+        serde_json::to_string(&self.s.peer_addrs().await).unwrap_or_else(|_| "[]".into())
     }
 
     /// The route carrying the session now.

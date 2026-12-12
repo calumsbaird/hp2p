@@ -216,3 +216,10 @@ footer { padding-top: .5rem; padding-bottom: calc(2rem + env(safe-area-inset-bot
 /* Before anything starts, only the pairing card shows. */
 body:has(#status[data-state=idle]) #connCard { display: none; }
 body:not(.live) #tryCard { display: none; }
+
+/* Last heard from the other device, when it's been quiet or the session dropped. */
+.seen { margin: -.2rem 0 .6rem; color: var(--muted); }
+.addrbox { margin: .6rem 0; }
+.addrbox p { margin: .25rem 0; overflow-wrap: anywhere; }
+.transfers .top button { margin-left: .5rem; }
+.transfers li.paused .bar i { opacity: .45; }
