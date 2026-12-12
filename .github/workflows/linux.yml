@@ -28,6 +28,9 @@ concurrency:
 
 env:
   DIST: https://hp2p-dist.csbaird.workers.dev/hp2p
+  # Baked into the binary: the Worker it uses when none is set, and the installer it names
+  # when it shows another Linux machine how to pair.
+  WORKER: https://hp2p.csbaird.com
 
 jobs:
   test:
@@ -65,6 +68,8 @@ jobs:
       - name: Build
         env:
           HP2P_COMMIT: ${{ github.sha }}
+          HP2P_DEFAULT_WORKER: ${{ env.WORKER }}
+          HP2P_INSTALL_URL: ${{ env.DIST }}/install.sh
         run: HP2P_COMMIT="${HP2P_COMMIT::12}" cargo build --release --locked --bin hp2p --target "$TARGET"
       - name: Smoke test
         run: |

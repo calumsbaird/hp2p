@@ -770,6 +770,13 @@ const nudgeResume = () => wakeResume?.();
 addEventListener("online", nudgeResume);
 document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && nudgeResume());
 
+// One-line installer for Linux: installs the app, starts it on this Worker and pairs.
+const INSTALL_URL = params.get("install") ?? "https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh";
+const linuxLine = (code) =>
+  `curl -fsSL ${INSTALL_URL} | ${WORKER === "https://hp2p.csbaird.com" ? "" : `HP2P_WORKER=${WORKER} `}sh -s -- pair${code ? ` ${code}` : ""}`;
+$("linuxHost").textContent = linuxLine();
+for (const b of document.querySelectorAll("[data-copy]")) b.onclick = () => copy($(b.dataset.copy).textContent, "Command copied");
+
 $("hostBtn").onclick = () =>
   start(() =>
     host(
@@ -781,6 +788,7 @@ $("hostBtn").onclick = () =>
         $("link").textContent = link.replace(/^https?:\/\//, "");
         $("qr").innerHTML = qr_svg(link); // SVG made by the library from our own link
         $("copyLink").onclick = () => copy(link, "Link copied");
+        $("linuxJoin").textContent = linuxLine(code);
         $("pairStart").hidden = true;
         $("hosting").hidden = false;
         setStatus("pairing", "Waiting for the other device");

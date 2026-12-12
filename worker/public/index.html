@@ -33,6 +33,12 @@
         <button id="joinBtn">Join</button>
       </form>
       <label class="check"><input type="checkbox" id="noWebrtc"> Stay on the relay</label>
+      <details class="linux">
+        <summary class="small muted">Pairing a Linux machine?</summary>
+        <p class="small muted">One line installs the app (any distribution, x86_64 or ARM64) and shows a code to type here:</p>
+        <div class="cmd"><code class="mono small" id="linuxHost"></code><button class="ghost small" data-copy="linuxHost">Copy</button></div>
+        <p class="small muted">Or press Show a code here, and the line under the code joins from Linux.</p>
+      </details>
     </div>
     <div id="hosting" hidden>
       <div class="hosting">
@@ -40,6 +46,8 @@
         <div class="code mono" id="code"></div>
         <p class="muted small">Type this on the other device or scan the code. It works once and expires in 10 minutes.</p>
         <div class="row center"><a id="link" class="mono small" target="_blank" rel="noopener"></a><button class="ghost small" id="copyLink">Copy link</button></div>
+        <p class="muted small">On a Linux machine, this installs the app and joins:</p>
+        <div class="cmd"><code class="mono small" id="linuxJoin"></code><button class="ghost small" data-copy="linuxJoin">Copy</button></div>
         <p class="muted small waiting"><span class="spinner"></span> Waiting for the other device</p>
       </div>
     </div>

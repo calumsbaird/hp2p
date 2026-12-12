@@ -35,6 +35,8 @@ use tokio::{
 const USAGE: &str = "hp2p: pair devices once, then send files, forward ports and chat over a warm peer-to-peer link.
 
   hp2p up [--worker URL] [--foreground]   start the daemon (other commands start it too)
+       [--no-reports | --reports]         stop or resume error and connection reports to the
+                                          Worker (also HP2P_NO_REPORTS=1)
   hp2p down                               stop the daemon
   hp2p pair [--name NAME]                 show a code and QR code for another device to join
   hp2p pair CODE [--name NAME]            join with a code shown on another device
@@ -52,6 +54,12 @@ const USAGE: &str = "hp2p: pair devices once, then send files, forward ports and
 PEER is a peer's name, its host name or the start of its id.
 State lives in $HP2P_HOME (default ~/.local/share/hp2p). The Worker URL comes from
 --worker on `hp2p up`, or $HP2P_WORKER.";
+
+/// The Worker this build uses when none is set (`HP2P_DEFAULT_WORKER` at build time).
+const DEFAULT_WORKER: Option<&str> = option_env!("HP2P_DEFAULT_WORKER");
+/// The one-line installer this build came from (`HP2P_INSTALL_URL` at build time), for the
+/// pairing instructions shown to another Linux machine.
+const INSTALL_URL: Option<&str> = option_env!("HP2P_INSTALL_URL");
 
 const HELLO: u8 = b'h';
 const FILE: u8 = b'f';
@@ -83,6 +91,9 @@ struct Config {
     inbox: Option<PathBuf>,
     #[serde(default)]
     forwarded: Vec<u16>,
+    /// Don't send error or connection reports to the Worker (`hp2p up --no-reports`).
+    #[serde(default)]
+    no_reports: bool,
 }
 
 impl Config {
@@ -472,7 +483,7 @@ impl Reply {
     }
 }
 
-async fn daemon(worker: Option<String>) -> Result<()> {
+async fn daemon(worker: Option<String>, no_reports: Option<bool>) -> Result<()> {
     let dir = home();
     make_private_dir(&dir)?;
     let sock = socket_path();
@@ -489,6 +500,18 @@ async fn daemon(worker: Option<String>) -> Result<()> {
     if let Some(w) = worker.or_else(|| std::env::var("HP2P_WORKER").ok()).filter(|w| !w.is_empty()) {
         cfg.worker = w.trim_end_matches('/').to_string();
         cfg.save()?;
+    } else if cfg.worker.is_empty()
+        && let Some(w) = DEFAULT_WORKER
+    {
+        cfg.worker = w.trim_end_matches('/').to_string();
+        cfg.save()?;
+    }
+    if no_reports.is_some_and(|n| n != cfg.no_reports) {
+        cfg.no_reports = no_reports.unwrap();
+        cfg.save()?;
+    }
+    if cfg.no_reports {
+        errors::set_enabled(false);
     }
     let (events, _) = broadcast::channel(256);
     let d: D = Arc::new(Daemon {
@@ -784,9 +807,7 @@ async fn pair(d: D, req: &Value, reply: &mut Reply) -> Result<()> {
             let qr = qrcode::QrCode::new(link.as_bytes())
                 .map(|q| q.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build())
                 .unwrap_or_default();
-            reply
-                .send(json!({"msg": format!("{qr}\nOn the other device run:  hp2p pair {code}\nor open:  {link}\nWaiting..."), "code": code, "link": link}))
-                .await?;
+            reply.send(json!({"msg": pair_instructions(&qr, &base, &code, &link), "code": code, "link": link})).await?;
             hosting.wait().await?
         }
     };
@@ -816,6 +837,20 @@ async fn pair(d: D, req: &Value, reply: &mut Reply) -> Result<()> {
     reply.send(json!({"msg": format!("paired with {name} (now on {route}); it reconnects by itself from now on"), "peer": name})).await
 }
 
+/// Every way another device can join with `code`: the QR code and link for a phone or any
+/// browser, the code to type on the web page, and the commands for a Linux machine.
+fn pair_instructions(qr: &str, base: &str, code: &str, link: &str) -> String {
+    let site = base.trim_start_matches("https://").trim_start_matches("http://");
+    let mut m = format!("{qr}\nPair another device with code {code}. It works once, for 10 minutes.\n\n");
+    m += &format!("  Phone or browser:  scan the QR code, or open {link}\n");
+    m += &format!("                     (or open {site} and type {code})\n");
+    if let Some(url) = INSTALL_URL {
+        m += &format!("  New Linux machine: curl -fsSL {url} | sh -s -- pair {code}\n");
+    }
+    m += &format!("  Has hp2p already:  hp2p pair {code}\n\nWaiting for the other device...");
+    m
+}
+
 // ---------- the client side ----------
 
 /// An error the daemon sent back; the daemon has reported it already.
@@ -841,7 +876,7 @@ fn install_panic_hook() {
     }));
 }
 
-fn start_daemon(worker: Option<&str>) -> Result<()> {
+fn start_daemon(worker: Option<&str>, no_reports: Option<bool>) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let dir = home();
     make_private_dir(&dir)?;
@@ -850,6 +885,15 @@ fn start_daemon(worker: Option<&str>) -> Result<()> {
     cmd.arg("up").arg("--foreground");
     if let Some(w) = worker {
         cmd.arg("--worker").arg(w);
+    }
+    match no_reports {
+        Some(true) => {
+            cmd.arg("--no-reports");
+        }
+        Some(false) => {
+            cmd.arg("--reports");
+        }
+        None => {}
     }
     cmd.stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log).process_group(0);
     cmd.spawn().context("starting the daemon")?;
@@ -863,7 +907,7 @@ async fn connect(autostart: bool) -> Result<UnixStream> {
     if !autostart {
         bail!("the daemon isn't running (start it with `hp2p up`)");
     }
-    start_daemon(None)?;
+    start_daemon(None, None)?;
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Ok(s) = UnixStream::connect(socket_path()).await {
@@ -1041,15 +1085,22 @@ async fn run(args: Vec<String>) -> Result<()> {
         },
         "up" => {
             let worker = opt(&args, "--worker");
+            let no_reports = if flag(&args, "--no-reports") {
+                Some(true)
+            } else if flag(&args, "--reports") {
+                Some(false)
+            } else {
+                None
+            };
             if flag(&args, "--foreground") {
                 tracing_subscriber::fmt()
                     .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
                     .with_writer(std::io::stderr)
                     .init();
                 install_panic_hook();
-                let res = daemon(worker.clone()).await;
+                let res = daemon(worker.clone(), no_reports).await;
                 if let Err(e) = &res {
-                    if UnixStream::connect(socket_path()).await.is_err() {
+                    if UnixStream::connect(socket_path()).await.is_err() && no_reports != Some(true) && !Config::load().no_reports {
                         let w = worker.or_else(|| std::env::var("HP2P_WORKER").ok()).unwrap_or_else(|| Config::load().worker);
                         errors::report(&w, ErrorReport::new("daemon.start", "daemon", "local", e)).await;
                     }
@@ -1060,15 +1111,19 @@ async fn run(args: Vec<String>) -> Result<()> {
                 if let Some(w) = worker {
                     bail!("the daemon is already running; stop it with `hp2p down` to change the Worker to {w}");
                 }
+                if no_reports.is_some() {
+                    bail!("the daemon is already running; stop it with `hp2p down`, then run `hp2p up` with that flag");
+                }
                 println!("hp2p daemon already running");
                 return Ok(());
             }
-            start_daemon(worker.as_deref())?;
+            start_daemon(worker.as_deref(), no_reports)?;
             request(json!({"cmd": "ping"}), false).await.or_else(|_| {
                 std::thread::sleep(Duration::from_millis(500));
                 Ok::<_, anyhow::Error>(vec![])
             })?;
             println!("hp2p daemon started (state in {})", home().display());
+            println!("Next: `hp2p pair` shows a QR code, a link and a code for another device.");
         }
         "down" => {
             request(json!({"cmd": "down"}), false).await?;

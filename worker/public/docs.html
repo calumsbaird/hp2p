@@ -234,9 +234,12 @@
 
   <h2 id="clients">Linux and other clients</h2>
   <h3>Linux command line and daemon</h3>
-  <p>One binary that is both a background daemon and its client. Static builds for x86_64 and aarch64; the installer checks the SHA-256.</p>
-  <pre><code>curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh</code></pre>
-  <pre><code>hp2p up --worker https://hp2p.csbaird.com   # start the daemon (or set HP2P_WORKER)
+  <p>One binary that is both a background daemon and its client. Static builds for x86_64 and aarch64 run on any distribution with nothing else installed; the installer checks the SHA-256 and says what to run next.</p>
+  <pre><code>curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh                          # install only
+curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair                  # install, start, show a code
+curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair 42-maple-otter   # install, start, join</code></pre>
+  <p><code>hp2p pair</code> prints every way to join: a QR code and a link for a phone or browser, the code to type on this page, the one-liner for a new Linux machine, and the command for one that has the app. This page shows the same under "Pairing a Linux machine?" and under each code.</p>
+  <pre><code>hp2p up --worker https://hp2p.csbaird.com   # start the daemon (this is the default Worker)
 hp2p pair --name laptop       # shows a code and a QR code
 hp2p pair 42-maple-otter      # on the other device
 hp2p status                   # peers, their routes, the full route ladder
@@ -246,6 +249,7 @@ hp2p forward 9222             # let paired devices reach 127.0.0.1:9222 here
 hp2p open desktop 9222        # on the other device: 127.0.0.1:9222 now reaches it
 hp2p service install          # keep it running across reboots (systemd user unit)</code></pre>
   <p>A browser can pair with the app too: open the invite link that <code>hp2p pair</code> prints. Pairings live in <code>~/.local/share/hp2p</code> (or <code>$HP2P_HOME</code>), readable by you only.</p>
+  <p>When something fails, the app sends the Worker a short error report (an error code, the stage, version and platform, and its last log lines with addresses and codes removed), and each session sends a connection report (which routes worked, with no addresses). No file names, contents, keys or codes. Turn both off with <code>hp2p up --no-reports</code> (kept until <code>--reports</code>), <code>HP2P_NO_REPORTS=1</code>, or <code>?noreports=1</code> on this page.</p>
 
   <h3>Rust library</h3>
   <pre><code>use hp2p::session::{Options, host, join, reconnect};

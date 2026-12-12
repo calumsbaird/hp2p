@@ -7,7 +7,8 @@
 //! a pairing code or a key before storing it, and keeps it for 30 days. Nothing else is
 //! sent: no file names or contents, no peer names, no addresses.
 //!
-//! Turn it off with `HP2P_NO_ERROR_REPORTS=1` (native) or [`set_enabled`].
+//! Turn it off with `HP2P_NO_REPORTS=1` or `HP2P_NO_ERROR_REPORTS=1` (native), `hp2p up
+//! --no-reports`, or [`set_enabled`]. That also stops the per-session connection reports.
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -36,8 +37,10 @@ pub fn set_enabled(on: bool) {
 
 pub fn enabled() -> bool {
     #[cfg(not(target_family = "wasm"))]
-    if std::env::var("HP2P_NO_ERROR_REPORTS").map(|v| !v.is_empty() && v != "0").unwrap_or(false) {
-        return false;
+    for k in ["HP2P_NO_REPORTS", "HP2P_NO_ERROR_REPORTS"] {
+        if std::env::var(k).map(|v| !v.is_empty() && v != "0").unwrap_or(false) {
+            return false;
+        }
     }
     !DISABLED.load(Ordering::Relaxed)
 }

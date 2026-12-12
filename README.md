@@ -25,6 +25,8 @@ Install it on Linux (static x86_64 and aarch64 builds of each change to main; th
 
 ```sh
 curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh
+curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair            # also start it and show a code
+curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair CODE       # also start it and join
 ```
 
 It installs to `~/.local/bin` (set `HP2P_INSTALL_DIR` to change that). `HP2P_VERSION=<commit>` installs the build of one commit, by its first 12 characters, and `hp2p --version` shows which commit you have. Or build it from source with `cargo install --git https://github.com/calumsbaird/hp2p hp2p --bin hp2p`.
@@ -143,7 +145,7 @@ A connection report may also carry a run id (`session`, the same one as the clie
 
 ### Error reports
 
-When something fails, the `hp2p` daemon and CLI, `hp2p-node`, the browser library and the demo page send a short report to the Worker they use (`POST /errors`): an error code such as `pair.join` or `session.reconnect`, the component, version, platform, the stage it failed at (pairing, relay, upgrade), a random id for that run, a short message and its last 30 log lines. The Worker removes anything that looks like an IP address, a pairing code, a key, an email address or a URL query before storing it, adds country and network (ASN), and, with telemetry on, keeps it 30 days. Contents, keys and codes are never sent. Each code is sent at most once every 10 minutes per run, and typing mistakes (an unknown peer name, a missing file) aren't sent. Turn it off with `HP2P_NO_ERROR_REPORTS=1`, `set_error_reports(false)` in the library, or `?noreports=1` on the demo page.
+When something fails, the `hp2p` daemon and CLI, `hp2p-node`, the browser library and the demo page send a short report to the Worker they use (`POST /errors`): an error code such as `pair.join` or `session.reconnect`, the component, version, platform, the stage it failed at (pairing, relay, upgrade), a random id for that run, a short message and its last 30 log lines. The Worker removes anything that looks like an IP address, a pairing code, a key, an email address or a URL query before storing it, adds country and network (ASN), and, with telemetry on, keeps it 30 days. Contents, keys and codes are never sent. Each code is sent at most once every 10 minutes per run, and typing mistakes (an unknown peer name, a missing file) aren't sent. Turn it off, together with the per-session connection reports, with `hp2p up --no-reports` (saved until `--reports`), `HP2P_NO_REPORTS=1` (or the older `HP2P_NO_ERROR_REPORTS=1`), `set_error_reports(false)` in the library, or `?noreports=1` on the demo page.
 
 With telemetry on, `errors()` above lists them by code. Exceptions in the Worker itself are recorded the same way (`worker.exception`), and always logged to Workers Logs when `observability` is enabled.
 
