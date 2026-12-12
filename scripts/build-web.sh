@@ -15,5 +15,7 @@ if command -v wasm-opt >/dev/null; then
 fi
 if [[ "${1:-}" == "--node" ]]; then
   wasm-bindgen --target nodejs --out-dir "$CARGO_TARGET_DIR/pkg-node" --no-typescript "$WASM"
+  # CommonJS, whatever the repository's own package.json says.
+  echo '{"type": "commonjs"}' >"$CARGO_TARGET_DIR/pkg-node/package.json"
 fi
 ls -la worker/public/pkg

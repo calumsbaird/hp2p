@@ -5,6 +5,7 @@
 //   node test/browser-in-node.mjs <pkg-node dir> <worker url> join CODE [secs] [--no-webrtc] [--save FILE]
 //   node test/browser-in-node.mjs <pkg-node dir> <worker url> host [secs] [--save FILE]
 //   node test/browser-in-node.mjs <pkg-node dir> <worker url> connect FILE [secs]
+// --trace: a line a ping, "TRACE <ms since start> <round trip ms> <route> <state>" (test/nat).
 // --send-mb N: after connecting, send an N MB file (random bytes) and check the peer confirms it.
 // NDC_ROOT: a directory where `npm install node-datachannel` was run (default: cwd).
 import { createRequire } from "node:module";
@@ -57,6 +58,7 @@ let failed = 0;
 while (Date.now() - t0 < secs * 1000) {
   try {
     const ms = await s.ping();
+    if (flag("--trace")) console.log(`TRACE ${Date.now() - t0} ${ms.toFixed(1)} ${s.route()} ${s.state()}`);
     if (n % 8 === 0) console.log(`[browser] ping ${n}: ${ms.toFixed(1)} ms, route ${s.route()}`);
   } catch (e) {
     failed++;

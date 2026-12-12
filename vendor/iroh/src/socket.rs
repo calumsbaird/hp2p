@@ -134,6 +134,26 @@ pub(crate) const RELAY_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(120
 /// open, even one that has moved to a direct path. Direct paths keep the 5s heartbeat.
 pub(crate) const RELAY_PATH_KEEP_ALIVE: Duration = Duration::from_secs(50);
 
+/// HP2P patch: ids of custom transports that are relays in all but name (HP2P's HTTPS
+/// polling to its Worker), whose paths get the relay's slow keep-alive and long idle
+/// timeout instead of a direct path's fast ones. See
+/// [`crate::endpoint::transports::treat_as_relay`].
+static RELAY_LIKE_CUSTOM: std::sync::RwLock<Vec<u64>> = std::sync::RwLock::new(Vec::new());
+
+/// HP2P patch: paths over the custom transport `id` are treated as relay paths for keep-alive
+/// and idle timeout. For a custom transport that goes through a server which charges per
+/// message or sleeps between them.
+pub fn treat_custom_transport_as_relay(id: u64) {
+    let mut ids = RELAY_LIKE_CUSTOM.write().expect("poisoned");
+    if !ids.contains(&id) {
+        ids.push(id);
+    }
+}
+
+pub(crate) fn is_relay_like_custom(id: u64) -> bool {
+    RELAY_LIKE_CUSTOM.read().map(|ids| ids.contains(&id)).unwrap_or(false)
+}
+
 /// Maximum number of concurrent QUIC multipath paths per connection.
 ///
 /// We expect 1 relay path, and then leave space for ~3 IP and custom transport paths.

@@ -4,3 +4,4 @@ node_modules
 *.pairing.json
 bench/results/
 worker/.dev.vars
+test/nat/out/

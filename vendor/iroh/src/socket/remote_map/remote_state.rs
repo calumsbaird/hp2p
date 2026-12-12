@@ -65,6 +65,13 @@ const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 /// Even if we have some non-relay route that works.
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// HP2P patch: the first wait between upgrade checks, after a connection starts or loses its
+/// last IP path. Each check with no good IP path doubles the wait, up to
+/// [`UPGRADE_INTERVAL`]. Stock iroh waits the whole [`UPGRADE_INTERVAL`] each time, so a
+/// session whose direct path dropped for a moment stayed on the relay for up to a minute
+/// after the network came back (38 to 51 s measured).
+const UPGRADE_FAST_INTERVAL: Duration = Duration::from_secs(5);
+
 /// The time after which an idle [`RemoteStateActor`] stops.
 ///
 /// The actor only enters the idle state if no connections are active and no inbox senders exist
@@ -158,6 +165,9 @@ struct State {
     selected_path: Option<transports::FourTuple>,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
+    /// HP2P patch: when the next upgrade check is due, and the wait after that one.
+    next_upgrade_check: Instant,
+    upgrade_backoff: Duration,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
     scheduled_open_path: Option<Instant>,
     /// Paths which we still need to open.
@@ -199,6 +209,8 @@ impl RemoteStateActor {
                 last_holepunch: None,
                 selected_path: Default::default(),
                 scheduled_holepunch: None,
+                next_upgrade_check: Instant::now(),
+                upgrade_backoff: UPGRADE_FAST_INTERVAL,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
@@ -248,7 +260,8 @@ impl RemoteStateActor {
         let idle_timeout = time::sleep(ACTOR_MAX_IDLE_TIMEOUT);
         n0_future::pin!(idle_timeout);
 
-        let check_connections = time::interval(UPGRADE_INTERVAL);
+        // HP2P patch: ticks every UPGRADE_FAST_INTERVAL; check_connections runs when due.
+        let check_connections = time::interval(UPGRADE_FAST_INTERVAL);
         n0_future::pin!(check_connections);
 
         loop {
@@ -318,7 +331,9 @@ impl RemoteStateActor {
                     self.state.handle_address_lookup_item(item);
                 }
                 _ = check_connections.tick() => {
-                    self.check_connections();
+                    if Instant::now() >= self.state.next_upgrade_check {
+                        self.check_connections();
+                    }
                 }
                 _ = &mut idle_timeout => {
                     if self.is_idle(&inbox) {
@@ -367,13 +382,15 @@ impl RemoteStateActor {
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
                 // PATCH (p2p-prototype): a custom-transport address (for example a WebRTC
                 // data channel that came up after the session started on the relay) that
-                // is learned while connections are live gets opened on every live
-                // connection, so the path selector can move traffic onto it with no
-                // reconnect. Upstream iroh 1.7.0 only opens paths at connect time.
+                // is given while connections are live gets opened on every live
+                // connection that doesn't have it open, so the path selector can move
+                // traffic onto it with no reconnect. Upstream iroh 1.7.0 only opens paths
+                // at connect time. Known addresses too: a WebRTC channel opened again
+                // after its path was abandoned has the same address as before (HP2P
+                // patch, found by test/nat "cut browser open").
                 let new_custom: Vec<transports::Addr> =
                     to_transports_addr(self.state.endpoint_id, addrs.iter().cloned())
                         .filter(|a| matches!(a, transports::Addr::Custom(_)))
-                        .filter(|a| !self.state.paths.addrs().any(|k| k == a))
                         .collect();
                 self.state.handle_msg_resolve_remote(addrs, tx);
                 for addr in new_custom {
@@ -639,6 +656,13 @@ impl RemoteStateActor {
                     ?reason
                 );
 
+                // HP2P patch: an IP path gone (the network dropped it, or it went silent):
+                // check for a way back soon, and often at first, instead of in a minute.
+                if network_path.is_ip() {
+                    self.state.upgrade_backoff = UPGRADE_FAST_INTERVAL;
+                    self.state.next_upgrade_check = Instant::now() + UPGRADE_FAST_INTERVAL;
+                }
+
                 // If the remote closed our selected path, select a new one.
                 self.select_path();
             }
@@ -798,6 +822,11 @@ impl RemoteStateActor {
             debug!("connections are not good enough, triggering holepunching");
             self.trigger_holepunching();
         }
+        // HP2P patch: the next check sooner while there's no good path, backing off to
+        // UPGRADE_INTERVAL.
+        let wait = if is_goodenough { UPGRADE_INTERVAL } else { self.state.upgrade_backoff };
+        self.state.next_upgrade_check = Instant::now() + wait;
+        self.state.upgrade_backoff = (self.state.upgrade_backoff * 2).min(UPGRADE_INTERVAL);
     }
 }
 
@@ -1024,7 +1053,10 @@ impl State {
             %network_path,
         );
         conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);
-        if network_path.is_relay() {
+        // HP2P patch: a custom transport marked relay-like (HTTPS polling) is paced like one.
+        let relay_like = network_path.is_relay()
+            || matches!(network_path.remote(), transports::Addr::Custom(ref c) if crate::socket::is_relay_like_custom(c.id()));
+        if relay_like {
             if let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT)) {
                 debug!(?e, "failed to set relay path idle timeout");
             }
