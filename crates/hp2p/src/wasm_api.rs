@@ -191,6 +191,14 @@ impl Hp2pSession {
 
     /// Hold (`paused` true) or let go (false) a file being sent with that `id`. False when
     /// there's no such transfer (it already finished).
+    /// Once this session has ended: the newer connection the same device opened to it,
+    /// as a new session on the same endpoint, if that is why it ended (the other side's
+    /// page reloaded or its app restarted). Use it instead of `reconnect`, and don't call
+    /// `close` on this one. Host side only; undefined otherwise.
+    pub fn take_newer(&self, on_event: Function) -> Option<Hp2pSession> {
+        self.s.take_newer().map(|s| wrap(s, on_event))
+    }
+
     pub fn pause_transfer(&self, id: String, paused: bool) -> bool {
         match self.pauses.borrow().get(&id) {
             Some(tx) => tx.send(paused).is_ok(),

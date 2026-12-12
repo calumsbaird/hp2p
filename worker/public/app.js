@@ -742,6 +742,15 @@ async function resume(why) {
   }
   session = null;
   clearInterval(refresh.timer);
+  // The other device came back on a new connection (its page reloaded, its app restarted):
+  // carry on with that one at once.
+  const next = old.take_newer?.(log);
+  if (next) {
+    log("the other device reconnected");
+    resume.on = false;
+    attach(next);
+    return;
+  }
   old.close().catch(() => {});
   const until = Date.now() + RESUME_FOR_MS;
   let wait = 1000;

@@ -8,7 +8,7 @@
 //!   hp2p-node connect FILE [--secs N]
 //!       Reconnects to a device paired earlier (a file written by --save), with no code.
 //!
-//! Common options: --worker URL (default $HP2P_WORKER, else http://127.0.0.1:8787), --no-webrtc,
+//! Common options: --worker URL (default $HP2P_WORKER, else hp2p.csbaird.com), --no-webrtc,
 //! --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS.
 use std::{sync::Arc, time::Duration};
 
@@ -25,7 +25,7 @@ const USAGE: &str = "hp2p-node: pair with another device through an HP2P Worker 
   hp2p-node join CODE [--save FILE] [--secs N]
   hp2p-node connect FILE [--secs N]        reconnect to a saved pairing, no code
 
-Options: --worker URL (or set HP2P_WORKER; default http://127.0.0.1:8787),
+Options: --worker URL (or set HP2P_WORKER; default https://hp2p.csbaird.com),
          --no-webrtc, --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS";
 
 fn arg_value(args: &[String], name: &str) -> Option<String> {
@@ -153,7 +153,7 @@ fn main() {
             };
             let worker = arg_value(&args, "--worker")
                 .or_else(|| std::env::var("HP2P_WORKER").ok().filter(|w| !w.is_empty()))
-                .unwrap_or("http://127.0.0.1:8787".into());
+                .unwrap_or(hp2p::DEFAULT_WORKER.into());
             let stage = hp2p::errors::stage_of(&e, "local");
             let r = hp2p::errors::ErrorReport::new(&format!("node.{cmd}"), "node", stage, &e);
             let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), hp2p::errors::report(&worker, r)).await });
@@ -182,7 +182,7 @@ async fn run() -> Result<()> {
     }
     let worker = arg_value(&args, "--worker")
         .or_else(|| std::env::var("HP2P_WORKER").ok().filter(|w| !w.is_empty()))
-        .unwrap_or("http://127.0.0.1:8787".into());
+        .unwrap_or(hp2p::DEFAULT_WORKER.into());
     let mut opts = Options::new(worker);
     opts.webrtc = !args.iter().any(|a| a == "--no-webrtc");
     opts.iroh_direct = !args.iter().any(|a| a == "--no-iroh-direct");

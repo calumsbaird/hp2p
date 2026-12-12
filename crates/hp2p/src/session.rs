@@ -79,8 +79,10 @@ impl Options {
     pub fn new(worker: impl Into<String>) -> Self {
         Self { worker: worker.into(), webrtc: true, iroh_direct: true, webrtc_timeout: Duration::from_secs(15), websocket_timeout: Duration::from_secs(3), proxy: None, secret_key: None }
     }
+    /// The Worker's base URL; [`crate::DEFAULT_WORKER`] when none was given.
     pub fn base(&self) -> String {
-        self.worker.trim_end_matches('/').to_string()
+        let w = if self.worker.trim().is_empty() { crate::DEFAULT_WORKER } else { self.worker.as_str() };
+        w.trim_end_matches('/').to_string()
     }
     fn ws_base(&self) -> String {
         let b = self.base();
@@ -239,6 +241,61 @@ pub struct Session {
     app_streams: tokio::sync::Mutex<mpsc::Receiver<(SendStream, RecvStream)>>,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
     ctx: Ctx,
+    /// What [`Session::take_newer`] needs to run a newer connection on the same endpoint.
+    setup: Setup,
+    /// Host: a newer connection from the same peer, which ended this session.
+    newer: Arc<Mutex<Option<Connection>>>,
+}
+
+/// Everything a session is built from apart from its connection.
+#[derive(Clone)]
+struct Setup {
+    opts: Options,
+    sk: SecretKey,
+    paired: Paired,
+    record: PairRecord,
+    endpoint: Endpoint,
+    transport: DataChannelTransport,
+    room_url: RelayUrl,
+    public: Arc<Mutex<serde_json::Value>>,
+    /// The report as it stood when the connection came up (routes tried so far).
+    report: ConnectionReport,
+    polling: bool,
+}
+
+/// How long the joiner waits for the host to answer before giving up on this try.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Host side: keep accepting on the session's endpoint. The paired peer connecting again
+/// means its old connection is dead even if QUIC hasn't noticed yet (that takes up to
+/// [`SESSION_GRACE`]): keep the new connection and close the old one. Anyone else is
+/// turned away, as when the session started.
+async fn watch_newer(endpoint: Endpoint, peer: EndpointId, current: Connection, slot: Arc<Mutex<Option<Connection>>>) {
+    use futures::future::{Either, select};
+    loop {
+        let incoming = {
+            let accept = std::pin::pin!(endpoint.accept());
+            let closed = std::pin::pin!(current.closed());
+            match select(accept, closed).await {
+                Either::Left((Some(inc), _)) => inc,
+                _ => return,
+            }
+        };
+        let c = match incoming.await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("incoming failed: {e}");
+                continue;
+            }
+        };
+        if c.remote_id() != peer {
+            c.close(1u32.into(), b"not paired");
+            continue;
+        }
+        *slot.lock().unwrap() = Some(c);
+        current.close(2u32.into(), b"replaced by a newer connection");
+        return;
+    }
 }
 
 #[derive(Clone)]
@@ -513,7 +570,14 @@ impl Session {
         let conn = if paired.role == "join" {
             let via = if polling { poll_transport_addr(paired.peer) } else { TransportAddr::Relay(room_url.clone()) };
             let addr = EndpointAddr::from_parts(paired.peer, [via]);
-            endpoint.connect(addr, ALPN).await.context("connecting through the relay")?
+            // A host that's up answers in a second or two. Don't wait out the whole
+            // session grace for one that isn't: fail, and let the caller try again.
+            n0_future_timeout(DIAL_TIMEOUT, endpoint.connect(addr, ALPN))
+                .await
+                .ok_or_else(|| {
+                    anyhow!("the other device didn't answer within {} s; it may be offline", DIAL_TIMEOUT.as_secs())
+                })?
+                .context("connecting through the relay")?
         } else {
             loop {
                 let inc = endpoint.accept().await.ok_or_else(|| anyhow!("endpoint closed"))?;
@@ -531,6 +595,16 @@ impl Session {
                 c.close(1u32.into(), b"not paired");
             }
         };
+        let setup = Setup { opts, sk, paired, record, endpoint, transport, room_url, public, report, polling };
+        Ok(Self::start(setup, conn, started, false))
+    }
+
+    /// Run a session on a connection that is up: the first one, or (host only) a newer
+    /// one the same peer opened on this endpoint, which takes over from the old one.
+    fn start(setup: Setup, conn: Connection, started: Instant, resumed: bool) -> Session {
+        let Setup { opts, sk, paired, record, endpoint, transport, room_url, public, report, polling } = setup.clone();
+        let mut report = report;
+        report.t0 = Some(started);
         let first_byte = started.elapsed().as_secs_f64() * 1000.0;
         report.first_byte_ms = Some(first_byte);
         report.key_exchange = key_exchange(&conn);
@@ -558,11 +632,15 @@ impl Session {
             ConnState::Relay,
             Some(if polling { "relay over HTTPS polling" } else { "relay over WebSocket" }.to_string()),
         );
-        ctx.event(format!(
-            "connected through the relay ({}) in {first_byte:.0} ms, key exchange {}",
-            if polling { "HTTPS polling" } else { "WebSocket" },
-            ctx.report.lock().unwrap().key_exchange.as_deref().unwrap_or("unknown"),
-        ));
+        if resumed {
+            ctx.event("the other device reconnected; carrying on with its new connection".to_string());
+        } else {
+            ctx.event(format!(
+                "connected through the relay ({}) in {first_byte:.0} ms, key exchange {}",
+                if polling { "HTTPS polling" } else { "WebSocket" },
+                ctx.report.lock().unwrap().key_exchange.as_deref().unwrap_or("unknown"),
+            ));
+        }
 
         // Accept loop: signal streams and app streams.
         {
@@ -654,20 +732,46 @@ impl Session {
             platform::spawn(async move { report_loop(ctx).await });
         }
 
-        Ok(Session {
+        // The host keeps listening: if the same peer connects again (its page reloaded, its
+        // app restarted, its network changed under it), the new connection takes over now
+        // instead of waiting for the old one to time out.
+        let newer = Arc::new(Mutex::new(None));
+        if paired.role == "host" {
+            let (endpoint, conn, newer) = (endpoint.clone(), conn.clone(), newer.clone());
+            platform::spawn(async move { watch_newer(endpoint, paired.peer, conn, newer).await });
+        }
+
+        Session {
             endpoint,
             conn,
             peer: paired.peer,
             room_url,
             role: paired.role,
-            saved: false,
+            saved: resumed,
             record,
             peer_device: ctx.peer_device.clone(),
             report: ctx.report.clone(),
             app_streams: tokio::sync::Mutex::new(app_rx),
             events: tokio::sync::Mutex::new(ev_rx),
             ctx,
-        })
+            setup,
+            newer,
+        }
+    }
+
+    /// Once this session has ended: the newer connection the same peer opened, as a
+    /// session on the same endpoint, if that is why it ended. Then don't close the
+    /// endpoint; the new session uses it. Host side only; None otherwise.
+    pub fn take_newer(&self) -> Option<Session> {
+        let conn = self.newer.lock().unwrap().take()?;
+        let mut s = Self::start(self.setup.clone(), conn, Instant::now(), true);
+        s.saved = self.saved;
+        Some(s)
+    }
+
+    /// Whether a newer connection from the same peer replaced this session.
+    pub fn replaced(&self) -> bool {
+        self.newer.lock().unwrap().is_some()
     }
 
     /// The pairing to save, so the two devices can reconnect later without a code.
@@ -1427,4 +1531,99 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 fn key_exchange(conn: &Connection) -> Option<String> {
     let data = conn.handshake_data()?.downcast::<noq_proto::crypto::rustls::HandshakeData>().ok()?;
     data.negotiated_key_exchange_group.map(|g| format!("{g:?}"))
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    async fn endpoint(sk: SecretKey) -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .crypto_provider(crypto_provider())
+            .secret_key(sk)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .unwrap()
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    fn addr_of(e: &Endpoint) -> EndpointAddr {
+        let ip = e
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.is_ipv4())
+            .expect("an IPv4 socket");
+        EndpointAddr::from_parts(e.id(), [TransportAddr::Ip(ip)])
+    }
+
+    /// The paired peer reconnecting (a reloaded page, a restarted app) must not wait for
+    /// the old connection to time out: the host takes the new one at once. Anyone else is
+    /// still turned away.
+    #[tokio::test]
+    async fn host_takes_over_when_the_peer_reconnects() {
+        let host = endpoint(SecretKey::generate()).await;
+        let peer_key = SecretKey::generate();
+
+        // First connection, as when the session started.
+        let first_peer = endpoint(peer_key.clone()).await;
+        let (old, _first) = tokio::join!(
+            async { host.accept().await.unwrap().await.unwrap() },
+            async { first_peer.connect(addr_of(&host), ALPN).await.unwrap() },
+        );
+        let slot = Arc::new(Mutex::new(None));
+        let watcher = tokio::spawn(watch_newer(
+            host.clone(),
+            peer_key.public(),
+            old.clone(),
+            slot.clone(),
+        ));
+
+        // A stranger is refused and changes nothing.
+        let stranger = endpoint(SecretKey::generate()).await;
+        let c = stranger.connect(addr_of(&host), ALPN).await.unwrap();
+        let why = tokio::time::timeout(Duration::from_secs(5), c.closed())
+            .await
+            .expect("refused");
+        assert!(why.to_string().contains("not paired"), "{why}");
+        assert!(old.close_reason().is_none());
+        assert!(slot.lock().unwrap().is_none());
+
+        // The same peer comes back from a new endpoint (the old one just vanished, sending
+        // nothing, as a reloaded page does). The host keeps the new connection and drops
+        // the old one right away.
+        let second_peer = endpoint(peer_key.clone()).await;
+        let fresh = second_peer.connect(addr_of(&host), ALPN).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), watcher)
+            .await
+            .expect("took over")
+            .unwrap();
+        assert!(old.close_reason().is_some(), "the old connection is closed");
+        let kept = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the new connection is kept");
+        assert_eq!(kept.remote_id(), peer_key.public());
+        assert!(kept.close_reason().is_none() && fresh.close_reason().is_none());
+
+        // And it carries data.
+        let (mut send, mut recv) = fresh.open_bi().await.unwrap();
+        send.write_all(b"hi").await.unwrap();
+        send.finish().unwrap();
+        let (mut hs, mut hr) = kept.accept_bi().await.unwrap();
+        assert_eq!(hr.read_to_end(16).await.unwrap(), b"hi");
+        hs.write_all(b"ok").await.unwrap();
+        hs.finish().unwrap();
+        assert_eq!(recv.read_to_end(16).await.unwrap(), b"ok");
+    }
+
+    /// The joiner gives up on a host that doesn't answer rather than hanging.
+    #[test]
+    fn dial_timeout_is_well_inside_the_grace() {
+        assert!(DIAL_TIMEOUT < SESSION_GRACE / 2);
+    }
 }

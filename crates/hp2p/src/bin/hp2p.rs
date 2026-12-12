@@ -34,29 +34,38 @@ use tokio::{
 
 const USAGE: &str = "hp2p: pair devices once, then send files, forward ports and chat over a warm peer-to-peer link.
 
-  hp2p up [--worker URL] [--foreground]   start the daemon (other commands start it too)
-       [--no-reports | --reports]         stop or resume error and connection reports to the
-                                          Worker (also HP2P_NO_REPORTS=1)
-  hp2p down                               stop the daemon
-  hp2p pair [--name NAME]                 show a code and QR code for another device to join
-  hp2p pair CODE [--name NAME]            join with a code shown on another device
-  hp2p status                             peers, which route each one uses, and the route ladder
-  hp2p send PEER FILE                     send a file over the existing connection
-  hp2p recv [--dir DIR] [--once]          wait for incoming files (they are always accepted into
-                                          the inbox; --dir changes the inbox for good)
-  hp2p chat PEER TEXT                     send a chat line (shows up on the demo page)
-  hp2p forward PORT [--remove]            let paired peers reach 127.0.0.1:PORT on this device
-  hp2p open PEER PORT [--listen ADDR]     reach a peer's forwarded PORT at ADDR here
-                                          (default 127.0.0.1:PORT) until you press Ctrl-C
-  hp2p forget PEER                        drop a pairing
-  hp2p service install|uninstall          run the daemon at login with a systemd user unit
+Everyday:
+  hp2p                          start (with the settings from last time) and show what's connected
+  hp2p pair                     show a QR code, a link and a code for another device to join
+  hp2p pair CODE                join with a code another device shows
+  hp2p status                   paired devices, the route each one uses, and why
+  hp2p unpair NAME              forget a paired device
+  hp2p doctor                   check this device's connection and say what to fix
+  hp2p install-service          start hp2p at login (systemd user service)
 
-PEER is a peer's name, its host name or the start of its id.
-State lives in $HP2P_HOME (default ~/.local/share/hp2p). The Worker URL comes from
---worker on `hp2p up`, or $HP2P_WORKER.";
+Using a connection:
+  hp2p send NAME FILE           send a file
+  hp2p recv [--dir DIR] [--once]
+                                wait for incoming files (they always land in the inbox;
+                                --dir changes the inbox for good)
+  hp2p chat NAME TEXT           send a chat line (shows up on the web page)
+  hp2p forward PORT [--remove]  let paired devices reach 127.0.0.1:PORT on this one
+  hp2p open NAME PORT [--listen ADDR]
+                                reach a device's forwarded PORT at ADDR here
+                                (default 127.0.0.1:PORT) until you press Ctrl-C
 
-/// The Worker this build uses when none is set (`HP2P_DEFAULT_WORKER` at build time).
-const DEFAULT_WORKER: Option<&str> = option_env!("HP2P_DEFAULT_WORKER");
+Settings (remembered until you change them):
+  hp2p up --worker URL          use another HP2P Worker (the default is hp2p.csbaird.com)
+  hp2p up --no-reports          stop sending error and connection reports to the Worker
+                                (--reports turns them back on; or set HP2P_NO_REPORTS=1)
+  hp2p up --foreground          run in the foreground, as the service does
+  hp2p down                     stop hp2p
+  hp2p uninstall-service        stop starting hp2p at login
+
+NAME is a device's name, its host name or the start of its id; `hp2p status` lists them.
+State lives in $HP2P_HOME (default ~/.local/share/hp2p).";
+
+use hp2p::DEFAULT_WORKER;
 /// The one-line installer this build came from (`HP2P_INSTALL_URL` at build time), for the
 /// pairing instructions shown to another Linux machine.
 const INSTALL_URL: Option<&str> = option_env!("HP2P_INSTALL_URL");
@@ -186,10 +195,7 @@ impl Daemon {
 
     fn opts(&self) -> Result<Options> {
         let worker = self.cfg.lock().unwrap().worker.clone();
-        if worker.is_empty() {
-            bail!("no Worker set: run `hp2p up --worker URL` or set HP2P_WORKER");
-        }
-        Ok(Options::new(worker))
+        Ok(Options::new(if worker.is_empty() { DEFAULT_WORKER.to_string() } else { worker }))
     }
 
     /// Find a peer by name, host name or the start of its id.
@@ -287,6 +293,13 @@ async fn peer_loop(d: D, name: String, mut first: Option<Session>) {
                 let reason = s.conn.closed().await;
                 if let Some(p) = d.peers.lock().unwrap().get_mut(&name) {
                     p.session = None;
+                }
+                // The peer came back on a new connection (its page reloaded, its app
+                // restarted): carry on with that one, on the same endpoint, right away.
+                if let Some(next) = s.take_newer() {
+                    d.emit(json!({"event": "reconnected", "peer": name}));
+                    first = Some(next);
+                    continue;
                 }
                 s.endpoint.close().await;
                 d.set_state(&name, "disconnected", Some(reason.to_string()));
@@ -500,10 +513,8 @@ async fn daemon(worker: Option<String>, no_reports: Option<bool>) -> Result<()> 
     if let Some(w) = worker.or_else(|| std::env::var("HP2P_WORKER").ok()).filter(|w| !w.is_empty()) {
         cfg.worker = w.trim_end_matches('/').to_string();
         cfg.save()?;
-    } else if cfg.worker.is_empty()
-        && let Some(w) = DEFAULT_WORKER
-    {
-        cfg.worker = w.trim_end_matches('/').to_string();
+    } else if cfg.worker.is_empty() {
+        cfg.worker = DEFAULT_WORKER.trim_end_matches('/').to_string();
         cfg.save()?;
     }
     if no_reports.is_some_and(|n| n != cfg.no_reports) {
@@ -614,7 +625,7 @@ async fn handle(
     match str_arg(&req, "cmd").unwrap_or("") {
         "ping" => reply.send(json!({"pong": true})).await,
         "down" => {
-            reply.msg("hp2p daemon stopping").await?;
+            reply.msg("hp2p stopped").await?;
             d.stop.notify_one();
             Ok(())
         }
@@ -905,7 +916,7 @@ async fn connect(autostart: bool) -> Result<UnixStream> {
         return Ok(s);
     }
     if !autostart {
-        bail!("the daemon isn't running (start it with `hp2p up`)");
+        bail!("hp2p isn't running; start it with `hp2p`");
     }
     start_daemon(None, None)?;
     for _ in 0..50 {
@@ -914,7 +925,7 @@ async fn connect(autostart: bool) -> Result<UnixStream> {
             return Ok(s);
         }
     }
-    bail!("the daemon didn't start; see {}", home().join("daemon.log").display())
+    bail!("hp2p didn't start; its log is {}", home().join("daemon.log").display())
 }
 
 /// Send one request and print what comes back. Returns the replies that carried data.
@@ -1075,7 +1086,7 @@ fn service(action: &str) -> Result<()> {
 }
 
 async fn run(args: Vec<String>) -> Result<()> {
-    let cmd = args.get(1).map(String::as_str).unwrap_or("help");
+    let cmd = args.get(1).map(String::as_str).unwrap_or("start");
     let pos = positional(&args);
     match cmd {
         "-h" | "--help" | "help" => println!("{USAGE}"),
@@ -1101,7 +1112,10 @@ async fn run(args: Vec<String>) -> Result<()> {
                 let res = daemon(worker.clone(), no_reports).await;
                 if let Err(e) = &res {
                     if UnixStream::connect(socket_path()).await.is_err() && no_reports != Some(true) && !Config::load().no_reports {
-                        let w = worker.or_else(|| std::env::var("HP2P_WORKER").ok()).unwrap_or_else(|| Config::load().worker);
+                        let w = worker
+                            .or_else(|| std::env::var("HP2P_WORKER").ok())
+                            .or_else(|| Some(Config::load().worker).filter(|w| !w.is_empty()))
+                            .unwrap_or_else(|| DEFAULT_WORKER.to_string());
                         errors::report(&w, ErrorReport::new("daemon.start", "daemon", "local", e)).await;
                     }
                 }
@@ -1109,12 +1123,12 @@ async fn run(args: Vec<String>) -> Result<()> {
             }
             if UnixStream::connect(socket_path()).await.is_ok() {
                 if let Some(w) = worker {
-                    bail!("the daemon is already running; stop it with `hp2p down` to change the Worker to {w}");
+                    bail!("hp2p is already running; stop it with `hp2p down`, then run `hp2p up --worker {w}`");
                 }
                 if no_reports.is_some() {
-                    bail!("the daemon is already running; stop it with `hp2p down`, then run `hp2p up` with that flag");
+                    bail!("hp2p is already running; stop it with `hp2p down`, then run `hp2p up` with that flag");
                 }
-                println!("hp2p daemon already running");
+                println!("hp2p is already running");
                 return Ok(());
             }
             start_daemon(worker.as_deref(), no_reports)?;
@@ -1122,12 +1136,24 @@ async fn run(args: Vec<String>) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(500));
                 Ok::<_, anyhow::Error>(vec![])
             })?;
-            println!("hp2p daemon started (state in {})", home().display());
+            println!("hp2p started (state in {})", home().display());
             println!("Next: `hp2p pair` shows a QR code, a link and a code for another device.");
+        }
+        "start" => {
+            // Start with the saved settings, then show where things stand.
+            let fresh = UnixStream::connect(socket_path()).await.is_err();
+            let out = request(json!({"cmd": "status"}), true).await?;
+            if fresh {
+                println!("hp2p started (state in {})\n", home().display());
+            }
+            if let Some(v) = out.first() {
+                print_status(v);
+            }
         }
         "down" => {
             request(json!({"cmd": "down"}), false).await?;
         }
+        "doctor" => doctor().await?,
         "pair" => {
             request(json!({"cmd": "pair", "code": pos.first(), "name": opt(&args, "--name")}), true).await?;
         }
@@ -1160,21 +1186,29 @@ async fn run(args: Vec<String>) -> Result<()> {
             let [peer, port] = pos.as_slice() else { bail!("usage: hp2p open PEER PORT [--listen ADDR]") };
             request(json!({"cmd": "open", "peer": peer, "port": port.parse::<u16>()?, "listen": opt(&args, "--listen")}), true).await?;
         }
-        "forget" => {
-            let [peer] = pos.as_slice() else { bail!("usage: hp2p forget PEER") };
+        "unpair" | "forget" => {
+            let [peer] = pos.as_slice() else { bail!("usage: hp2p unpair NAME (see `hp2p status` for names)") };
             request(json!({"cmd": "forget", "peer": peer}), true).await?;
         }
         "service" => service(pos.first().map(String::as_str).unwrap_or(""))?,
-        c => bail!("unknown command {c}\n\n{USAGE}"),
+        "install-service" => service("install")?,
+        "uninstall-service" => service("uninstall")?,
+        c => bail!("unknown command {c}; `hp2p help` lists them"),
     }
     Ok(())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("service") {
-        if let Err(e) = service(args.get(2).map(String::as_str).unwrap_or("")) {
-            eprintln!("error: {e:#}");
+    let service_action = match args.get(1).map(String::as_str) {
+        Some("service") => Some(args.get(2).map(String::as_str).unwrap_or("")),
+        Some("install-service") => Some("install"),
+        Some("uninstall-service") => Some("uninstall"),
+        _ => None,
+    };
+    if let Some(action) = service_action {
+        if let Err(e) = service(action) {
+            eprintln!("hp2p: {e:#}");
             std::process::exit(1);
         }
         return;
@@ -1184,13 +1218,20 @@ fn main() {
     let code = match rt.block_on(run(args)) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("error: {e:#}");
-            // Errors the daemon sent back are reported by the daemon. Report the rest
-            // (the daemon not starting, a socket problem) from here.
             let msg = format!("{e:#}");
             let user_slip = is_user_slip(&msg);
+            eprintln!("hp2p: {}", plain(&msg));
+            if !user_slip && cmd != "doctor" {
+                eprintln!("`hp2p doctor` checks this device's connection and says what to fix.");
+            }
+            // Errors the daemon sent back are reported by the daemon. Report the rest
+            // (the daemon not starting, a socket problem) from here.
             if e.downcast_ref::<FromDaemon>().is_none() && cmd != "up" && !user_slip {
-                let worker = std::env::var("HP2P_WORKER").ok().filter(|w| !w.is_empty()).unwrap_or_else(|| Config::load().worker);
+                let worker = std::env::var("HP2P_WORKER")
+                    .ok()
+                    .filter(|w| !w.is_empty())
+                    .or_else(|| Some(Config::load().worker).filter(|w| !w.is_empty()))
+                    .unwrap_or_else(|| DEFAULT_WORKER.to_string());
                 let r = ErrorReport::new(&format!("cli.{cmd}"), "cli", "local", &e);
                 let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), errors::report(&worker, r)).await });
             }
@@ -1202,5 +1243,122 @@ fn main() {
 
 /// Mistakes in what was typed (a wrong peer name, a missing file) aren't reported.
 fn is_user_slip(msg: &str) -> bool {
-    ["usage:", "unknown command", "can't find", "no peer called"].iter().any(|p| msg.starts_with(p))
+    ["usage:", "unknown command", "can't find", "no peer called", "which peer", "hp2p is already running"].iter().any(|p| msg.starts_with(p))
+}
+
+/// Long error chains, said plainly: what went wrong first, then the detail.
+fn plain(msg: &str) -> String {
+    let hints: [(&str, &str); 5] = [
+        ("Connection refused", "hp2p isn't running; start it with `hp2p`"),
+        ("couldn't reach the Worker", "can't reach the HP2P Worker; check this device's internet connection or proxy"),
+        ("dns error", "can't look up the HP2P Worker's name; check this device's internet connection"),
+        ("didn't answer within", "the other device didn't answer; it may be off, asleep or offline, and hp2p keeps trying"),
+        ("timed out", "the connection timed out; hp2p keeps trying"),
+    ];
+    match hints.iter().find(|(k, _)| msg.contains(k)) {
+        Some((_, h)) if !msg.starts_with(h) => format!("{h}\n  (detail: {msg})"),
+        _ => msg.to_string(),
+    }
+}
+
+/// `hp2p doctor`: check each thing a connection needs, and say what to fix.
+async fn doctor() -> Result<()> {
+    let mut problems = 0;
+    let mut line = |ok: bool, text: String| {
+        if !ok {
+            problems += 1;
+        }
+        println!("{} {text}", if ok { "ok  " } else { "FIX " });
+    };
+    match option_env!("HP2P_COMMIT") {
+        Some(c) => println!("hp2p {} ({c})\n", env!("CARGO_PKG_VERSION")),
+        None => println!("hp2p {}\n", env!("CARGO_PKG_VERSION")),
+    }
+
+    // hp2p itself.
+    let cfg = Config::load();
+    let running = UnixStream::connect(socket_path()).await.is_ok();
+    line(running, if running { "hp2p is running".into() } else { "hp2p isn't running: start it with `hp2p`".into() });
+    let unit = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .join("systemd/user/hp2p.service");
+    if unit.exists() {
+        println!("ok   starts at login (systemd user service)");
+    } else {
+        println!("--   doesn't start at login; `hp2p install-service` sets that up");
+    }
+
+    // The Worker, over HTTPS (and any proxy).
+    let worker = std::env::var("HP2P_WORKER")
+        .ok()
+        .filter(|w| !w.is_empty())
+        .or_else(|| Some(cfg.worker.clone()).filter(|w| !w.is_empty()))
+        .unwrap_or_else(|| DEFAULT_WORKER.to_string());
+    if let Ok(p) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
+        if !p.is_empty() {
+            println!("--   using the proxy in HTTPS_PROXY");
+        }
+    }
+    let host = url::Url::parse(&worker).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or(worker.clone());
+    let t = Instant::now();
+    let res = async {
+        let c = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+        let r = c.get(format!("{}/whoami", worker.trim_end_matches('/'))).send().await?;
+        anyhow::Ok(r.status())
+    }
+    .await;
+    match res {
+        Ok(st) if st.is_success() => line(true, format!("reaches the Worker at {host} ({} ms)", t.elapsed().as_millis())),
+        Ok(st) => line(false, format!("the Worker at {host} answered {st}: it may be down or out of date")),
+        Err(e) => line(false, format!("can't reach the Worker at {host}: check the internet connection or proxy\n     ({e:#})")),
+    }
+
+    // UDP, for direct paths between installed apps.
+    let probe = hp2p::stun::probe().await;
+    match (&probe.mapped, &probe.error) {
+        (Some(_), _) => println!("ok   UDP works: direct connections to other installed apps are possible"),
+        (None, e) => println!(
+            "--   UDP to Cloudflare's STUN server got no answer ({}): sessions still work, over the relay or TURN",
+            e.as_deref().unwrap_or("blocked")
+        ),
+    }
+
+    // Reports.
+    if cfg.no_reports || !errors::enabled() {
+        println!("--   error and connection reports are off");
+    } else {
+        println!("--   error and connection reports go to the Worker (no addresses or content); `hp2p up --no-reports` turns them off");
+    }
+
+    // Paired devices.
+    if running {
+        if let Ok(out) = request(json!({"cmd": "status"}), false).await {
+            let peers = out.first().and_then(|v| v["status"]["peers"].as_array().cloned()).unwrap_or_default();
+            if peers.is_empty() {
+                println!("--   no paired devices yet; `hp2p pair` adds one");
+            }
+            for p in peers {
+                let name = p["name"].as_str().unwrap_or("?");
+                let state = p["state"].as_str().unwrap_or("?");
+                match state {
+                    "connected" => line(true, format!("{name}: connected, route {}", p["route"].as_str().unwrap_or("none"))),
+                    "waiting for the peer" => println!("--   {name}: waiting for it to connect (it may be off or asleep)"),
+                    _ => {
+                        let why = p["last_error"].as_str().map(|e| format!(": {}", plain(e))).unwrap_or_default();
+                        line(false, format!("{name}: {state}{why}"));
+                    }
+                }
+            }
+        }
+    }
+
+    println!();
+    if problems == 0 {
+        println!("Nothing to fix.");
+    } else {
+        println!("{problems} thing{} to fix (marked FIX).", if problems == 1 { "" } else { "s" });
+    }
+    Ok(())
 }
