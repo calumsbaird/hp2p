@@ -61,7 +61,11 @@ impl Pinger {
     pub async fn open(s: &Session) -> Result<Self> {
         let (mut send, recv) = s.open().await?;
         send.write_all(&[PING]).await?;
-        Ok(Self { send, recv, next: 0 })
+        Ok(Self {
+            send,
+            recv,
+            next: 0,
+        })
     }
 
     /// Round trip over the session.
@@ -117,7 +121,12 @@ pub async fn read_chat(recv: &mut RecvStream) -> Option<String> {
 
 /// Send `data` as a file named `name`. `progress` gets the bytes sent so far, at most
 /// every 100 ms. Returns once the other side confirms it has every byte.
-pub async fn send_file(s: &Session, name: &str, data: &[u8], progress: impl FnMut(u64)) -> Result<Duration> {
+pub async fn send_file(
+    s: &Session,
+    name: &str,
+    data: &[u8],
+    progress: impl FnMut(u64),
+) -> Result<Duration> {
     let (_keep, never) = tokio::sync::watch::channel(false);
     send_file_pausable(s, name, data, progress, never).await
 }
@@ -163,7 +172,11 @@ pub async fn send_file_pausable(
     let mut ack = [0u8; 8];
     recv.read_exact(&mut ack).await?;
     if u64::from_be_bytes(ack) != data.len() as u64 {
-        bail!("the other side got {} of {} bytes", u64::from_be_bytes(ack), data.len());
+        bail!(
+            "the other side got {} of {} bytes",
+            u64::from_be_bytes(ack),
+            data.len()
+        );
     }
     progress(sent);
     Ok(t.elapsed())
@@ -193,7 +206,10 @@ pub async fn read_file_header(recv: &mut RecvStream) -> Result<FileHeader> {
     recv.read_exact(&mut b).await?;
     let mut size = [0u8; 8];
     recv.read_exact(&mut size).await?;
-    Ok(FileHeader { name: String::from_utf8_lossy(&b).into_owned(), size: u64::from_be_bytes(size) })
+    Ok(FileHeader {
+        name: String::from_utf8_lossy(&b).into_owned(),
+        size: u64::from_be_bytes(size),
+    })
 }
 
 /// Read the file's bytes, keeping them unless `keep` is false (a speed test), then confirm
@@ -206,13 +222,19 @@ pub async fn receive_file(
     mut progress: impl FnMut(u64),
 ) -> Result<(Vec<u8>, Duration)> {
     let t = Instant::now();
-    let mut out = if keep { Vec::with_capacity(size as usize) } else { Vec::new() };
+    let mut out = if keep {
+        Vec::with_capacity(size as usize)
+    } else {
+        Vec::new()
+    };
     let mut buf = vec![0u8; CHUNK];
     let mut got = 0u64;
     let mut last = Instant::now();
     while got < size {
         let want = ((size - got) as usize).min(CHUNK);
-        let Some(n) = recv.read(&mut buf[..want]).await? else { break };
+        let Some(n) = recv.read(&mut buf[..want]).await? else {
+            break;
+        };
         if keep {
             out.extend_from_slice(&buf[..n]);
         }

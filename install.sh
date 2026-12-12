@@ -65,7 +65,8 @@ fi
 
 echo
 echo "Next:"
-echo "  Start it:                        $cmd up --worker $worker"
+echo "  Start it:                        $cmd"
 echo "  Pair a phone, browser or machine: $cmd pair"
 echo "  Join a device showing a code:    $cmd pair CODE"
-echo "  Keep it running after login:     $cmd service install"
+echo "  Start it at login:               $cmd install-service"
+echo "  Check the connection:            $cmd doctor"

@@ -32,17 +32,20 @@ curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair
 It installs to `~/.local/bin` (set `HP2P_INSTALL_DIR` to change that). `HP2P_VERSION=<commit>` installs the build of one commit, by its first 12 characters, and `hp2p --version` shows which commit you have. Or build it from source with `cargo install --git https://github.com/calumsbaird/hp2p hp2p --bin hp2p`.
 
 ```sh
-hp2p up --worker https://your-worker.example.com   # start the daemon (or set HP2P_WORKER)
-hp2p pair --name laptop       # shows a code and a QR code; on the other device: hp2p pair CODE
-hp2p status                   # peers, the route each one uses, and the full route ladder
+hp2p                          # start with the settings from last time, and show what's connected
+hp2p pair --name laptop       # a QR code, a link and a code; on the other device: hp2p pair CODE
+hp2p status                   # paired devices, the route each one uses, and why
+hp2p unpair laptop            # forget a paired device
+hp2p doctor                   # check this device's connection and say what to fix
+hp2p install-service          # start hp2p at login (systemd user service)
 hp2p send laptop notes.pdf    # lands in the other device's inbox
 hp2p recv --dir ~/Downloads   # follow incoming files (and change where they go)
 hp2p forward 9222             # let paired devices reach 127.0.0.1:9222 here
 hp2p open desktop 9222        # on the other device: 127.0.0.1:9222 now reaches it
-hp2p service install          # keep the daemon running across reboots (systemd user unit)
+hp2p up --worker URL          # use your own Worker (remembered; or set HP2P_WORKER)
 ```
 
-Any command starts the daemon if it isn't running. A browser can pair with a daemon too: open the invite link `hp2p pair` prints. Pairings live in `~/.local/share/hp2p` (or `$HP2P_HOME`) and hold private keys, so they are readable by you only.
+Any command starts hp2p if it isn't running. A paired device that drops off reconnects by itself, and one that comes back on a new connection (a reloaded page, a restarted app) is taken over at once. A browser can pair with a daemon too: open the invite link `hp2p pair` prints. Pairings live in `~/.local/share/hp2p` (or `$HP2P_HOME`) and hold private keys, so they are readable by you only.
 
 `hp2p-node` is the older one-shot tool that the tests and the network bench use.
 

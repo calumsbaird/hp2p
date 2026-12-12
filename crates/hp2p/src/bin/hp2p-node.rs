@@ -8,7 +8,7 @@
 //!   hp2p-node connect FILE [--secs N]
 //!       Reconnects to a device paired earlier (a file written by --save), with no code.
 //!
-//! Common options: --worker URL (default $HP2P_WORKER, else http://127.0.0.1:8787), --no-webrtc,
+//! Common options: --worker URL (default $HP2P_WORKER, else hp2p.csbaird.com), --no-webrtc,
 //! --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS.
 use std::{sync::Arc, time::Duration};
 
@@ -19,17 +19,20 @@ use hp2p::{
 };
 use tokio::io::AsyncBufReadExt;
 
-const USAGE: &str = "hp2p-node: pair with another device through an HP2P Worker and talk to it directly.
+const USAGE: &str =
+    "hp2p-node: pair with another device through an HP2P Worker and talk to it directly.
 
   hp2p-node host [--save FILE]             print a pairing code and wait
   hp2p-node join CODE [--save FILE] [--secs N]
   hp2p-node connect FILE [--secs N]        reconnect to a saved pairing, no code
 
-Options: --worker URL (or set HP2P_WORKER; default http://127.0.0.1:8787),
+Options: --worker URL (or set HP2P_WORKER; default https://hp2p.csbaird.com),
          --no-webrtc, --no-iroh-direct, --proxy URL, --webrtc-timeout SECONDS";
 
 fn arg_value(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
 }
 
 fn save(path: &Option<String>, s: &Session) -> Result<()> {
@@ -65,13 +68,22 @@ fn serve(s: Arc<Session>) {
                             println!("CHAT {m}");
                         }
                     }
-                    Ok(Incoming::File(send, mut recv)) => match demo::read_file_header(&mut recv).await {
-                        Ok(h) => match demo::receive_file(send, recv, h.size, false, |_| {}).await {
-                            Ok((_, d)) => println!("FILE {} {} bytes in {} ms", h.name, h.size, d.as_millis()),
-                            Err(e) => eprintln!("file {}: {e:#}", h.name),
-                        },
-                        Err(e) => eprintln!("file: {e:#}"),
-                    },
+                    Ok(Incoming::File(send, mut recv)) => {
+                        match demo::read_file_header(&mut recv).await {
+                            Ok(h) => {
+                                match demo::receive_file(send, recv, h.size, false, |_| {}).await {
+                                    Ok((_, d)) => println!(
+                                        "FILE {} {} bytes in {} ms",
+                                        h.name,
+                                        h.size,
+                                        d.as_millis()
+                                    ),
+                                    Err(e) => eprintln!("file {}: {e:#}", h.name),
+                                }
+                            }
+                            Err(e) => eprintln!("file: {e:#}"),
+                        }
+                    }
                     Err(e) => eprintln!("stream: {e:#}"),
                 }
             });
@@ -82,7 +94,10 @@ fn serve(s: Arc<Session>) {
         let mut out: Option<ChatOut> = None;
         while let Ok(Some(line)) = lines.next_line().await {
             // "/speed 16" sends a 16 MB speed test instead of a chat line.
-            if let Some(mb) = line.strip_prefix("/speed ").and_then(|x| x.trim().parse::<usize>().ok()) {
+            if let Some(mb) = line
+                .strip_prefix("/speed ")
+                .and_then(|x| x.trim().parse::<usize>().ok())
+            {
                 let data = vec![0u8; mb << 20];
                 let name = format!("{}-{mb}MB", demo::SPEED_TEST_PREFIX);
                 match demo::send_file(&s, &name, &data, |_| {}).await {
@@ -119,7 +134,12 @@ async fn ping_loop(s: &Session, secs: u64) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    println!("RESULT pings={} route={} report={}", p.count(), s.current_route().0, serde_json::to_string(&s.report())?);
+    println!(
+        "RESULT pings={} route={} report={}",
+        p.count(),
+        s.current_route().0,
+        serde_json::to_string(&s.report())?
+    );
     Ok(())
 }
 
@@ -147,16 +167,23 @@ fn main() {
             // Report it to the Worker's telemetry (see hp2p::errors; HP2P_NO_ERROR_REPORTS=1 turns it off).
             // Mistyped commands are not errors worth reporting.
             let msg = format!("{e}");
-            let cmd = args.iter().skip(1).find(|a| ["host", "join", "connect"].contains(&a.as_str()));
-            let Some(cmd) = cmd.filter(|_| !msg.starts_with("unknown command") && !msg.starts_with("usage")) else {
+            let cmd = args
+                .iter()
+                .skip(1)
+                .find(|a| ["host", "join", "connect"].contains(&a.as_str()));
+            let Some(cmd) =
+                cmd.filter(|_| !msg.starts_with("unknown command") && !msg.starts_with("usage"))
+            else {
                 std::process::exit(1);
             };
             let worker = arg_value(&args, "--worker")
                 .or_else(|| std::env::var("HP2P_WORKER").ok().filter(|w| !w.is_empty()))
-                .unwrap_or("http://127.0.0.1:8787".into());
+                .unwrap_or(hp2p::DEFAULT_WORKER.into());
             let stage = hp2p::errors::stage_of(&e, "local");
             let r = hp2p::errors::ErrorReport::new(&format!("node.{cmd}"), "node", stage, &e);
-            let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), hp2p::errors::report(&worker, r)).await });
+            let _ = rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), hp2p::errors::report(&worker, r)).await
+            });
             1
         }
     };
@@ -165,7 +192,9 @@ fn main() {
 
 async fn run() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
         .with_writer(std::io::stderr)
         .init();
     let args: Vec<String> = std::env::args().collect();
@@ -182,7 +211,7 @@ async fn run() -> Result<()> {
     }
     let worker = arg_value(&args, "--worker")
         .or_else(|| std::env::var("HP2P_WORKER").ok().filter(|w| !w.is_empty()))
-        .unwrap_or("http://127.0.0.1:8787".into());
+        .unwrap_or(hp2p::DEFAULT_WORKER.into());
     let mut opts = Options::new(worker);
     opts.webrtc = !args.iter().any(|a| a == "--no-webrtc");
     opts.iroh_direct = !args.iter().any(|a| a == "--no-iroh-direct");
@@ -203,13 +232,17 @@ async fn run() -> Result<()> {
             run_session(s, secs).await
         }
         Some("join") => {
-            let Some(code) = args.get(2) else { bail!("usage: hp2p-node join CODE") };
+            let Some(code) = args.get(2) else {
+                bail!("usage: hp2p-node join CODE")
+            };
             let s = hp2p::join(opts, code).await?;
             save(&save_to, &s)?;
             run_session(s, secs).await
         }
         Some("connect") => {
-            let Some(path) = args.get(2) else { bail!("usage: hp2p-node connect FILE") };
+            let Some(path) = args.get(2) else {
+                bail!("usage: hp2p-node connect FILE")
+            };
             let rec: PairRecord = serde_json::from_str(&std::fs::read_to_string(path)?)?;
             if arg_value(&args, "--worker").is_none() {
                 opts.worker = rec.worker.clone();
