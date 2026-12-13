@@ -1,6 +1,6 @@
 # Happy 2P Eyeballs (HP2P)
 
-Connect any two devices over the internet by the best available path, end-to-end encrypted with a short PAKE pairing code. Binary or browser, on either end.
+Connect any two devices over the internet, whatever network each one is on, end-to-end encrypted with a short PAKE pairing code. Binary or browser, on either end.
 
 > **Status: early prototype.** Pairing, relay start, upgrade to a direct path, reconnect and telemetry work locally. Not yet deployed or tested in a real browser.
 
