@@ -229,3 +229,57 @@ body:not(.live) #tryCard { display: none; }
 .cmd code { flex: 1; overflow-wrap: anywhere; user-select: all; }
 details.linux { margin-top: .9rem; }
 details.linux summary { cursor: pointer; }
+
+/* Top bar: tabs to the docs, the state badge (once something starts), the source. */
+header .bar-in { justify-content: flex-start; }
+.brand { margin-right: .6rem; }
+.tabs { display: flex; gap: 1.2rem; flex: 1; font-size: .92rem; overflow-x: auto; scrollbar-width: none; }
+.tabs a { color: var(--muted); padding: .35rem 0; border-bottom: 2px solid transparent; white-space: nowrap; }
+.tabs a:hover { color: var(--text); text-decoration: none; }
+.tabs a[aria-current=page] { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+.gh { display: flex; align-items: center; justify-content: center; width: 2.5rem; height: 2.5rem; margin-right: -.5rem; color: var(--text); flex: none; }
+.gh:hover { color: var(--accent); }
+.status[data-state=idle] { display: none; }
+
+/* Home: before pairing, the card is the page. A headline, the two buttons, one picture, one command. */
+#pairCard:has(#pairStart:not([hidden])) { background: none; border: 0; padding: 2.8rem 0 1rem; }
+.hero { text-align: center; }
+.hero h1 { font-size: clamp(2rem, 6.4vw, 3.1rem); line-height: 1.05; letter-spacing: -.03em; margin: 0 0 .9rem; }
+.hero .lede { font-size: 1.08rem; max-width: 34rem; margin: 0 auto 1.4rem; }
+.pair-row { display: flex; gap: .6rem; justify-content: center; flex-wrap: wrap; }
+button.big { padding: .75rem 1.4rem; font-size: 1rem; }
+.join { display: flex; border: 1px solid var(--line); border-radius: 10px; background: var(--card); overflow: hidden; }
+.join input { border: 0; border-radius: 0; background: transparent; width: 12rem; flex: 1; }
+.join input:focus { outline: none; }
+.join:focus-within { border-color: var(--accent); }
+.join button { border: 0; border-left: 1px solid var(--line); border-radius: 0; }
+
+.paths { margin: 2.6rem 0 0; }
+.paths-grid { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr) 8.5rem; align-items: center; }
+.dev { display: flex; flex-direction: column; border: 1.5px solid var(--text); border-radius: 12px; background: var(--card); padding: 1rem .5rem; }
+.dev span { font-size: .8rem; color: var(--muted); }
+.lanes { display: flex; flex-direction: column; gap: .8rem; }
+.lane { --c: var(--accent); display: flex; align-items: center; font-size: .8rem; }
+.lane::before, .lane::after { content: ""; flex: 1; border-top: 2px solid var(--c); }
+.lane span { padding: .2rem .7rem; border: 1px solid var(--c); border-radius: 99px; background: color-mix(in srgb, var(--c) 10%, var(--card)); color: color-mix(in srgb, var(--c) 70%, var(--text)); white-space: nowrap; }
+.lane.direct { --c: var(--ok); } .lane.direct::before, .lane.direct::after { border-top-width: 3px; }
+.lane.turn { --c: var(--muted); } .lane.turn::before, .lane.turn::after { border-top-style: dashed; }
+.paths figcaption { margin: 1.1rem auto 0; max-width: 40rem; font-size: .88rem; color: var(--muted); }
+
+.install { display: flex; align-items: center; gap: .7rem; margin: 2rem auto 0; padding: .5rem .5rem .5rem .9rem; border-radius: 10px; background: #16181d; color: #e8eaee; text-align: left; max-width: 100%; }
+.install .os { font-size: .8rem; color: #8b92a1; }
+.install code { flex: 1; font-size: .82rem; overflow-wrap: anywhere; user-select: all; }
+.install button { color: #e8eaee; border-color: #3a3f4b; }
+@media (prefers-color-scheme: dark) { .install { background: var(--soft); border: 1px solid var(--line); } }
+
+@media (max-width: 640px) {
+  .paths-grid { grid-template-columns: minmax(0, 1fr); gap: .8rem; }
+  .lane span { white-space: normal; }
+  .install { flex-wrap: wrap; }
+}
+@media (max-width: 560px) {
+  .tabs { order: 3; flex-basis: 100%; gap: 1rem; }
+  header .bar-in { flex-wrap: wrap; row-gap: 0; }
+  .brand { margin-right: auto; }
+  #pairCard:has(#pairStart:not([hidden])) { padding-top: 1.8rem; }
+}
