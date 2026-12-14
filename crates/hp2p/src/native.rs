@@ -33,19 +33,40 @@ pub fn set_proxy(url: &str) {
     let _ = PROXY.set(url.to_string());
 }
 
+/// Why a request failed, with a plain reason when Cloudflare challenged it rather than the
+/// Worker answering: a CLI can't solve a challenge, so it reads as a bare 403.
+fn failure(method: &str, url: &str, r: &reqwest::Response) -> String {
+    let status = r.status();
+    if r.headers().get("cf-mitigated").is_some_and(|v| v == "challenge") {
+        return format!(
+            "{method} {url}: {status}: Cloudflare challenged this request before it reached the Worker \
+             (a bot or WAF setting on the Worker's zone); the zone's owner has to let it through"
+        );
+    }
+    format!("{method} {url}: {status}")
+}
+
 fn http() -> reqwest::Client {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(30));
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(30)).user_agent(crate::USER_AGENT);
     if let Some(p) = PROXY.get() {
         b = b.proxy(reqwest::Proxy::all(p).expect("proxy url"));
     }
     b.build().expect("http client")
 }
 
+/// The start of an error body; a challenge page is HTML and says nothing useful here.
+async fn body_hint(r: reqwest::Response) -> String {
+    let challenged = r.headers().get("cf-mitigated").is_some();
+    let t = r.text().await.unwrap_or_default();
+    if challenged { String::new() } else { t.chars().take(300).collect() }
+}
+
 pub async fn http_get_json(url: &str) -> Result<serde_json::Value> {
     let r = http().get(url).send().await?;
     let status = r.status();
     if !status.is_success() {
-        bail!("GET {url}: {status}: {}", r.text().await.unwrap_or_default());
+        let head = failure("GET", url, &r);
+        bail!("{head}: {}", body_hint(r).await);
     }
     Ok(r.json().await?)
 }
@@ -54,7 +75,8 @@ pub async fn http_post_json(url: &str, body: &serde_json::Value) -> Result<serde
     let r = http().post(url).json(body).send().await?;
     let status = r.status();
     if !status.is_success() {
-        bail!("POST {url}: {status}: {}", r.text().await.unwrap_or_default());
+        let head = failure("POST", url, &r);
+        bail!("{head}: {}", body_hint(r).await);
     }
     Ok(r.json().await.unwrap_or(serde_json::Value::Null))
 }
@@ -63,7 +85,7 @@ pub async fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
     let r = http().get(url).send().await?;
     let status = r.status();
     if !status.is_success() {
-        bail!("GET {url}: {status}");
+        bail!("{}", failure("GET", url, &r));
     }
     Ok(r.bytes().await?.to_vec())
 }
@@ -72,7 +94,7 @@ pub async fn http_post_bytes(url: &str, body: Vec<u8>) -> Result<Vec<u8>> {
     let r = http().post(url).body(body).send().await?;
     let status = r.status();
     if !status.is_success() {
-        bail!("POST {url}: {status}");
+        bail!("{}", failure("POST", url, &r));
     }
     Ok(r.bytes().await?.to_vec())
 }
@@ -82,8 +104,11 @@ pub struct Mailbox(
 );
 
 pub async fn mailbox_connect(url: &str) -> Result<Mailbox> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = url.into_client_request()?;
+    req.headers_mut().insert("user-agent", crate::USER_AGENT.parse()?);
     let ws = match PROXY.get() {
-        None => tokio_tungstenite::connect_async(url).await.with_context(|| format!("joining {url}"))?.0,
+        None => tokio_tungstenite::connect_async(req).await.with_context(|| format!("joining {url}"))?.0,
         Some(p) => {
             // Through an HTTP proxy: CONNECT to the Worker, then the WebSocket handshake.
             let u = url::Url::parse(url)?;
@@ -99,7 +124,7 @@ pub async fn mailbox_connect(url: &str) -> Result<Mailbox> {
             if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
                 bail!("proxy refused CONNECT: {}", head.lines().next().unwrap_or(""));
             }
-            tokio_tungstenite::client_async_tls(url, s).await.with_context(|| format!("joining {url}"))?.0
+            tokio_tungstenite::client_async_tls(req, s).await.with_context(|| format!("joining {url}"))?.0
         }
     };
     Ok(Mailbox(ws))

@@ -32,6 +32,10 @@ pub const DEFAULT_WORKER: &str = match option_env!("HP2P_DEFAULT_WORKER") {
     None => "https://hp2p.csbaird.com",
 };
 
+/// Sent with every HTTP request to the Worker. With no User-Agent at all, Cloudflare's bot
+/// protection on the Worker's zone treats the CLI as a bot and answers 403.
+pub const USER_AGENT: &str = concat!("hp2p/", env!("CARGO_PKG_VERSION"), " (+https://github.com/calumsbaird/hp2p)");
+
 pub use session::{Hosting, IceServer, Options, PairRecord, Session, host, join, reconnect};
 
 /// An SVG QR code for an invite link.

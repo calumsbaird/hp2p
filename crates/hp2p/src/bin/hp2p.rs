@@ -1304,14 +1304,16 @@ async fn doctor() -> Result<()> {
     let host = url::Url::parse(&worker).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or(worker.clone());
     let t = Instant::now();
     let res = async {
-        let c = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+        let c = reqwest::Client::builder().timeout(Duration::from_secs(10)).user_agent(hp2p::USER_AGENT).build()?;
         let r = c.get(format!("{}/whoami", worker.trim_end_matches('/'))).send().await?;
-        anyhow::Ok(r.status())
+        let challenged = r.headers().get("cf-mitigated").is_some_and(|v| v == "challenge");
+        anyhow::Ok((r.status(), challenged))
     }
     .await;
     match res {
-        Ok(st) if st.is_success() => line(true, format!("reaches the Worker at {host} ({} ms)", t.elapsed().as_millis())),
-        Ok(st) => line(false, format!("the Worker at {host} answered {st}: it may be down or out of date")),
+        Ok((st, _)) if st.is_success() => line(true, format!("reaches the Worker at {host} ({} ms)", t.elapsed().as_millis())),
+        Ok((st, true)) => line(false, format!("Cloudflare challenged the request to {host} ({st}) before it reached the Worker: a bot or WAF setting on its zone blocks the CLI")),
+        Ok((st, false)) => line(false, format!("the Worker at {host} answered {st}: it may be down or out of date")),
         Err(e) => line(false, format!("can't reach the Worker at {host}: check the internet connection or proxy\n     ({e:#})")),
     }
 
