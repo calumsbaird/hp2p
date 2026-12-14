@@ -14,6 +14,11 @@ pub const STREAM_APP: u8 = 2;
 /// One message each way after connecting: what the device is (see `device`). Older
 /// builds ignore stream tags they don't know.
 pub const STREAM_HELLO: u8 = 3;
+/// A stream for a named protocol (see [`crate::node`]): a one-byte name length, then the
+/// name, then whatever that protocol says. Older builds ignore it.
+pub const STREAM_PROTO: u8 = 4;
+/// Longest protocol name, in bytes.
+pub const MAX_PROTO_NAME: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {

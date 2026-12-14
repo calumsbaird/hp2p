@@ -49,6 +49,22 @@ Any command starts hp2p if it isn't running. A paired device that drops off reco
 
 `hp2p-node` is the older one-shot tool that the tests and the network bench use.
 
+## Build on the core
+
+Apps build on `hp2p::Node` (the same in a binary and, compiled to WebAssembly, in a browser). It keeps every paired device connected, reconnecting by itself, and routes streams and datagrams to the app by protocol name. Every protocol shares the pairing's one connection, so all of them move to a direct path together.
+
+```rust
+let node = hp2p::Node::new(hp2p::Options::new(""));   // "": each pairing's own Worker
+let mut views = node.handle("rb/view/1");             // streams the peer opens for this protocol
+let mut video = node.datagrams("rb/video/1");         // unreliable, never retransmitted
+node.add("laptop", saved_record);                     // or add_session(name, session) right after pairing
+let (send, recv) = node.open("laptop", "rb/view/1").await?;
+node.send_datagram("laptop", "rb/video/1", &frame)?;
+let mut events = node.subscribe();                    // connected, disconnected, route changes, records to save
+```
+
+Saving pairings is the app's job: `NodeEvent::Record` says when one changed. The `hp2p` command is a Node plus its own protocols (ping, chat, files, ports). `HP2P_TEST_WORKER=http://127.0.0.1:8787 cargo test -p hp2p --lib node` checks named streams, datagrams and a reconnect against a local Worker.
+
 ## Try it locally
 
 Needs Rust, Node 22, `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version 0.2.130`.

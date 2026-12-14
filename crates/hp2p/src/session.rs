@@ -27,7 +27,7 @@ use crate::{
     poll::{POLL_TRANSPORT_ID, PollRelay, poll_transport_addr},
     platform::{self, RtcPeer},
     report::{ConnState, ConnectionReport, IceSummary, PairStat, RouteState},
-    signal::{self, STREAM_APP, STREAM_HELLO, STREAM_SIGNAL, SignalMsg},
+    signal::{self, MAX_PROTO_NAME, STREAM_APP, STREAM_HELLO, STREAM_PROTO, STREAM_SIGNAL, SignalMsg},
     transport::{DataChannelTransport, WEBRTC_TRANSPORT_ID, webrtc_transport_addr},
 };
 
@@ -239,6 +239,8 @@ pub struct Session {
     peer_device: Arc<Mutex<Option<String>>>,
     report: Arc<Mutex<ConnectionReport>>,
     app_streams: tokio::sync::Mutex<mpsc::Receiver<(SendStream, RecvStream)>>,
+    /// Streams the peer opened for a named protocol, with the name.
+    proto_streams: tokio::sync::Mutex<mpsc::Receiver<(String, SendStream, RecvStream)>>,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
     ctx: Ctx,
     /// What [`Session::take_newer`] needs to run a newer connection on the same endpoint.
@@ -645,6 +647,7 @@ impl Session {
 
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let (app_tx, app_rx) = mpsc::channel(16);
+        let (proto_tx, proto_rx) = mpsc::channel(16);
         let ctx = Ctx {
             opts: opts.clone(),
             endpoint: endpoint.clone(),
@@ -727,6 +730,12 @@ impl Session {
                                 break;
                             }
                         }
+                        STREAM_PROTO => {
+                            let Some(name) = read_proto_name(&mut recv).await else { continue };
+                            if proto_tx.send((name, send, recv)).await.is_err() {
+                                break;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -788,6 +797,7 @@ impl Session {
             peer_device: ctx.peer_device.clone(),
             report: ctx.report.clone(),
             app_streams: tokio::sync::Mutex::new(app_rx),
+            proto_streams: tokio::sync::Mutex::new(proto_rx),
             events: tokio::sync::Mutex::new(ev_rx),
             ctx,
             setup,
@@ -834,6 +844,54 @@ impl Session {
     /// Accept the next application stream from the peer.
     pub async fn accept(&self) -> Option<(SendStream, RecvStream)> {
         self.app_streams.lock().await.recv().await
+    }
+
+    /// Open a stream for a named protocol, e.g. `"rb/view/1"`. The other side gets it from
+    /// [`Session::accept_proto`] (or a [`crate::Node`] handler for that name).
+    pub async fn open_proto(&self, proto: &str) -> Result<(SendStream, RecvStream)> {
+        let head = proto_head(proto)?;
+        let (mut s, r) = self.conn.open_bi().await?;
+        s.write_all(&[STREAM_PROTO]).await?;
+        s.write_all(&head).await?;
+        Ok((s, r))
+    }
+
+    /// Accept the next named-protocol stream from the peer, with its protocol name.
+    pub async fn accept_proto(&self) -> Option<(String, SendStream, RecvStream)> {
+        self.proto_streams.lock().await.recv().await
+    }
+
+    /// Send an unreliable datagram for a named protocol: it may be lost or reordered, and
+    /// is never retransmitted, so a late video frame never holds up the next one.
+    pub fn send_datagram(&self, proto: &str, data: &[u8]) -> Result<()> {
+        let mut b = proto_head(proto)?;
+        b.extend_from_slice(data);
+        if let Some(max) = self.conn.max_datagram_size()
+            && b.len() > max
+        {
+            bail!("datagram of {} bytes is over the path's limit of {max}", b.len());
+        }
+        self.conn.send_datagram(bytes::Bytes::from(b)).map_err(|e| anyhow!("sending a datagram: {e}"))
+    }
+
+    /// The largest payload [`Session::send_datagram`] takes for `proto` on the current
+    /// path, or None if the peer doesn't accept datagrams.
+    pub fn max_datagram(&self, proto: &str) -> Option<usize> {
+        self.conn.max_datagram_size().map(|m| m.saturating_sub(1 + proto.len()))
+    }
+
+    /// The next datagram from the peer, with its protocol name; None once the connection
+    /// has closed. Malformed datagrams are skipped.
+    pub async fn read_datagram(&self) -> Option<(String, bytes::Bytes)> {
+        loop {
+            let d = self.conn.read_datagram().await.ok()?;
+            let n = *d.first()? as usize;
+            if n == 0 || n > MAX_PROTO_NAME || d.len() < 1 + n {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(&d[1..1 + n]) else { continue };
+            return Some((name.to_string(), d.slice(1 + n..)));
+        }
     }
 
     /// Next human-readable event (connected, upgraded, path changes, the report).
@@ -924,6 +982,29 @@ impl Session {
         }
         ("none".into(), None)
     }
+}
+
+/// A protocol name as it goes on the wire: one length byte, then the name.
+fn proto_head(proto: &str) -> Result<Vec<u8>> {
+    if proto.is_empty() || proto.len() > MAX_PROTO_NAME {
+        bail!("a protocol name is 1 to {MAX_PROTO_NAME} bytes");
+    }
+    let mut b = Vec::with_capacity(1 + proto.len());
+    b.push(proto.len() as u8);
+    b.extend_from_slice(proto.as_bytes());
+    Ok(b)
+}
+
+async fn read_proto_name(recv: &mut RecvStream) -> Option<String> {
+    let mut n = [0u8; 1];
+    recv.read_exact(&mut n).await.ok()?;
+    let n = n[0] as usize;
+    if n == 0 || n > MAX_PROTO_NAME {
+        return None;
+    }
+    let mut b = vec![0u8; n];
+    recv.read_exact(&mut b).await.ok()?;
+    String::from_utf8(b).ok()
 }
 
 async fn watch_paths(ctx: Ctx) {
