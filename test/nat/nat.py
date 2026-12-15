@@ -218,13 +218,14 @@ def kind_of(state):
 # Each test: the host's router, the joiner's, what's expected. Two port-keeping NATs
 # punch through; a full cone takes whatever reaches it, so even a symmetric NAT's new port
 # gets in; a symmetric NAT against a port-restricted one, or another symmetric one, needs
-# TURN; with UDP dropped only the Worker relay is left (TURN over TCP doesn't come up).
+# TURN; with UDP dropped, installed apps reach TURN over TCP (webrtc-rs 0.21.4), while the
+# browser stand-in (node-datachannel) doesn't, so it stays on the Worker relay.
 MATRIX = [
     ("cone", "cone", "direct"),
     ("full", "symmetric", "direct"),
     ("cone", "symmetric", "turn"),
     ("symmetric", "symmetric", "turn"),
-    ("cone", "no-udp", "relay"),
+    ("cone", "no-udp", {"binary": "turn", "browser": "relay"}),
 ]
 
 
@@ -323,6 +324,7 @@ def cut_test(kind, start_cut):
 TESTS = []
 for kind in ["binary", "browser"]:
     for pa, pb, want in MATRIX:
+        want = want[kind] if isinstance(want, dict) else want
         TESTS.append((f"matrix {kind} {pa}-{pb} {want}", kind, matrix_test(kind, pa, pb, want)))
     TESTS.append((f"cut {kind} open", kind, cut_test(kind, False)))
     TESTS.append((f"cut {kind} blocked", kind, cut_test(kind, True)))
