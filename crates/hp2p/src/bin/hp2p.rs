@@ -647,7 +647,8 @@ async fn handle(
         "key_devices" => key_devices(&d, &req, reply).await,
         "key_connect" => key_connect(&d, &req, reply).await,
         "key_leave" => key_leave(&d, reply).await,
-        "group" => group_cmd(d.clone(), &req, reply).await,
+        // Boxed: its future is large, and `handle` is as large as its largest arm.
+        "group" => Box::pin(group_cmd(d.clone(), &req, reply)).await,
         "invites" => {
             let mut all: Vec<Invite> = d.invites.lock().unwrap().values().cloned().collect();
             all.sort_by_key(|i| i.created_at);
