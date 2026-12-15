@@ -13,6 +13,9 @@
 //   POST /invite/allocate {ttl_s}    -> {id, token, expires_at}: an invite (mailbox.ts)
 //   GET  /invite/<id>/host, /wait    the inviting device's lobby (WebSocket, or polling)
 //   POST /invite/<id>/knock          -> {nameplate}: redeem it; POST /invite/<id>/revoke
+//   GET  /key/config                 -> {rp_id}: the WebAuthn relying party for security keys
+//   GET  /key/<group>/host, /wait, /devices; POST /key/<group>/knock, /forget: the devices
+//                                    enrolled with one security key (keygroup.ts)
 //   GET  /p/<room>/relay             WebSocket: iroh relay (iroh-relay v1-v3) for a room
 //   GET  /p/<room>/ping              relay probe (iroh's net report measures latency here)
 //   POST /p/<room>/poll/open|send    HTTPS long-polling variant of the relay
@@ -28,6 +31,7 @@
 export { Room } from "./room";
 export { Mailbox } from "./mailbox";
 import { allocateInvite } from "./mailbox";
+import { KEY_GROUP, tokenMatches } from "./keygroup";
 export { Telemetry } from "./telemetry";
 export type { TelemetryReader } from "./telemetry";
 import { telemetry } from "./telemetry";
@@ -43,6 +47,7 @@ export interface Env {
   TELEMETRY?: DurableObjectNamespace<Telemetry>; // optional: bind it to keep telemetry
   TURN_KEY_ID?: string;
   TURN_API_TOKEN?: string;
+  KEY_RP_ID?: string; // WebAuthn relying party for security keys; default: the request's host
   ICE_SERVERS?: string; // JSON array of RTCIceServer; dev/test override of the STUN list
   RELAY_DAILY_MB?: string; // relay bytes a room may carry per UTC day (default 1024)
   ASSETS?: Fetcher; // the demo page
@@ -111,6 +116,20 @@ async function route(request: Request, env: Env): Promise<Response> {
     const no = await limited(env, "mailbox", request);
     if (no) return no;
     return env.MAILBOX.get(env.MAILBOX.idFromName(`inv-${invite[1]}`)).fetch(request);
+  }
+
+  if (path === "/key/config" && request.method === "GET") {
+    return Response.json({ rp_id: env.KEY_RP_ID || url.hostname }, { headers: { "cache-control": "max-age=300" } });
+  }
+
+  const key = path.match(KEY_GROUP);
+  if (key) {
+    const no = await limited(env, "mailbox", request);
+    if (no) return no;
+    if (!(await tokenMatches(key[1], url.searchParams.get("token")))) {
+      return new Response("this token isn't for that group", { status: 403 });
+    }
+    return env.MAILBOX.get(env.MAILBOX.idFromName(`key-${key[1]}`)).fetch(request);
   }
 
   const pair = path.match(/^\/pair\/(\d{1,6})(\/(join|send|recv))?$/);

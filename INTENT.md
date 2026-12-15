@@ -22,7 +22,7 @@ Connect any two endpoints, binary or browser, by the fastest path that works, en
 - **Cloudflare Worker and Durable Object** manage connections by default; a self-hosted equivalent can replace them.
 - **Cloudflare TURN** is the default relay; your own relay is an option.
 - **Built on iroh**, adding the Worker relay, WebRTC and HTTPS polling as iroh transports.
-- **Pair with a short code or one-time link**, then pin keys. No accounts.
+- **Pair with a short code or one-time link, or a security key you carry**, then pin keys. No accounts.
 
 ## Project split
 

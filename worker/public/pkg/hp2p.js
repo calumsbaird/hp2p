@@ -128,6 +128,69 @@ export class Hp2pInvite {
 }
 if (Symbol.dispose) Hp2pInvite.prototype[Symbol.dispose] = Hp2pInvite.prototype.free;
 
+/**
+ * A security key's secret, as this page holds it for one visit (never stored).
+ */
+export class Hp2pKey {
+    static __wrap(ptr) {
+        const obj = Object.create(Hp2pKey.prototype);
+        obj.__wbg_ptr = ptr;
+        Hp2pKeyFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        Hp2pKeyFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_hp2pkey_free(ptr, 0);
+    }
+    /**
+     * Pair with device `dev` of the key. `keep`: this page will keep the pairing (else
+     * the device forgets it once the page has been gone a while).
+     * @param {string} dev
+     * @param {boolean} keep
+     * @param {Function} on_event
+     * @param {boolean | null} [webrtc]
+     * @returns {Promise<Hp2pSession>}
+     */
+    connect(dev, keep, on_event, webrtc) {
+        const val2 = +keep;
+        const ptr0 = passStringToWasm0(dev, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.hp2pkey_connect(this.__wbg_ptr, ptr0, len0, val2, on_event, isLikeNone(webrtc) ? 0xFFFFFF : webrtc ? 1 : 0);
+        return ret;
+    }
+    /**
+     * The devices enrolled with the key, as JSON: `[{id, name, online, seen}]`.
+     * @returns {Promise<string>}
+     */
+    devices() {
+        const ret = wasm.hp2pkey_devices(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * The group's public id (for display and tests).
+     * @returns {string}
+     */
+    group() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.hp2pkey_group(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+}
+if (Symbol.dispose) Hp2pKey.prototype[Symbol.dispose] = Hp2pKey.prototype.free;
+
 export class Hp2pSession {
     static __wrap(ptr) {
         const obj = Object.create(Hp2pSession.prototype);
@@ -586,6 +649,65 @@ export function join(worker, code, on_event, webrtc) {
     }
     const ret = wasm.join(ptr0, len0, ptr1, len1, on_event, isLikeNone(webrtc) ? 0xFFFFFF : webrtc ? 1 : 0);
     return ret;
+}
+
+/**
+ * From the 32 bytes WebAuthn's `prf` extension gave (`results.first`).
+ * @param {string} worker
+ * @param {string} rp_id
+ * @param {Uint8Array | number[]} prf
+ * @returns {Hp2pKey}
+ */
+export function key_from_prf(worker, rp_id, prf) {
+    let ptr0, len0, ptr1, len1, ptr2, len2;
+    try {
+        ptr0 = passStringToWasm0(worker, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(rp_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passArray8ToWasm0(prf, wasm.__wbindgen_malloc);
+        len2 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.key_from_prf(ptr0, len0, ptr1, len1, ptr2, len2);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return Hp2pKey.__wrap(ret[0]);
+}
+
+/**
+ * The WebAuthn relying party id the Worker uses for security keys.
+ * @param {string} worker
+ * @returns {Promise<string>}
+ */
+export function key_rp_id(worker) {
+    const ptr0 = passStringToWasm0(worker, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.key_rp_id(ptr0, len0);
+    return ret;
+}
+
+/**
+ * What the page passes to WebAuthn for security keys: `{prf_input, user_id, user_name}`
+ * (strings; `user_id` is the credential's user handle as text). See [`crate::key`].
+ * @returns {string}
+ */
+export function key_webauthn() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.key_webauthn();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
 }
 
 /**
@@ -1387,47 +1509,47 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 2110, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 2139, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e94b6a2a8891b5c6___convert__closures_____invoke___wasm_bindgen_e94b6a2a8891b5c6___JsValue______true_);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 3747, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 3776, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e94b6a2a8891b5c6___convert__closures_____invoke___wasm_bindgen_e94b6a2a8891b5c6___JsValue__core_7d5f0a2ba6a62c33___result__Result_____wasm_bindgen_e94b6a2a8891b5c6___JsError___true_);
             return ret;
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("CloseEvent")], shim_idx: 1244, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("CloseEvent")], shim_idx: 1275, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e94b6a2a8891b5c6___convert__closures_____invoke___web_sys_a316d5a040fbe2ef___features__gen_CloseEvent__CloseEvent______true_);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 2508, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 2537, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e94b6a2a8891b5c6___convert__closures_____invoke___web_sys_a316d5a040fbe2ef___features__gen_MessageEvent__MessageEvent______true_);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("RTCDataChannelEvent")], shim_idx: 259, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("RTCDataChannelEvent")], shim_idx: 220, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e94b6a2a8891b5c6___convert__closures_____invoke___web_sys_a316d5a040fbe2ef___features__gen_RtcDataChannelEvent__RtcDataChannelEvent______true_);
             return ret;
         },
         __wbindgen_generic_0000000000000006: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2046, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2075, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e94b6a2a8891b5c6___convert__closures_____invoke_______true_);
             return ret;
         },
         __wbindgen_generic_0000000000000007: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2137, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2166, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e94b6a2a8891b5c6___convert__closures_____invoke_______true__1_);
             return ret;
         },
         __wbindgen_generic_0000000000000008: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2138, ret: Unit, inner_ret: Some(Unit) }, mutable: false }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2167, ret: Unit, inner_ret: Some(Unit) }, mutable: false }) -> Externref`.
             const ret = makeClosure(arg0, arg1, wasm_bindgen_e94b6a2a8891b5c6___convert__closures_____invoke_______true__2_);
             return ret;
         },
         __wbindgen_generic_0000000000000009: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 3716, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 3745, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e94b6a2a8891b5c6___convert__closures_____invoke_______true__3_);
             return ret;
         },
@@ -1536,6 +1658,9 @@ const __wbindgen_enum_RtcSdpType = ["offer", "pranswer", "answer", "rollback"];
 const Hp2pInviteFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_hp2pinvite_free(ptr, 1));
+const Hp2pKeyFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_hp2pkey_free(ptr, 1));
 const Hp2pSessionFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_hp2psession_free(ptr, 1));

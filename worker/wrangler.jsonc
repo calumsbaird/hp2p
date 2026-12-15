@@ -35,6 +35,10 @@
     // Cloudflare Realtime TURN key id. Empty means STUN only.
     "TURN_KEY_ID": "",
     // Relayed bytes a room may carry per UTC day. Direct paths don't count.
-    "RELAY_DAILY_MB": "1024"
+    "RELAY_DAILY_MB": "1024",
+    // WebAuthn relying party for security keys (README, "Security keys"). Empty means this
+    // Worker's host name; a parent domain ("example.com") lets every site under it use the
+    // same credential.
+    "KEY_RP_ID": ""
   }
 }
