@@ -18,6 +18,9 @@ const MAGIC: u32 = 0x2112_A442;
 
 /// Where the probe goes: Cloudflare's STUN server, the same one the page's WebRTC uses.
 pub const STUN_SERVER: &str = "stun.cloudflare.com:3478";
+/// A second place to ask, from the same local port, to tell what kind of NAT this is: a
+/// NAT that gives each destination its own public port ("symmetric") shows two ports.
+pub const STUN_SERVER_ALT: &str = "stun.cloudflare.com:53";
 
 /// A STUN Binding Request (RFC 8489) with transaction id `txid`.
 pub fn binding_request(txid: [u8; 12]) -> [u8; 20] {
@@ -73,44 +76,132 @@ pub struct Probe {
     pub mapped: Option<SocketAddrV4>,
     /// Why there's no answer, when there isn't one.
     pub error: Option<String>,
+    /// The address and port [`STUN_SERVER_ALT`] saw from the same local port.
+    pub mapped_alt: Option<SocketAddrV4>,
+    /// This device's own IPv4 address on the way out (the one the router sees).
+    pub local_ip: Option<Ipv4Addr>,
 }
 
-/// Asks the STUN server, from a fresh UDP port, what address it sees. Gives up after about
-/// a second and a half (UDP blocked, as on many company networks).
+impl Probe {
+    /// What the two answers say about this network.
+    pub fn net_info(&self) -> crate::netinfo::NetInfo {
+        use crate::netinfo::{NetInfo, classify, is_cgnat};
+        let kind = if self.error.as_deref().is_some_and(|e| !e.contains("no answer")) && self.mapped.is_none() {
+            crate::netinfo::NatKind::Unknown
+        } else {
+            classify(
+                self.local_ip,
+                self.mapped.map(|m| (*m.ip(), m.port())),
+                self.mapped_alt.map(|m| (*m.ip(), m.port())),
+            )
+        };
+        let mut notes = vec![];
+        if let (Some(a), Some(b)) = (self.mapped, self.mapped_alt)
+            && a.ip() != b.ip()
+        {
+            notes.push(format!(
+                "two STUN answers came from different public IPs ({} and {}): more than one exit",
+                a.ip(),
+                b.ip()
+            ));
+        }
+        let cgnat = self.local_ip.is_some_and(is_cgnat);
+        if cgnat {
+            notes.push(
+                "this device's own address is in 100.64.0.0/10: the ISP adds a second NAT (carrier-grade)".into(),
+            );
+        }
+        NetInfo {
+            nat: kind.as_str().into(),
+            public: self.mapped.or(self.mapped_alt).map(|m| m.to_string()),
+            ports: [self.mapped, self.mapped_alt].iter().flatten().map(|m| m.port()).collect(),
+            cgnat,
+            local: self.local_ip.map(|i| i.to_string()),
+            udp: Some(self.mapped.is_some() || self.mapped_alt.is_some()),
+            side: "binary".into(),
+            notes,
+        }
+    }
+}
+
+/// This device's IPv4 address towards the internet: the source address the OS would pick
+/// for a packet to a public address. A connected UDP socket sends nothing.
+#[cfg(not(target_family = "wasm"))]
+pub fn local_ipv4() -> Option<Ipv4Addr> {
+    let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(1, 1, 1, 1), 53)).ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
+/// Asks the STUN server, from a fresh UDP port, what address it sees, and asks the second
+/// one from the same port, to tell the NAT's kind. Gives up after about a second and a half
+/// (UDP blocked, as on many company networks).
 #[cfg(not(target_family = "wasm"))]
 pub async fn probe() -> Probe {
     use rand::RngCore;
+    let local_ip = local_ipv4();
     let sock = match tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
         Ok(s) => s,
-        Err(e) => return Probe { error: Some(format!("couldn't open a UDP port: {e}")), ..Default::default() },
+        Err(e) => {
+            return Probe { error: Some(format!("couldn't open a UDP port: {e}")), local_ip, ..Default::default() };
+        }
     };
     let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-    let server = match tokio::net::lookup_host(STUN_SERVER).await {
-        Ok(mut it) => it.find(SocketAddr::is_ipv4),
-        Err(e) => return Probe { local_port, error: Some(format!("couldn't look up {STUN_SERVER}: {e}")), ..Default::default() },
+    let lookup = |name: &'static str| async move {
+        tokio::net::lookup_host(name).await.ok().and_then(|mut it| it.find(SocketAddr::is_ipv4))
     };
-    let Some(server) = server else {
-        return Probe { local_port, error: Some(format!("{STUN_SERVER} has no IPv4 address")), ..Default::default() };
+    let Some(server) = lookup(STUN_SERVER).await else {
+        return Probe {
+            local_port,
+            local_ip,
+            error: Some(format!("couldn't look up {STUN_SERVER}")),
+            ..Default::default()
+        };
     };
+    let alt = lookup(STUN_SERVER_ALT).await;
     let mut txid = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut txid);
-    let req = binding_request(txid);
+    let mut txid_alt = txid;
+    txid_alt[0] ^= 0xff;
+    let (req, req_alt) = (binding_request(txid), binding_request(txid_alt));
     let mut buf = [0u8; 576];
+    let (mut mapped, mut mapped_alt) = (None, None);
     // Three tries, 250, 500 and 750 ms apart, in case a packet is lost.
     for wait in [250u64, 500, 750] {
-        if let Err(e) = sock.send_to(&req, server).await {
-            return Probe { local_port, error: Some(format!("couldn't send to {STUN_SERVER}: {e}")), ..Default::default() };
+        if mapped.is_none()
+            && let Err(e) = sock.send_to(&req, server).await
+        {
+            return Probe {
+                local_port,
+                local_ip,
+                error: Some(format!("couldn't send to {STUN_SERVER}: {e}")),
+                ..Default::default()
+            };
+        }
+        if let (None, Some(a)) = (mapped_alt, alt) {
+            let _ = sock.send_to(&req_alt, a).await;
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
         while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
-            if from == server
-                && let Some(mapped) = parse_response(&buf[..n], txid)
-            {
-                return Probe { local_port, mapped: Some(mapped), error: None };
+            if from == server && mapped.is_none() {
+                mapped = parse_response(&buf[..n], txid);
+            }
+            if Some(from) == alt && mapped_alt.is_none() {
+                mapped_alt = parse_response(&buf[..n], txid_alt);
+            }
+            if mapped.is_some() && (mapped_alt.is_some() || alt.is_none()) {
+                break;
             }
         }
+        if mapped.is_some() && (mapped_alt.is_some() || alt.is_none()) {
+            break;
+        }
     }
-    Probe { local_port, mapped: None, error: Some(format!("no answer from {STUN_SERVER} over UDP (UDP may be blocked)")) }
+    let error = mapped.is_none().then(|| format!("no answer from {STUN_SERVER} over UDP (UDP may be blocked)"));
+    Probe { local_port, mapped, error, mapped_alt, local_ip }
 }
 
 #[cfg(test)]

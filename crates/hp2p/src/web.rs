@@ -322,12 +322,23 @@ impl RtcPeer {
         Ok(())
     }
 
-    /// Every candidate pair from getStats(), with the checks each way. Candidate kinds
-    /// and protocols only, never addresses. At most 16, the busiest first.
+    /// Every candidate pair from getStats(), with the checks each way. At most 16, the
+    /// busiest first. The addresses are kept out of anything serialized (see `PairStat`).
     pub async fn pair_stats(&self) -> Vec<crate::report::PairStat> {
         let Some(all) = self.stats().await else { return vec![] };
         let get = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_string());
         let num = |o: &JsValue, k: &str| Reflect::get(o, &k.into()).ok().and_then(|v| v.as_f64());
+        let addr = |id: Option<String>| -> Option<String> {
+            let id = id?;
+            let c = all.iter().find(|s| get(s, "id").as_deref() == Some(&id))?;
+            // A hidden (mDNS) local address comes back empty.
+            let a = get(c, "address").or_else(|| get(c, "ip")).filter(|a| !a.is_empty())?;
+            Some(match num(c, "port") {
+                Some(p) if a.contains(':') => format!("[{a}]:{p}"),
+                Some(p) => format!("{a}:{p}"),
+                None => a,
+            })
+        };
         let kind = |id: Option<String>| -> String {
             let Some(id) = id else { return "?".into() };
             let Some(c) = all.iter().find(|s| get(s, "id").as_deref() == Some(&id)) else { return "?".into() };
@@ -352,6 +363,8 @@ impl RtcPeer {
                 received: num(p, "requestsReceived").unwrap_or(0.0) as u32,
                 replied: num(p, "responsesSent").unwrap_or(0.0) as u32,
                 rtt_ms: num(p, "currentRoundTripTime").map(|t| t * 1000.0),
+                local_addr: addr(get(p, "localCandidateId")),
+                remote_addr: addr(get(p, "remoteCandidateId")),
             })
             .collect();
         out.sort_by_key(|p| std::cmp::Reverse(p.sent + p.received));

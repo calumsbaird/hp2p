@@ -274,6 +274,43 @@ impl Hp2pSession {
         Ok(serde_json::json!({ "iceServers": servers, "turn": turn }).to_string())
     }
 
+    /// The steps this session took, as JSON `[{at, from, to, label, kind}]`, oldest first:
+    /// `at` in ms since the epoch; `from`/`to` one of "this", "worker", "stun", "turn",
+    /// "peer". For the sequence diagram. Holds addresses: this device only.
+    pub fn timeline(&self) -> String {
+        serde_json::to_string(&self.s.timeline()).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// This device's network (NAT kind, public address, ports), as JSON, or null.
+    pub fn network(&self) -> String {
+        serde_json::to_string(&self.s.network()).unwrap_or_else(|_| "null".into())
+    }
+
+    /// The other device's network as it told us over the session, as JSON, or null.
+    pub fn peer_network(&self) -> String {
+        serde_json::to_string(&self.s.peer_network()).unwrap_or_else(|_| "null".into())
+    }
+
+    /// Keep this device's network (the page's NAT check) and send it to the other device.
+    /// `json` is `{nat, public, ports, cgnat, local, udp, side, notes}`.
+    pub async fn share_network(&self, json: String) -> Result<(), JsError> {
+        let info: crate::netinfo::NetInfo =
+            serde_json::from_str(&json).map_err(|e| JsError::new(&format!("bad network info: {e}")))?;
+        self.s.share_network(info).await;
+        Ok(())
+    }
+
+    /// Every candidate of the latest WebRTC attempt, `{local: [...], remote: [...]}`, each
+    /// `{type, protocol, address, port, related}`, as JSON, or null before the first.
+    pub fn candidates(&self) -> String {
+        self.s.candidates().to_string()
+    }
+
+    /// The latest attempt's candidate pairs with each end's address, as JSON.
+    pub fn pairs_detail(&self) -> String {
+        self.s.pairs_detail().to_string()
+    }
+
     /// Try the direct route again now (call it when the page comes back to the foreground
     /// or the network changes). Does nothing while a direct path is up or being tried.
     pub async fn retry_direct(&self) {
