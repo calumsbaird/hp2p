@@ -125,6 +125,18 @@ async function pollClient(room, sk = ed25519.utils.randomPrivateKey()) {
 
 const datagram = (dst, bytes) => cat(varint(4), dst, Uint8Array.of(0), bytes);
 
+// A pairing mailbox comes only from a knock on an invite whose device is online.
+async function newMailbox() {
+  const { id, token } = await (await fetch(`${BASE}/invite/allocate`, { method: "POST", body: JSON.stringify({ ttl_s: 600 }) })).json();
+  const host = new WebSocket(`${WS_BASE}/invite/${id}/host?token=${token}`);
+  await new Promise((res, rej) => ((host.onopen = res), (host.onerror = rej)));
+  const r = await fetch(`${BASE}/invite/${id}/knock`, { method: "POST", body: JSON.stringify({ kind: "words" }) });
+  const { nameplate } = await r.json();
+  await fetch(`${BASE}/invite/${id}/revoke?token=${token}`, { method: "POST" });
+  host.close();
+  return nameplate;
+}
+
 // A room exists only once a pairing completes: two sides of a mailbox report the same room
 // and each other's endpoint ids, and the mailbox mints it. Returns the room and both keys.
 async function mintRoom() {
@@ -132,7 +144,7 @@ async function mintRoom() {
   const skb = ed25519.utils.randomPrivateKey();
   const [a, b] = [hex(ed25519.getPublicKey(ska)), hex(ed25519.getPublicKey(skb))];
   const room = randHex(16);
-  const { nameplate } = await (await fetch(`${BASE}/pair/allocate`, { method: "POST" })).json();
+  const nameplate = await newMailbox();
   const side = async () => {
     const ws = new WebSocket(`${WS_BASE}/pair/${nameplate}`);
     const q = new Queue();
@@ -254,8 +266,9 @@ test("ICE servers only for room members with a fresh signature", async () => {
 });
 
 test("pairing mailbox passes messages and records the outcome", async () => {
-  const { nameplate } = await (await fetch(`${BASE}/pair/allocate`, { method: "POST" })).json();
-  assert.match(nameplate, /^\d+$/);
+  assert.equal((await fetch(`${BASE}/pair/allocate`, { method: "POST" })).status, 404, "no mailboxes without an invite");
+  const nameplate = await newMailbox();
+  assert.match(String(nameplate), /^\d+$/);
   const join = async () => {
     const ws = new WebSocket(`${WS_BASE}/pair/${nameplate}`);
     const q = new Queue();
@@ -319,7 +332,7 @@ test("invite: the inviter's lobby gets each knock with a fresh mailbox, until it
 });
 
 test("pairing mailbox works over HTTPS polling (WebSocket on the other side)", async () => {
-  const { nameplate } = await (await fetch(`${BASE}/pair/allocate`, { method: "POST" })).json();
+  const nameplate = await newMailbox();
   const ws = new WebSocket(`${WS_BASE}/pair/${nameplate}`);
   const q = new Queue();
   ws.onmessage = (ev) => q.push(JSON.parse(ev.data));

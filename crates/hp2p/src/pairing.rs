@@ -44,17 +44,32 @@ pub const WORDS: [&str; 256] = [
     "tundra", "turtle", "umbrella", "willow", "zebra",
 ];
 
+/// SPAKE2 key confirmation failed: the other side had different words or a different link.
+/// The only pairing failure that counts as a guess.
+#[derive(Debug, Clone, Copy)]
+pub struct BadCode;
+impl std::fmt::Display for BadCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pairing failed: the code didn't match")
+    }
+}
+impl std::error::Error for BadCode {}
+/// Whether `e` is (or wraps) a [`BadCode`].
+pub fn is_bad_code(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<BadCode>())
+}
+
 /// Words in a code shown for pairing now: 4 words, 32 bits. An attacker gets one guess per
-/// try, and the device showing the code gives up after [`crate::invite::MAX_FAILURES`].
+/// try, and after [`crate::invite::FREE_FAILURES`] wrong ones the device showing the code
+/// answers less and less often (see [`crate::Invite::locked`]).
 pub const PAIR_WORDS: usize = 4;
 /// Words in an invite that lasts longer: 6 words, 48 bits.
 pub const INVITE_WORDS: usize = 6;
-pub const MIN_WORDS: usize = 2;
+/// Fewest words a code may have. Two-word codes from builds before invites don't join.
+pub const MIN_WORDS: usize = 3;
 pub const MAX_WORDS: usize = 8;
 
-/// A pairing code: a number, then secret words. Codes from before invites had two words
-/// and a nameplate from the Worker's short-code mailboxes (`/pair/<n>`); a code with more
-/// words is an invite (`/invite/<id>`).
+/// A pairing code: the invite's number (`/invite/<id>`), then secret words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Code {
     pub nameplate: u32,
@@ -75,6 +90,9 @@ impl Code {
     }
     pub fn parse(s: &str) -> Result<Self> {
         let parts: Vec<&str> = s.trim().split(['-', ' ', '.', ',']).filter(|p| !p.is_empty()).collect();
+        if parts.len() == 3 {
+            bail!("that's a code from an older hp2p; update both devices and make a new one");
+        }
         if parts.len() < 1 + MIN_WORDS || parts.len() > 1 + MAX_WORDS {
             bail!("a code looks like 42-maple-otter-tiger-pearl");
         }
@@ -84,10 +102,6 @@ impl Code {
             if WORDS.contains(&s.as_str()) { Ok(s) } else { Err(anyhow!("'{s}' isn't one of the code words")) }
         };
         Ok(Self { nameplate, words: parts[1..].iter().map(|p| w(p)).collect::<Result<_>>()? })
-    }
-    /// A two-word code from a build before invites, for the Worker's `/pair/<n>` mailboxes.
-    pub fn is_legacy(&self) -> bool {
-        self.words.len() == 2
     }
     /// The words alone, the secret part.
     pub fn secret(&self) -> String {
@@ -260,7 +274,7 @@ pub async fn run<S: MailboxSocket>(
             let _ = sock
                 .send(serde_json::to_string(&Wire::Outcome { result: "bad_code".into(), room: None, me: None, peer: None })?)
                 .await;
-            bail!("pairing failed: the code didn't match");
+            return Err(anyhow::Error::new(BadCode));
         }
     };
     if opened.len() != 33 {
@@ -302,8 +316,8 @@ mod tests {
         let c = Code::random(42, PAIR_WORDS);
         assert_eq!(c.words.len(), 4);
         assert_eq!(Code::parse(&c.to_string()).unwrap(), c);
-        assert!(Code::parse("42 Maple otter").unwrap().is_legacy());
-        assert!(!Code::parse("42-maple-otter-tiger-pearl").unwrap().is_legacy());
+        assert!(Code::parse("42 Maple otter").is_err(), "two words: an older build's code");
+        assert_eq!(Code::parse("42 Maple otter tiger").unwrap().words.len(), 3);
         assert!(Code::parse("42-maple").is_err());
         assert!(Code::parse("42-maple-otter-x").is_err());
         assert!(Code::parse("1-acid-acid-acid-acid-acid-acid-acid-acid-acid").is_err());

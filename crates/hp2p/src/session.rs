@@ -24,7 +24,7 @@ use web_time::Instant;
 
 use crate::{
     invite::{Invite, InviteSpec, Lobby, Ticket},
-    pairing::{self, AnyMailbox, Code, Paired, PollMailbox},
+    pairing::{AnyMailbox, Paired, PollMailbox},
     poll::{POLL_TRANSPORT_ID, PollRelay, poll_transport_addr},
     platform::{self, RtcPeer},
     report::{ConnState, ConnectionReport, IceSummary, PairStat, RouteState},
@@ -147,7 +147,8 @@ impl Hosting {
     }
 
     /// Wait for the other device, and pair. A wrong code doesn't end it: the code stays
-    /// good until it's used, expires, or takes [`crate::invite::MAX_FAILURES`] wrong tries.
+    /// good until it's used or expires, and wrong guesses only slow it down
+    /// (see [`crate::Invite::locked`]).
     pub async fn wait(mut self) -> Result<Session> {
         let expires = Duration::from_secs(self.invite.expires_at.saturating_sub(
             web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
@@ -155,15 +156,15 @@ impl Hosting {
         let r = timeout(expires, async {
             loop {
                 let knock = self.lobby.next().await?;
-                match Box::pin(crate::invite::answer(&self.opts, &self.invite, &knock)).await {
+                if !self.invite.may_answer() {
+                    tracing::info!("ignored a knock: too many wrong codes lately");
+                    continue;
+                }
+                let r = Box::pin(crate::invite::answer(&self.opts, &self.invite, &knock)).await;
+                self.invite.record(&r);
+                match r {
                     Ok(s) => return Ok(s),
-                    Err(e) => {
-                        self.invite.failures += 1;
-                        tracing::info!("a try to pair failed: {e:#}");
-                        if self.invite.failures >= crate::invite::MAX_FAILURES {
-                            return Err(e.context("too many failed tries; make a new code"));
-                        }
-                    }
+                    Err(e) => tracing::info!("a try to pair failed: {e:#}"),
                 }
             }
         })
@@ -178,16 +179,6 @@ impl Hosting {
 pub async fn join(opts: Options, code: &str) -> Result<Session> {
     let ticket = Ticket::parse(code).context(crate::errors::Stage("pairing"))?;
     Box::pin(crate::invite::redeem(opts, &ticket)).await
-}
-
-/// Join a two-word code shown by a build from before invites.
-pub(crate) async fn join_legacy(opts: Options, code: &Code) -> Result<Session> {
-    let pairing = crate::errors::Stage("pairing");
-    let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
-    let mut mb = open_mailbox(&opts, &format!("pair/{}", code.nameplate)).await.context(pairing)?;
-    let paired = pairing::run(&mut mb, &code.to_string(), false, sk.public(), IS_BROWSER).await.context(pairing)?;
-    drop(mb);
-    Box::pin(Session::establish(opts, sk, paired)).await.context(crate::errors::Stage("relay"))
 }
 
 /// A pairing to keep: enough to reconnect later with no code. Both sides pin each other's
@@ -1774,10 +1765,8 @@ fn note_webrtc(
     ));
 }
 
-/// The TLS crypto for iroh's QUIC handshake: ring, offering the post-quantum hybrid
-/// X25519MLKEM768 first and the classical groups after it. Two current builds agree on the
-/// hybrid; an older build that only knows X25519 still connects, classically. Identities
-/// stay Ed25519, so pairings and saved records don't change.
+/// The TLS crypto for iroh's QUIC handshake: ring, with the post-quantum hybrid
+/// X25519MLKEM768 as the only key exchange. Identities stay Ed25519.
 #[allow(deprecated)] // ring has no ML-KEM of its own; noq-proto supplies X25519MLKEM768.
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     use rustls::crypto::ring::default_provider;

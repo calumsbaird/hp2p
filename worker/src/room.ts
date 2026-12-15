@@ -31,7 +31,6 @@ import { ed25519 } from "@noble/curves/ed25519";
 import type { Env } from "./index";
 import { telemetry } from "./telemetry";
 
-const MAX_MEMBERS = 8; // distinct endpoint ids a room from before minting may hold
 // A room nobody has connected to for this long is deleted: its two devices pair again.
 // Each connection pushes it back (at most one storage write a day).
 const ROOM_IDLE_MS = 90 * 86400 * 1000;
@@ -451,9 +450,8 @@ export class Room extends DurableObject<Env> {
 
   // A room exists only once a pairing has completed: the pairing mailbox mints it with the
   // two endpoint ids both devices reported (mint, below), and from then on only those two
-  // may use its relay or get TURN credentials. Rooms from before minting keep the members
-  // they had, take a second one if they have only one, and are then pinned the same way.
-  // A room with nobody in it was never paired: it admits no one.
+  // may use its relay or get TURN credentials. A room with nobody in it was never paired: it
+  // admits no one. Rooms from before minting keep the members they had and take no more.
 
   /** Called by the pairing mailbox when both sides reported the same pairing. */
   async mint(members: string[]): Promise<boolean> {
@@ -463,7 +461,7 @@ export class Room extends DurableObject<Env> {
       // Minted already (both mailboxes sides finishing twice is fine; another pair isn't).
       return cur.length === 2 && members.every((m) => cur.includes(m));
     }
-    await this.ctx.storage.put({ members, pinned: true });
+    await this.ctx.storage.put({ members });
     await this.touch(true);
     await this.telemetry("room_minted", {});
     return true;
@@ -471,17 +469,9 @@ export class Room extends DurableObject<Env> {
 
   private async admit(id: string): Promise<"ok" | "unknown" | "refused"> {
     const members = (await this.ctx.storage.get<string[]>("members")) ?? [];
-    const pinned = (await this.ctx.storage.get<boolean>("pinned")) ?? false;
     if (!members.length) return "unknown";
-    if (members.includes(id)) {
-      if (!pinned && members.length >= 2) await this.ctx.storage.put("pinned", true);
-      await this.touch();
-      return "ok";
-    }
-    if (pinned || members.length >= 2 || members.length >= MAX_MEMBERS) return "refused";
-    members.push(id);
-    await this.ctx.storage.put({ members, pinned: true });
-    await this.touch(true);
+    if (!members.includes(id)) return "refused";
+    await this.touch();
     return "ok";
   }
 

@@ -416,38 +416,40 @@ impl Hp2pInvite {
             return Err(JsError::new("this invite has ended"));
         }
         let mut lobby = self.lobby.borrow_mut().take().unwrap_or_else(|| crate::Lobby::new(&self.opts, &self.inv.borrow()));
-        let knock = lobby.next().await;
+        // Past a few wrong codes, knocks are ignored for a while (see `Invite::locked`).
+        let knock = loop {
+            match lobby.next().await {
+                Ok(k) if !self.inv.borrow().may_answer() => {
+                    drop(k);
+                    if !self.live() {
+                        break Err(anyhow::anyhow!("this invite has ended"));
+                    }
+                }
+                other => break other,
+            }
+        };
         *self.lobby.borrow_mut() = Some(lobby);
         let knock = knock.map_err(err)?;
         let inv = self.inv.borrow().clone();
         let mut o = self.opts.clone();
         o.webrtc = webrtc.unwrap_or(true);
-        match crate::invite::answer(&o, &inv, &knock).await {
-            Ok(s) => {
-                let done = {
-                    let mut i = self.inv.borrow_mut();
-                    i.used += 1;
-                    if let Some(u) = i.uses_left.as_mut() {
-                        *u = u.saturating_sub(1);
-                    }
-                    !i.live()
-                };
-                if done {
-                    let _ = crate::invite::revoke(&self.opts, &self.inv.borrow().clone()).await;
+        let r = crate::invite::answer(&o, &inv, &knock).await;
+        let done = {
+            let mut i = self.inv.borrow_mut();
+            i.record(&r);
+            if r.is_ok() {
+                if let Some(u) = i.uses_left.as_mut() {
+                    *u = u.saturating_sub(1);
                 }
-                Ok(wrap(s, on_event))
             }
-            Err(e) => {
-                let done = {
-                    let mut i = self.inv.borrow_mut();
-                    i.failures += 1;
-                    !i.live()
-                };
-                if done {
-                    let _ = crate::invite::revoke(&self.opts, &self.inv.borrow().clone()).await;
-                }
-                Err(reported(&self.opts.base(), "invite.answer", "pairing", e))
-            }
+            !i.live()
+        };
+        if done {
+            let _ = crate::invite::revoke(&self.opts, &self.inv.borrow().clone()).await;
+        }
+        match r {
+            Ok(s) => Ok(wrap(s, on_event)),
+            Err(e) => Err(reported(&self.opts.base(), "invite.answer", "pairing", e)),
         }
     }
 

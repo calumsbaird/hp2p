@@ -895,16 +895,18 @@ async fn serve_invite(d: D, id: u32) {
                 return;
             }
         };
-        // Take a use now, so knocks at once can't pair more devices than it allows.
+        // Take a use now, so knocks at once can't pair more devices than it allows, and
+        // count the run as a possible wrong guess until it ends.
         let inv = {
             let mut all = d.invites.lock().unwrap();
             let Some(i) = all.get_mut(&id) else { return };
-            if !i.live() {
+            if !i.may_answer() {
                 continue;
             }
             if let Some(u) = i.uses_left.as_mut() {
                 *u -= 1;
             }
+            i.inflight += 1;
             i.clone()
         };
         let (d, opts) = (d.clone(), opts.clone());
@@ -913,22 +915,14 @@ async fn serve_invite(d: D, id: u32) {
             let (closing, why) = {
                 let mut all = d.invites.lock().unwrap();
                 let Some(i) = all.get_mut(&id) else { return };
-                match &r {
-                    Ok(_) => i.used += 1,
-                    Err(_) => {
-                        i.failures += 1;
-                        if let Some(u) = i.uses_left.as_mut() {
-                            *u += 1;
-                        }
+                i.inflight -= 1;
+                i.record(&r);
+                if r.is_err() {
+                    if let Some(u) = i.uses_left.as_mut() {
+                        *u += 1;
                     }
                 }
-                let why = if i.failures >= hp2p::invite::MAX_FAILURES {
-                    "too many failed tries"
-                } else if i.uses_left == Some(0) {
-                    "used up"
-                } else {
-                    ""
-                };
+                let why = if i.uses_left == Some(0) { "used up" } else { "" };
                 (!why.is_empty(), why)
             };
             let _ = save_invites(&d);
@@ -976,7 +970,8 @@ fn describe_invite(inv: &Invite) -> String {
         Some(1) => "1 more device".to_string(),
         Some(n) => format!("{n} more devices"),
     };
-    format!("invite {}: {uses}, for {left}; used {} times", inv.id, inv.used)
+    let wrong = if inv.failures > 0 { format!(", {} wrong codes", inv.failures) } else { String::new() };
+    format!("invite {}: {uses}, for {left}; used {} times{wrong}", inv.id, inv.used)
 }
 
 async fn invite_cmd(d: D, req: &Value, reply: &mut Reply) -> Result<()> {

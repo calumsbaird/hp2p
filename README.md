@@ -55,7 +55,7 @@ Any command starts hp2p if it isn't running. A paired device that drops off reco
 
 ## Pairing, invites and what the Worker can do
 
-- **Codes** are a public number and secret words: `482-maple-otter-tiger-pearl` (32 bits) to pair now, and six words (48 bits) for an invite. The words are the password for SPAKE2, which runs end to end through the Worker, so the Worker gets no more than one guess per try, and the device that made the code withdraws it after 10 wrong tries. Two-word codes from older builds still join.
+- **Codes** are a public number and secret words: `482-maple-otter-tiger-pearl` (32 bits) to pair now, and six words (48 bits) for an invite. The words are the password for SPAKE2, which runs end to end through the Worker, so the Worker gets no more than one guess per try. Only a wrong code counts as a guess; after 3, the device that made the code answers less and less often (30 s, doubling, up to once an hour), so guessing can't break it and can't be used to take it away.
 - **Links and QR codes** carry a 128-bit secret in the `#` fragment instead, which never reaches a server.
 - **Invites** (`hp2p invite`, or **Make an invite** on the page) last up to 30 days for any number of devices. The inviting device keeps a lobby open on the Worker (a hibernating WebSocket, or HTTPS polling) and pairs each device that knocks, with nobody at it. Knocks are capped at 30 an hour per invite.
 - **Rooms are created only by a completed pairing.** Both sides report the room and each other's endpoint ids to the mailbox, which creates the room for exactly those two. The relay and TURN credentials serve only them, and a room nobody has used for 90 days is deleted. Rooms from before this keep the members they had.

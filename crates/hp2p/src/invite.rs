@@ -8,7 +8,10 @@
 //! server. A device that redeems it "knocks": the Worker hands both sides a fresh pairing
 //! mailbox, and they run the same SPAKE2 pairing as a short code, with the invite's secret
 //! as the password. So the Worker learns nothing it could pair with, a wrong guess fails
-//! closed, and each guess costs a knock; after [`MAX_FAILURES`] the invite is withdrawn.
+//! closed, and each guess costs a full pairing run. Only a wrong secret counts as a guess (a
+//! knock that never shows up doesn't); after [`FREE_FAILURES`] of them the inviting device
+//! answers less and less often, up to once every [`MAX_LOCKOUT`], instead of withdrawing
+//! the invite, so guessing can't be used to take it away.
 //!
 //! `hp2p pair` (show a code now) is an invite too: one use, ten minutes, four words.
 use std::time::Duration;
@@ -24,8 +27,12 @@ use crate::{
     session::{IS_BROWSER, open_mailbox, timeout},
 };
 
-/// Wrong guesses an invite takes before the inviting device withdraws it.
-pub const MAX_FAILURES: u32 = 10;
+/// Wrong guesses an invite takes before the inviting device starts to slow down.
+pub const FREE_FAILURES: u32 = 3;
+/// After [`FREE_FAILURES`], the wait before the next knock is answered: this, doubling
+/// with each further wrong guess, up to [`MAX_LOCKOUT`].
+pub const FIRST_LOCKOUT: Duration = Duration::from_secs(30);
+pub const MAX_LOCKOUT: Duration = Duration::from_secs(3600);
 /// Longest an invite may last.
 pub const MAX_TTL: Duration = Duration::from_secs(30 * 86400);
 /// How long one pairing run through a mailbox may take, once a knock is in.
@@ -76,8 +83,14 @@ pub struct Invite {
     pub uses_left: Option<u32>,
     /// Pairings made with it so far.
     pub used: u32,
-    /// Knocks that failed (wrong words, or a broken link).
+    /// Wrong guesses so far (the words or the link didn't match).
     pub failures: u32,
+    /// Unix seconds of the last wrong guess.
+    #[serde(default)]
+    pub last_failure: u64,
+    /// Pairing runs going now. Each could be a wrong guess, so they count towards the lockout.
+    #[serde(skip)]
+    pub inflight: u32,
     /// What the app calls devices paired through it, if it said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -146,7 +159,39 @@ impl Invite {
     }
     /// Whether it can still pair anyone.
     pub fn live(&self) -> bool {
-        !self.expired() && self.uses_left != Some(0) && self.failures < MAX_FAILURES
+        !self.expired() && self.uses_left != Some(0)
+    }
+    /// How long after the last wrong guess the next knock waits, given `failures` of them.
+    pub fn lockout(failures: u32) -> Duration {
+        if failures < FREE_FAILURES {
+            return Duration::ZERO;
+        }
+        let n = (failures - FREE_FAILURES).min(16);
+        FIRST_LOCKOUT.saturating_mul(1 << n).min(MAX_LOCKOUT)
+    }
+    /// Whether a knock arriving now should be ignored: too many wrong guesses lately.
+    pub fn locked(&self) -> bool {
+        now_secs() < self.last_failure + Self::lockout(self.failures).as_secs()
+    }
+    /// Whether to answer a knock now, counting runs already going as possible wrong guesses:
+    /// past [`FREE_FAILURES`] only one runs at a time, and only once the lockout is over.
+    pub fn may_answer(&self) -> bool {
+        self.live() && (self.failures + self.inflight < FREE_FAILURES || (self.inflight == 0 && !self.locked()))
+    }
+    /// Note how a pairing run ended. Returns whether it was a wrong guess.
+    pub fn record(&mut self, r: &Result<Session>) -> bool {
+        match r {
+            Ok(_) => {
+                self.used += 1;
+                false
+            }
+            Err(e) if pairing::is_bad_code(e) => {
+                self.failures += 1;
+                self.last_failure = now_secs();
+                true
+            }
+            Err(_) => false,
+        }
     }
     fn opts(&self, base: &Options) -> Options {
         let mut o = base.clone();
@@ -179,6 +224,8 @@ pub async fn create(opts: &Options, spec: &InviteSpec) -> Result<Invite> {
         uses_left: if spec.uses == 0 { None } else { Some(spec.uses) },
         used: 0,
         failures: 0,
+        last_failure: 0,
+        inflight: 0,
         name: None,
         grants: None,
     })
@@ -340,8 +387,6 @@ pub async fn answer(opts: &Options, inv: &Invite, knock: &Knock) -> Result<Sessi
 /// What a device was given to pair with: a code it typed, or a link (or its fragment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ticket {
-    /// A two-word code from a build before invites: the Worker's `/pair/<n>` mailbox.
-    Legacy(Code),
     Code(Code),
     Link { id: u32, secret: String },
 }
@@ -360,9 +405,7 @@ impl Ticket {
             }
             return Ok(Ticket::Link { id, secret: secret.to_string() });
         }
-        // A link to an older page carries the code itself after the #.
-        let code = Code::parse(&frag.replace("%20", " "))?;
-        Ok(if code.is_legacy() { Ticket::Legacy(code) } else { Ticket::Code(code) })
+        Ok(Ticket::Code(Code::parse(&frag.replace("%20", " "))?))
     }
 }
 
@@ -370,7 +413,6 @@ impl Ticket {
 pub async fn redeem(opts: Options, ticket: &Ticket) -> Result<Session> {
     let stage = crate::errors::Stage("pairing");
     let (id, kind, secret) = match ticket {
-        Ticket::Legacy(c) => return crate::session::join_legacy(opts, c).await,
         Ticket::Code(c) => (c.nameplate, Kind::Words, c.secret()),
         Ticket::Link { id, secret } => (*id, Kind::Link, secret.clone()),
     };
@@ -398,7 +440,7 @@ pub async fn redeem(opts: Options, ticket: &Ticket) -> Result<Session> {
     let mut mb = open_mailbox(&opts, &format!("pair/{nameplate}")).await.context(stage)?;
     let paired = timeout(PAIR_WAIT, pairing::run(&mut mb, &pw, false, sk.public(), IS_BROWSER))
         .await
-        .ok_or_else(|| anyhow!("the device that made this code or invite didn't answer"))
+        .ok_or_else(|| anyhow!("the device that made this code or invite didn't answer (after a few wrong codes it waits a while before it answers again; try again in a minute)"))
         .context(stage)?
         .context(stage)?;
     drop(mb);
@@ -462,7 +504,7 @@ mod tests {
 
     #[test]
     fn tickets() {
-        assert!(matches!(Ticket::parse("42-maple-otter").unwrap(), Ticket::Legacy(_)));
+        assert!(Ticket::parse("42-maple-otter").unwrap_err().to_string().contains("older"));
         let t = Ticket::parse("4821-maple-otter-tiger-pearl-snow-river").unwrap();
         assert!(matches!(t, Ticket::Code(ref c) if c.nameplate == 4821 && c.words.len() == 6));
         let secret = data_encoding::BASE64URL_NOPAD.encode(&[7u8; 16]);
@@ -470,8 +512,6 @@ mod tests {
         assert_eq!(Ticket::parse(&link).unwrap(), Ticket::Link { id: 99, secret: secret.clone() });
         assert_eq!(Ticket::parse(&format!("i=99.{secret}")).unwrap(), Ticket::Link { id: 99, secret });
         assert!(Ticket::parse("https://x/#i=99.abc").is_err());
-        // An older page's link carries the code.
-        assert!(matches!(Ticket::parse("https://x/#42-maple-otter").unwrap(), Ticket::Legacy(_)));
     }
 
     #[test]
@@ -493,10 +533,51 @@ mod tests {
             uses_left: None,
             used: 0,
             failures: 0,
+            last_failure: 0,
+            inflight: 0,
             name: None,
             grants: None,
         };
         let d = format!("{inv:?}");
         assert!(!d.contains("maple") && !d.contains("SECRET"), "{d}");
+    }
+
+    #[test]
+    fn only_wrong_codes_count_and_they_slow_it_down() {
+        let mut inv = Invite {
+            worker: "w".into(),
+            id: 5,
+            words: vec![],
+            link_secret: String::new(),
+            token: String::new(),
+            created_at: 0,
+            expires_at: u64::MAX,
+            uses_left: None,
+            used: 0,
+            failures: 0,
+            last_failure: 0,
+            inflight: 0,
+            name: None,
+            grants: None,
+        };
+        // A knocker that never showed up isn't a guess.
+        assert!(!inv.record(&Err(anyhow!("timed out"))));
+        assert_eq!(inv.failures, 0);
+        // Runs in flight count: past FREE_FAILURES only one at a time.
+        inv.inflight = FREE_FAILURES;
+        assert!(!inv.may_answer());
+        inv.inflight = 0;
+        for _ in 0..FREE_FAILURES {
+            assert!(inv.may_answer());
+            assert!(inv.record(&Err(anyhow::Error::new(pairing::BadCode).context("pairing"))));
+        }
+        assert!(inv.locked() && !inv.may_answer() && inv.live(), "locked, not withdrawn");
+        inv.last_failure = 0;
+        assert!(inv.may_answer());
+        inv.inflight = 1;
+        assert!(!inv.may_answer());
+        assert_eq!(Invite::lockout(FREE_FAILURES), FIRST_LOCKOUT);
+        assert_eq!(Invite::lockout(FREE_FAILURES + 1), FIRST_LOCKOUT * 2);
+        assert_eq!(Invite::lockout(1000), MAX_LOCKOUT);
     }
 }

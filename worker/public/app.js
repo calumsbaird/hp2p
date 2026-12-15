@@ -23,6 +23,7 @@ const INVITE_STORE = "hp2p.invites";
 // another host) it falls back to plain localStorage, as before, and says so.
 const SEALED = { [STORE]: "hp2p.vault.pairings", [INVITE_STORE]: "hp2p.vault.invites" };
 let vaultKey = null;
+let unreadable = false;
 const b64 = (u8) => btoa(String.fromCharCode(...u8));
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 function idb(mode, fn) {
@@ -61,7 +62,12 @@ async function sealedRead(store) {
         const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(iv) }, vaultKey, unb64(ct));
         return JSON.parse(new TextDecoder().decode(pt));
       } catch {
-        log("saved data couldn't be decrypted here (the browser's key store was cleared?)");
+        // Keep the blob aside rather than let the next save write over it: it may yet be
+        // readable with the key it was sealed under (a restored profile, say).
+        const aside = `${SEALED[store]}.unreadable`;
+        if (!localStorage.getItem(aside)) localStorage.setItem(aside, blob);
+        unreadable = true;
+        log(`saved data couldn't be decrypted here (the browser's key store was cleared?); kept it aside as ${aside}`);
         return [];
       }
     }
@@ -1236,6 +1242,7 @@ if (vaultKey && localStorage.getItem(STORE)) storePairings(PAIRS); // seal a pla
 $("vaultNote").textContent = vaultKey
   ? "Pairings and invites are kept encrypted, under a key this browser keeps and won't hand out."
   : "This browser can't keep a private key store here, so pairings and invites are kept unencrypted in its local storage.";
+if (unreadable) $("vaultNote").textContent += " Pairings saved before couldn't be decrypted (this browser's key store was cleared), so pair those devices again.";
 renderSaved();
 for (const j of INVITES) {
   try {

@@ -7,8 +7,8 @@
 // (an ops dashboard) binds the Telemetry Durable Object by script name and calls its methods.
 //
 // Routes:
-//   POST /pair/allocate              -> {nameplate}: reserve a pairing mailbox
-//   GET  /pair/<nameplate>           WebSocket: pairing mailbox (SPAKE2 runs end to end)
+//   GET  /pair/<nameplate>           WebSocket: a pairing mailbox a knock handed out (SPAKE2
+//                                    runs end to end)
 //   POST /pair/<n>/join, POST /pair/<n>/send, GET /pair/<n>/recv: the same over HTTPS polling
 //   POST /invite/allocate {ttl_s}    -> {id, token, expires_at}: an invite (mailbox.ts)
 //   GET  /invite/<id>/host, /wait    the inviting device's lobby (WebSocket, or polling)
@@ -27,7 +27,7 @@
 
 export { Room } from "./room";
 export { Mailbox } from "./mailbox";
-import { allocateMailbox, allocateInvite } from "./mailbox";
+import { allocateInvite } from "./mailbox";
 export { Telemetry } from "./telemetry";
 export type { TelemetryReader } from "./telemetry";
 import { telemetry } from "./telemetry";
@@ -91,15 +91,6 @@ async function route(request: Request, env: Env): Promise<Response> {
     const no = await limited(env, "ice", request);
     if (no) return no;
     return Response.json({ ip: request.headers.get("cf-connecting-ip") ?? null }, { headers: { "cache-control": "no-store" } });
-  }
-
-  if (path === "/pair/allocate" && request.method === "POST") {
-    const no = await limited(env, "pair", request);
-    if (no) return no;
-    // Short numbers first, longer ones if the short range is busy.
-    const n = await allocateMailbox(env);
-    if (n) return Response.json({ nameplate: n });
-    return new Response("no free pairing slot, try again", { status: 503 });
   }
 
   if (path === "/invite/allocate" && request.method === "POST") {
