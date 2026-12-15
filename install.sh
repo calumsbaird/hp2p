@@ -2,9 +2,9 @@
 # Installs the latest hp2p build for Linux (x86_64 or aarch64, any distribution: the binary is
 # static, so there's nothing else to install).
 #
-#   curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh
-#   curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair
-#   curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair 42-maple-otter
+#   curl -fsSL https://dl.hp2p.csbaird.com/hp2p/install.sh | sh
+#   curl -fsSL https://dl.hp2p.csbaird.com/hp2p/install.sh | sh -s -- pair
+#   curl -fsSL https://dl.hp2p.csbaird.com/hp2p/install.sh | sh -s -- pair 42-maple-otter
 #
 # With `pair`, it also starts the daemon and shows a code (QR code, link and commands) for
 # another device; with `pair CODE`, it joins the device that is showing that code.
@@ -16,7 +16,7 @@
 set -eu
 
 repo="calumsbaird/hp2p"
-dist="${HP2P_DIST:-https://hp2p-dist.csbaird.workers.dev/hp2p}"
+dist="${HP2P_DIST:-https://dl.hp2p.csbaird.com/hp2p}"
 dir="${HP2P_INSTALL_DIR:-$HOME/.local/bin}"
 worker="${HP2P_WORKER:-https://hp2p.csbaird.com}"
 

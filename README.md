@@ -24,9 +24,9 @@ Like [Happy Eyeballs](https://www.rfc-editor.org/rfc/rfc8305), HP2P races every 
 Install it on Linux (static x86_64 and aarch64 builds of each change to main; the download's SHA-256 is checked):
 
 ```sh
-curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh
-curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair            # also start it and show a code
-curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair CODE       # also start it and join
+curl -fsSL https://dl.hp2p.csbaird.com/hp2p/install.sh | sh
+curl -fsSL https://dl.hp2p.csbaird.com/hp2p/install.sh | sh -s -- pair            # also start it and show a code
+curl -fsSL https://dl.hp2p.csbaird.com/hp2p/install.sh | sh -s -- pair CODE       # also start it and join
 ```
 
 It installs to `~/.local/bin` (set `HP2P_INSTALL_DIR` to change that). `HP2P_VERSION=<commit>` installs the build of one commit, by its first 12 characters, and `hp2p --version` shows which commit you have. Or build it from source with `cargo install --git https://github.com/calumsbaird/hp2p hp2p --bin hp2p`.

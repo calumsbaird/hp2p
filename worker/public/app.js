@@ -769,7 +769,7 @@ addEventListener("online", nudgeResume);
 document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && nudgeResume());
 
 // One-line installer for Linux: installs the app, starts it on this Worker and pairs.
-const INSTALL_URL = params.get("install") ?? "https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh";
+const INSTALL_URL = params.get("install") ?? "https://dl.hp2p.csbaird.com/hp2p/install.sh";
 const linuxLine = (code) =>
   `curl -fsSL ${INSTALL_URL} | ${WORKER === "https://hp2p.csbaird.com" ? "" : `HP2P_WORKER=${WORKER} `}sh -s -- pair${code ? ` ${code}` : ""}`;
 $("linuxHost").textContent = linuxLine();

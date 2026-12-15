@@ -99,6 +99,18 @@ pub async fn http_post_bytes(url: &str, body: Vec<u8>) -> Result<Vec<u8>> {
     Ok(r.bytes().await?.to_vec())
 }
 
+/// The local UDP addresses WebRTC gathers host candidates from: every IPv4 interface, and
+/// every IPv6 one too where the system has IPv6 (webrtc-rs skips loopback and link-local),
+/// so two devices with global IPv6 addresses can connect directly with no NAT in the way,
+/// and an IPv6-only network (NAT64) still gets host candidates.
+fn udp_addrs() -> Vec<String> {
+    let mut a = vec!["0.0.0.0:0".to_string()];
+    if std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).is_ok() {
+        a.push("[::]:0".to_string());
+    }
+    a
+}
+
 pub struct Mailbox(
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 );
@@ -230,7 +242,7 @@ impl RtcPeer {
             .with_configuration(config)
             .with_handler(Arc::new(Handler { gathered: gtx, channels: ctx }))
             .with_runtime(default_runtime().ok_or_else(|| anyhow!("no webrtc runtime"))?)
-            .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+            .with_udp_addrs(udp_addrs())
             .build()
             .await
             .map_err(|e| anyhow!("webrtc: {e}"))?;

@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  DIST: https://hp2p-dist.csbaird.workers.dev/hp2p
+  DIST: https://dl.hp2p.csbaird.com/hp2p
   # Baked into the binary: the Worker it uses when none is set, and the installer it names
   # when it shows another Linux machine how to pair.
   WORKER: https://hp2p.csbaird.com
