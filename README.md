@@ -186,6 +186,13 @@ What it doesn't change:
 
 `hp2p status`, `hp2p-node` and the connection report show which exchange a session used (`key exchange X25519MLKEM768`), and telemetry counts them when it's on.
 
+## Company networks and proxies
+
+- **HTTP proxies.** The CLI sends everything for the Worker through `--proxy URL`, or else `HTTPS_PROXY` (then `ALL_PROXY`), unless `NO_PROXY` names the Worker's host. `http://user:pass@proxy:3128` sends Basic credentials. NTLM, Kerberos and PAC files aren't supported: point hp2p at a local helper such as `px` or `cntlm`. A browser uses its own proxy settings, PAC and sign-in included.
+- **Proxies that inspect TLS** sign with the company's own root certificate. The CLI trusts the system certificate store (and `SSL_CERT_FILE`), so it keeps the relay WebSocket; a browser trusts whatever the machine trusts. The proxy sees only the session's QUIC ciphertext either way: sessions are end to end encrypted inside it, and pairing is SPAKE2, so a proxy that tampers makes pairing fail.
+- **Proxies that break WebSockets** get HTTPS polling, for pairing and for the session.
+- **UDP blocked.** Sessions stay on the Worker relay. Browsers are also offered TURN over TCP and TLS on 443.
+
 ## Telemetry and error reports (optional)
 
 The Worker keeps no telemetry and serves no admin pages out of the box. Clients still send their connection and error reports, and a Worker without telemetry accepts and drops them.
