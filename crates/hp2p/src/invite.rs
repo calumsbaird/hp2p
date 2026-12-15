@@ -98,6 +98,9 @@ pub struct Invite {
     /// [`crate::PairRecord::grants`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grants: Option<Vec<String>>,
+    /// The device group that devices paired through it join here, if not the default one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 impl std::fmt::Debug for Invite {
@@ -229,6 +232,7 @@ pub async fn create(opts: &Options, spec: &InviteSpec) -> Result<Invite> {
         inflight: 0,
         name: None,
         grants: None,
+        group: None,
     })
 }
 
@@ -561,6 +565,7 @@ mod tests {
             inflight: 0,
             name: None,
             grants: None,
+            group: None,
         };
         let d = format!("{inv:?}");
         assert!(!d.contains("maple") && !d.contains("SECRET"), "{d}");
@@ -583,6 +588,7 @@ mod tests {
             inflight: 0,
             name: None,
             grants: None,
+            group: None,
         };
         // A knocker that never showed up isn't a guess.
         assert!(!inv.record(&Err(anyhow!("timed out"))));

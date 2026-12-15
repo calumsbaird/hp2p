@@ -44,6 +44,7 @@ hp2p group                    # this device's group: pair a device once and all 
 hp2p group add-key            # add a YubiKey as a root of the group (it can sign devices in)
 hp2p group retire file        # retire the key file, so only your security keys can sign
 hp2p group revoke phone       # cut a device off from every device in the group
+hp2p pair --group work        # optional: a separate group (default if no flag)
 hp2p allow laptop 'rb/*'      # which protocols a paired device may use here (all by default)
 hp2p status                   # paired devices, the route each one uses, and why
 hp2p unpair laptop            # forget a paired device
@@ -100,9 +101,10 @@ Pair a new device once, with any device you have, and every device in your group
 - **Long offline spells.** A cert doesn't expire, so a device can come back after months and connect at once. It picks up the newest root list and revocations from the first member it reaches, or from the copy on the Worker. Everything in that copy is signed by the group's roots, so the Worker can't forge it, only hold it back; a device that stays offline learns of a revocation once it's back, while the others refuse the revoked device at once.
 - **Finding each other.** Members keep a lobby on the Worker under a token from the group secret, the same lobby as security keys, and connect by knocking on it: SPAKE2 on the group secret, then the cert check. The token keeps strangers off the list; the cert check decides. A revoked device still has the group secret, so it can see the group's (sealed) device list and knock, but every member refuses it.
 - **What's on disk:** `group.json` (the group secret, this device's group key and the signed state), `member.key`, and `roots/*.key` for key files, all 0600. In a browser the group is kept in the encrypted vault with the pairings.
+- **More than one group (optional).** Everything above is the *default* group, and needs no names. `--group NAME` on `hp2p pair`, `hp2p invite` and any `hp2p group` command works with a group of its own instead: say, `work` apart from your own devices. Pair with the same `--group NAME` on both devices. Each named group has its own group key, roots and lobby (`groups/NAME/` in the state directory), and a revocation in one never touches another. `hp2p group list` names them; `hp2p group leave --group NAME` removes one. Browsers keep to the default group.
 - **Limits.** A root list that forks (two roots changing it at the same time, from devices that hadn't heard of each other's change) keeps the first one each device saw. A key file that has been copied can still sign until it's retired. Grants per device are left to the apps built on hp2p.
 
-`test/group-e2e.mjs` runs it end to end: two daemons and Chromium with a virtual security key, through making the group, adding the key, retiring the key file, signing the browser in, connecting with no code and revoking.
+`test/group-e2e.mjs` runs it end to end: two daemons and Chromium with a virtual security key, through making the group, adding the key, retiring the key file, signing the browser in, connecting with no code and revoking. `test/group-names-e2e.mjs` runs a named group beside the default one, with three daemons.
 
 ## Build on the core
 
