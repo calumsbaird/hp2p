@@ -223,6 +223,8 @@ async fn recv_msg<S: MailboxSocket>(s: &mut S, want_phase: &str) -> Result<Strin
         match serde_json::from_str::<Wire>(&t) {
             Ok(Wire::Msg { phase, body }) if phase == want_phase => return Ok(body),
             Ok(Wire::Error { message }) => bail!("mailbox: {message}"),
+            // The other side found our words wrong (it reports that before it sends `addr`).
+            Ok(Wire::Outcome { result, .. }) if result == "bad_code" => return Err(anyhow::Error::new(BadCode)),
             _ => continue,
         }
     }
@@ -266,7 +268,14 @@ pub async fn run<S: MailboxSocket>(
     let sealed = k(mine_label)?
         .encrypt(&nonce, Payload { msg: &[&me.as_bytes()[..], &[me_is_browser as u8]].concat(), aad: b"endpoint-id" })
         .map_err(|_| anyhow!("encrypt"))?;
-    send_msg(sock, "addr", data_encoding::HEXLOWER.encode(&sealed)).await?;
+    // The joining side confirms the key first: the host checks the joiner's `addr` before it
+    // sends its own. Otherwise a guesser could take the host's `addr`, test its guess
+    // offline (does it decrypt?), and leave before its own reached the host, which would
+    // then never count the guess.
+    let sealed = data_encoding::HEXLOWER.encode(&sealed);
+    if !host {
+        send_msg(sock, "addr", sealed.clone()).await?;
+    }
     let body = data_encoding::HEXLOWER.decode(recv_msg(sock, "addr").await?.as_bytes())?;
     let opened = match k(theirs_label)?.decrypt(&nonce, Payload { msg: &body, aad: b"endpoint-id" }) {
         Ok(o) => o,
@@ -277,6 +286,9 @@ pub async fn run<S: MailboxSocket>(
             return Err(anyhow::Error::new(BadCode));
         }
     };
+    if host {
+        send_msg(sock, "addr", sealed).await?;
+    }
     if opened.len() != 33 {
         bail!("pairing failed: bad message");
     }
@@ -321,5 +333,48 @@ mod tests {
         assert!(Code::parse("42-maple").is_err());
         assert!(Code::parse("42-maple-otter-x").is_err());
         assert!(Code::parse("1-acid-acid-acid-acid-acid-acid-acid-acid-acid").is_err());
+    }
+
+    /// Two ends of a mailbox, joined directly.
+    struct Pipe(tokio::sync::mpsc::UnboundedSender<String>, tokio::sync::mpsc::UnboundedReceiver<String>);
+    impl MailboxSocket for Pipe {
+        async fn send(&mut self, text: String) -> Result<()> {
+            self.0.send(text).map_err(|_| anyhow!("closed"))
+        }
+        async fn recv(&mut self) -> Result<String> {
+            self.1.recv().await.ok_or_else(|| anyhow!("closed"))
+        }
+    }
+    fn pipe() -> (Pipe, Pipe) {
+        let (a, b) = (tokio::sync::mpsc::unbounded_channel(), tokio::sync::mpsc::unbounded_channel());
+        (Pipe(a.0, b.1), Pipe(b.0, a.1))
+    }
+    fn endpoint() -> EndpointId {
+        iroh::SecretKey::generate().public()
+    }
+
+    #[tokio::test]
+    async fn wrong_words_fail_as_bad_code_on_both_sides() {
+        let (mut h, mut j) = pipe();
+        let host = tokio::spawn(async move { run(&mut h, "pw:right", true, endpoint(), false).await });
+        let e = run(&mut j, "pw:wrong", false, endpoint(), false).await.unwrap_err();
+        assert!(is_bad_code(&e), "{e:#}");
+        assert!(is_bad_code(&host.await.unwrap().unwrap_err()));
+    }
+
+    #[tokio::test]
+    async fn the_host_never_confirms_first() {
+        // A guesser runs SPAKE2, then waits for the host's `addr` to test its guess offline.
+        let (mut h, mut j) = pipe();
+        let host = tokio::spawn(async move { run(&mut h, "pw:right", true, endpoint(), false).await });
+        let pw = Password::new(b"pw:guess");
+        let (_state, out) = Spake2::<Ed25519Group>::start_symmetric(&pw, &Identity::new(b"hp2p/pair/v1"));
+        send_msg(&mut j, "pake", data_encoding::HEXLOWER.encode(&out)).await.unwrap();
+        recv_msg(&mut j, "pake").await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_millis(500), recv_msg(&mut j, "addr")).await;
+        assert!(got.is_err(), "the host sent its addr before the joiner confirmed");
+        // The guesser leaves having learnt nothing; the host just sees it go.
+        drop(j);
+        assert!(!is_bad_code(&host.await.unwrap().unwrap_err()));
     }
 }
