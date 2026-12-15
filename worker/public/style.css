@@ -283,3 +283,8 @@ button.big { padding: .75rem 1.4rem; font-size: 1rem; }
   .brand { margin-right: auto; }
   #pairCard:has(#pairStart:not([hidden])) { padding-top: 1.8rem; }
 }
+
+/* The Connection page: wider, for its tables and the sequence diagram. */
+body.view-connection main, body.view-connection header .bar-in { max-width: 1080px; }
+.button-link { display: inline-flex; align-items: center; padding: .3rem .65rem; border-radius: 10px; border: 1px solid var(--line); color: var(--text); }
+.button-link:hover { border-color: var(--accent); text-decoration: none; }

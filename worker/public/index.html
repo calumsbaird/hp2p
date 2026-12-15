@@ -8,6 +8,7 @@
 <meta name="theme-color" content="#0e1014" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="conn-view.css">
 </head>
 <body>
 <!-- Always visible: the tabs, the state badge and the source. -->
@@ -15,7 +16,8 @@
   <div class="bar-in">
     <a class="brand" href="./">HP2P</a>
     <nav class="tabs" aria-label="Site">
-      <a href="./" aria-current="page">Overview</a>
+      <a href="./" data-view="home" aria-current="page">Overview</a>
+      <a href="?view=connection" data-view="connection" id="navConn">Connection</a>
       <a href="docs.html">Docs</a>
       <a href="docs.html#security">Security</a>
       <a href="docs.html#clients">Install</a>
@@ -102,55 +104,9 @@
       <button class="ghost small" id="retryBtn" hidden title="Ask both devices to try WebRTC again now">Try direct again</button>
       <button class="ghost small" id="copyReport" title="Copies a JSON debug report: routes, timings, ping, transfers and events. It never includes keys or the pairing code.">Copy debug report</button>
       <button class="ghost small" id="closeBtn" hidden>Disconnect</button>
+      <a class="button-link small" href="?view=connection" id="detailsLink">Connection details</a>
     </div>
 
-    <details class="more" id="moreDetails">
-      <summary>Details</summary>
-      <div class="states" id="statesWrap" hidden>
-        <span class="label">Steps so far</span>
-        <ol class="history" id="history"></ol>
-      </div>
-      <div class="pathbox" id="pathBox" hidden>
-        <span class="label">Winning pair</span>
-        <table class="small mono kv"><tbody id="pathTable"></tbody></table>
-      </div>
-      <p class="muted small mono" id="ice" hidden></p>
-      <div class="addrbox" id="addrBox" hidden>
-        <span class="label">Public addresses</span>
-        <p class="small muted">An installed app asks Cloudflare's STUN server, and the Worker, for its public address, and offers it to the other app so both can punch through their routers. A browser finds its own through WebRTC (the pairs below).</p>
-        <p class="small mono" id="peerAddrs"></p>
-      </div>
-      <div class="pairs" id="pairsWrap" hidden>
-        <p class="small"><span class="label">Direct</span> <span id="directVerdict"></span></p>
-        <ul class="small muted" id="directNotes"></ul>
-        <details>
-          <summary class="small muted">Candidate pairs, checks each way</summary>
-          <div class="scroll"><table class="small mono" id="pairs">
-            <thead><tr><th>This device</th><th>Other device</th><th>State</th><th title="Our checks sent, and answers we got back">Ours → answered</th><th title="Their checks that reached us, and our answers">Theirs → we answered</th></tr></thead>
-            <tbody></tbody>
-          </table></div>
-        </details>
-      </div>
-      <p class="muted small" id="kx"></p>
-
-      <div class="timeline" id="timeline" aria-hidden="true"><div class="track"></div></div>
-      <ol class="ladder" id="ladder"></ol>
-      <p class="muted small">Each option lights up as it's tried. Tap one to see what it is. The relay comes first, so you're connected in milliseconds; direct paths are tried in the background, again after a failure, and again when the page comes back or the network changes.</p>
-
-      <div class="turncheck">
-        <div class="row between">
-          <span class="label">TURN check</span>
-          <button class="ghost small" id="turnCheckBtn" disabled title="Asks Cloudflare's TURN service for a relay address over each transport, from this network">Test each transport</button>
-        </div>
-        <p class="muted small" id="turnCheckNote">Tests which TURN transports this network allows: UDP, TCP and TLS on each port. Needs a connection first, because the TURN credentials come through the session.</p>
-        <ul class="turnlist mono small" id="turnResults"></ul>
-      </div>
-
-      <details class="events">
-        <summary>Event log <span class="muted" id="eventCount"></span></summary>
-        <pre id="log"></pre>
-      </details>
-    </details>
   </section>
 
   <!-- Try it -->
@@ -181,6 +137,14 @@
       </div>
     </div>
   </section>
+  <!-- The Connection page: Summary, Sequence, Traffic and the event log (conn-view.js). -->
+  <section id="connView" hidden aria-label="Connection details"></section>
+  <div id="logWrap" hidden>
+    <div class="cv-card">
+      <h3>Event log <span class="muted" id="eventCount"></span></h3>
+      <pre id="log"></pre>
+    </div>
+  </div>
 </main>
 
 <footer class="muted small">

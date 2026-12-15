@@ -2,6 +2,8 @@
 // WebAssembly (pkg/hp2p.js); this file only draws the page, keeps saved pairings and
 // builds the debug report.
 import init, { host, join, reconnect, qr_svg, version, report_error, set_error_reports } from "./pkg/hp2p.js";
+import { createConnView } from "./conn-view.js";
+import { checkNat, checkTurn } from "./netcheck.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => {
@@ -26,53 +28,6 @@ const reportPageError = (code, msg) => {
 addEventListener("error", (e) => reportPageError("page.error", `${e.message} at ${(e.filename ?? "").split("/").pop()}:${e.lineno}`));
 addEventListener("unhandledrejection", (e) => reportPageError("page.rejection", e.reason?.message ?? e.reason));
 
-// ---------- the connection ladder: what each route is, in the order it's climbed ----------
-
-const LADDER = [
-  { stage: "Connect now, through the relay" },
-  {
-    id: "relay-websocket",
-    name: "Relay over WebSocket",
-    what: "Both devices connect out to the Worker, which forwards encrypted packets it can't read. Comes up first and works on almost any network.",
-  },
-  {
-    id: "relay-polling",
-    name: "Relay over HTTPS polling",
-    what: "The same relay over ordinary HTTPS requests. Used only when a proxy or firewall breaks WebSockets.",
-  },
-  { stage: "Then climb to a direct path" },
-  {
-    id: "stun",
-    name: "Find our public address (STUN)",
-    what: "Asks a STUN server which address the internet sees, so the two devices can try to reach each other through their routers.",
-  },
-  {
-    id: "webrtc-direct",
-    name: "Direct WebRTC",
-    what: "Data goes straight between the devices over a WebRTC data channel. Fastest, and nothing to relay.",
-  },
-  {
-    id: "webrtc-turn",
-    name: "WebRTC through TURN",
-    what: "When routers block a direct path, a TURN server relays the WebRTC traffic. Slower than direct, still end to end encrypted.",
-  },
-  {
-    id: "iroh-direct-udp",
-    name: "Direct UDP (apps only)",
-    what: "Two installed apps can punch straight through with raw UDP. Browsers can't send raw UDP, so a page skips this.",
-  },
-];
-const KNOWN = new Set(LADDER.filter((r) => r.id).map((r) => r.id));
-const STATE_LABEL = {
-  idle: "not tried yet",
-  pending: "trying",
-  ok: "works",
-  selected: "in use",
-  blocked: "blocked",
-  failed: "failed",
-  skipped: "skipped",
-  unknown: "can't tell",
-};
 const ROUTE_LABEL = {
   "relay-websocket": "Relay",
   "relay-polling": "Relay (polling)",
@@ -88,8 +43,18 @@ let lastReport = null;
 const events = [];
 const pings = [];
 const transfers = [];
-const prevState = {};
 let options = { webrtc: true };
+// Steps this page took itself (pairing, the network checks), for the sequence diagram,
+// beside the library's own (session.timeline()).
+const pageSteps = [];
+const pageStep = (from, to, label, kind) => {
+  pageSteps.push({ at: Date.now(), from, to, label, kind });
+  if (pageSteps.length > 100) pageSteps.splice(20, 1);
+};
+let netThis = null; // this browser's network, from checkNat()
+let turnCheck = null; // {at, rows, running}
+let peerAddrs = null;
+let lastPath = null;
 
 const ms = (x) => (x == null ? "–" : x < 1000 ? `${Math.round(x)} ms` : `${(x / 1000).toFixed(2)} s`);
 const bytes = (n) =>
@@ -150,35 +115,6 @@ const STATE_TEXT = {
 };
 const STATE_SHORT = { relay: "relay", upgrading: "trying direct", direct: "direct", turn: "TURN", "relay-only": "relay only", closed: "closed" };
 
-// ---------- the ladder view ----------
-
-const rungEls = {};
-function rungEl(def) {
-  const li = el("li", "rung");
-  li.dataset.s = "idle";
-  li.append(el("span", "ico"));
-  const head = el("div");
-  head.append(el("span", "name", def.name));
-  const meta = el("div", "meta");
-  const metaText = el("span", "t");
-  const state = el("span", "state", STATE_LABEL.idle);
-  meta.append(metaText, state);
-  const what = el("div", "what", def.what ?? "");
-  const why = el("div", "why");
-  why.hidden = true;
-  li.append(head, meta, what, why);
-  li.onclick = () => li.classList.toggle("open");
-  rungEls[def.id] = { li, metaText, state, why };
-  return li;
-}
-
-function drawLadder() {
-  const ol = $("ladder");
-  ol.textContent = "";
-  for (const k of Object.keys(prevState)) delete prevState[k];
-  for (const r of LADDER) ol.append(r.stage ? el("li", "stage", r.stage) : rungEl(r));
-}
-
 // Which ladder rows are in use right now. iroh sees WebRTC as one route; the report's
 // webrtc-direct and webrtc-turn rows say which kind carried it.
 function inUse(report, route) {
@@ -197,52 +133,6 @@ function routeName(report, route) {
   return use.length === 1 && use[0] === "webrtc-turn" ? "WebRTC via TURN" : use.length === 1 ? "Direct WebRTC" : "WebRTC";
 }
 
-function updateLadder(report, route, rtt) {
-  const using = new Set(route && route !== "none" ? inUse(report, route) : []);
-  const byId = Object.fromEntries(report.routes.map((x) => [x.route, x]));
-  // Routes the library reports that this page doesn't know yet get a generic row.
-  for (const x of report.routes) {
-    if (!KNOWN.has(x.route) && x.route !== "webrtc" && !rungEls[x.route]) {
-      $("ladder").append(rungEl({ id: x.route, name: x.route, what: "" }));
-    }
-  }
-  for (const [id, r] of Object.entries(rungEls)) {
-    const x = byId[id];
-    let s = x ? x.state : "idle";
-    if (using.has(id)) s = "selected";
-    if (prevState[id] !== s) {
-      r.li.classList.remove("flash");
-      void r.li.offsetWidth;
-      if (prevState[id]) r.li.classList.add("flash");
-      prevState[id] = s;
-    }
-    r.li.dataset.s = s;
-    r.state.textContent = STATE_LABEL[s] ?? s;
-    const bits = [];
-    if (x?.at_ms != null) bits.push(`at ${ms(x.at_ms)}`);
-    const pathRtt = s === "selected" && rtt != null ? rtt : x?.rtt_ms;
-    if (pathRtt != null) bits.push(`rtt ${pathRtt.toFixed(1)} ms`);
-    r.metaText.textContent = bits.join(" · ");
-    const why = x?.reason ?? "";
-    r.why.textContent = why ? (s === "ok" || s === "selected" ? why : `Why: ${why}`) : "";
-    r.why.hidden = !why;
-  }
-}
-
-function updateTimeline(report) {
-  const tl = $("timeline");
-  tl.querySelectorAll(".mark").forEach((m) => m.remove());
-  const marks = [{ at: 0, cls: "start", text: "start" }];
-  if (report.first_byte_ms != null) marks.push({ at: report.first_byte_ms, cls: "relay", text: `relay ${ms(report.first_byte_ms)}` });
-  if (report.upgrade_ms != null) marks.push({ at: report.upgrade_ms, cls: "direct", text: `direct ${ms(report.upgrade_ms)}` });
-  const end = Math.max(...marks.map((m) => m.at), 1) * 1.08;
-  for (const m of marks) {
-    const d = el("div", `mark ${m.cls}`, m.text);
-    d.style.left = `${Math.min(96, Math.max(4, (m.at / end) * 100))}%`;
-    tl.append(d);
-  }
-}
-
 function updateStats(report, route, rtt) {
   $("sRoute").textContent = routeName(report, route);
   $("sRouteRtt").textContent = rtt != null ? `path rtt ${rtt.toFixed(1)} ms` : " ";
@@ -250,63 +140,16 @@ function updateStats(report, route, rtt) {
   $("sUpgrade").textContent = report.upgrade_ms != null ? ms(report.upgrade_ms) : options.webrtc ? "–" : "off";
   $("sUpgradeHint").textContent =
     report.upgrade_ms != null ? `to ${routeName(report, report.selected)}` : options.webrtc ? "to a direct path" : "staying on the relay";
-  const kx = report.key_exchange;
-  $("kx").textContent = kx
-    ? `Encrypted end to end with TLS 1.3, key exchange ${kx}${/MLKEM/i.test(kx) ? " (post-quantum hybrid)" : ""}.`
-    : "";
 }
 
 // The state badge, the steps so far, and what ICE found.
-function updateState(report, route) {
+function updateState(report) {
   const state = (session.state?.() ?? report.state) || "relay";
   let text = STATE_TEXT[state] ?? state;
-  if (state === "direct") text = `Direct · ${routeName(report, route)}`;
+  if (state === "direct") text = `Direct · ${routeName(report, session.route())}`;
   if (state === "relay-only" && report.webrtc_attempts) text += ` · ${report.webrtc_attempts} tr${report.webrtc_attempts > 1 ? "ies" : "y"}`;
   setStatus(state, text);
-  const h = report.history ?? [];
-  $("statesWrap").hidden = h.length === 0;
-  const ol = $("history");
-  if (ol.dataset.n !== String(h.length)) {
-    ol.dataset.n = String(h.length);
-    ol.textContent = "";
-    for (const x of h.slice(-8)) {
-      const li = el("li", null, `${STATE_SHORT[x.state] ?? x.state} ${ms(x.at_ms)}`);
-      li.dataset.s = x.state;
-      if (x.why) li.title = x.why;
-      ol.append(li);
-    }
-  }
   $("retryBtn").hidden = !options.webrtc || !(state === "relay-only" || state === "relay");
-  const ice = report.ice;
-  $("ice").hidden = !ice;
-  if (ice) {
-    const list = (v) => (v.length ? v.join(" ") : "none");
-    $("ice").textContent = `ICE · TURN ${ice.turn} · this device: ${list(ice.local)} · other device: ${list(ice.remote)}`;
-  }
-  // Which way direct checks get through, from this browser's candidate pairs.
-  const pairs = report.pairs ?? [];
-  $("pairsWrap").hidden = !report.direct_verdict;
-  if (report.direct_verdict) {
-    const probes = report.direct_probes ? ` (${report.direct_probes} direct retr${report.direct_probes > 1 ? "ies" : "y"} so far)` : "";
-    $("directVerdict").textContent = report.direct_verdict + probes;
-    const notes = $("directNotes");
-    notes.textContent = "";
-    for (const n of report.direct_notes ?? []) notes.append(el("li", null, n));
-    const body = $("pairs").tBodies[0];
-    body.textContent = "";
-    for (const p of pairs) {
-      const tr = el("tr");
-      if (p.state === "succeeded") tr.className = p.local.startsWith("relay") || p.remote.startsWith("relay") ? "turn" : "ok";
-      tr.append(
-        el("td", null, p.local),
-        el("td", null, p.remote),
-        el("td", null, `${p.state}${p.nominated ? " ✓" : ""}`),
-        el("td", null, `${p.sent} → ${p.answered}`),
-        el("td", null, `${p.received} → ${p.replied}`),
-      );
-      body.append(tr);
-    }
-  }
 }
 
 function refresh() {
@@ -320,12 +163,11 @@ function refresh() {
   lastReport = report;
   const route = session.route();
   const rtt = session.route_rtt_ms();
-  updateLadder(report, route, rtt);
-  updateTimeline(report);
   updateStats(report, route, rtt);
-  updateState(report, route);
+  updateState(report);
   updatePath(report);
   updatePeerAddrs();
+  drawView();
   if (session.state?.() === "closed") {
     resume("the session closed");
     return;
@@ -351,10 +193,7 @@ function endText(c) {
   const via = c.type === "relay" && c.relay_protocol ? ` via ${c.relay_protocol}` : "";
   return `${CAND_NAME[c.type] ?? c.type ?? "?"} ${c.protocol ?? ""} ${c.address ?? "?"}:${c.port ?? "?"}${via}`.replace(/\s+/g, " ");
 }
-let lastPath = null;
-// The other device's direct addresses (an installed app's public address, from STUN or the
-// Worker, and its local ones), read every few seconds while connected.
-let peerAddrs = null;
+
 async function updatePeerAddrs() {
   const s = session;
   if (!s?.peer_addrs || Date.now() - (updatePeerAddrs.at ?? 0) < 3000 || updatePeerAddrs.busy) return;
@@ -366,121 +205,173 @@ async function updatePeerAddrs() {
     peerAddrs = null;
   }
   updatePeerAddrs.busy = false;
-  if (s !== session) return;
-  $("addrBox").hidden = false;
-  $("peerAddrs").textContent = peerAddrs?.length
-    ? `Other device offers: ${peerAddrs.join(", ")}`
-    : "Other device offers no direct addresses (it's a browser, or its app has direct UDP off).";
 }
 
 function updatePath(report) {
   const sel = report.selected;
-  const webrtc = sel === "webrtc-direct" || sel === "webrtc-turn";
   let p = null;
-  if (webrtc) {
+  if (sel === "webrtc" || sel === "webrtc-direct" || sel === "webrtc-turn") {
     try {
       p = JSON.parse(session.path_detail?.() ?? "null");
     } catch {}
   }
   lastPath = p;
-  const box = $("pathBox");
   if (!p || !p.local) {
-    $("pathLine").hidden = box.hidden = true;
+    $("pathLine").hidden = true;
     return;
   }
   const turn = report.turn_transport;
   $("pathLine").textContent = `This device ${endText(p.local)}  ⇄  other device ${endText(p.remote)}${turn && p.local.type !== "relay" ? ` · TURN on the other side` : ""}`;
   $("pathLine").hidden = false;
-  box.hidden = false;
-  const rows = [
-    ["This device", endText(p.local)],
-    ["Other device", endText(p.remote)],
-    ["TURN transport", turn ?? "none, direct"],
-    ["TURN server", p.local.url ?? p.remote.url ?? "–"],
-    ["Network", p.local.network ?? "–"],
-    ["Pair rtt", p.rtt_ms != null ? `${p.rtt_ms.toFixed(1)} ms` : "–"],
-  ];
-  const key = JSON.stringify(rows);
-  if (key === updatePath.key) return;
-  updatePath.key = key;
-  const tb = $("pathTable");
-  tb.textContent = "";
-  for (const [k, v] of rows) {
-    const tr = el("tr");
-    tr.append(el("th", null, k), el("td", null, v));
-    tb.append(tr);
+}
+
+// ---------- the Connection page: Summary, Sequence, Traffic, Log ----------
+
+const json = (f, fallback) => {
+  try {
+    return f ? JSON.parse(f()) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+const VIEW_TABS = ["summary", "sequence", "traffic", "log"];
+let view = params.get("view") === "connection" ? "connection" : "home";
+const connView = createConnView($("connView"), {
+  logEl: (() => {
+    const w = $("logWrap");
+    w.hidden = false;
+    return w;
+  })(),
+  onRetry: () => retryDirect("button"),
+  onCheckNetwork: () => runNatCheck(true),
+  onCheckTurn: () => runTurnCheck(),
+  onCopyReport: () => copy(JSON.stringify(debugReport(), null, 2), "Debug report copied"),
+  onTab: (tab) => setView("connection", tab),
+});
+
+// What the views draw, from the session and this page's own checks.
+function snapshot() {
+  const s = session;
+  const report = s ? lastReport : null;
+  const last = transfers.filter((t) => t.finished && t.ms && t.size > 256 * 1024).at(-1);
+  const sorted = [...pings].sort((a, b) => a - b);
+  let steps = [...pageSteps];
+  if (s?.timeline) steps = steps.concat(json(() => s.timeline(), []));
+  let peerDevice = null;
+  try {
+    peerDevice = s ? JSON.parse(s.pair_record()).peer_device ?? null : null;
+  } catch {}
+  return {
+    state: s ? session.state?.() ?? report?.state : "idle",
+    route: s?.route() ?? null,
+    rtt_ms: s?.route_rtt_ms() ?? null,
+    report,
+    path: lastPath,
+    timeline: steps,
+    net: { this: (s?.network && json(() => s.network(), null)) ?? netThis, peer: s?.peer_network ? json(() => s.peer_network(), null) : null },
+    candidates: s?.candidates ? json(() => s.candidates(), null) : null,
+    pairs: s?.pairs_detail ? json(() => s.pairs_detail(), []) : [],
+    peerAddrs,
+    turn: turnCheck,
+    devices: { this: null, peer: peerDevice },
+    worker: WORKER,
+    rate: last ? { text: rate(last.size, last.ms).split(" · ")[0], hint: `${bytes(last.size)} ${last.dir === "out" ? "sent" : "received"} in ${ms(last.ms)}` } : null,
+    ping_ms: pings.length ? { last: pings.at(-1), median: sorted[sorted.length >> 1] } : null,
+  };
+}
+
+function drawView(force) {
+  if (view !== "connection") return;
+  const now = Date.now();
+  if (!force && now - (drawView.at ?? 0) < 900) return;
+  drawView.at = now;
+  connView.update(snapshot());
+}
+
+// Home or the Connection page, without reloading (the session lives in this page).
+function setView(v, tab) {
+  view = v;
+  const conn = v === "connection";
+  for (const id of ["pairCard", "connCard", "tryCard"]) $(id).hidden = conn;
+  $("connView").hidden = !conn;
+  document.body.classList.toggle("view-connection", conn);
+  for (const a of document.querySelectorAll(".tabs [data-view]")) {
+    if (a.dataset.view === v) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+  const q = new URLSearchParams(location.search);
+  if (conn) {
+    q.set("view", "connection");
+    tab = VIEW_TABS.includes(tab) ? tab : connView.tab ?? q.get("tab") ?? "summary";
+    if (tab === "summary") q.delete("tab");
+    else q.set("tab", tab);
+    connView.show(tab);
+  } else {
+    q.delete("view");
+    q.delete("tab");
+  }
+  const qs = q.toString();
+  history.replaceState(null, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+  activity();
+  drawView(true);
+}
+for (const a of document.querySelectorAll(".tabs [data-view], #detailsLink")) {
+  a.onclick = (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+    e.preventDefault();
+    setView(a.dataset.view ?? "connection");
+    scrollTo(0, 0);
+  };
+}
+
+// This browser's NAT: one peer connection, two STUN ports. Shared with the other device
+// over the session, so its page can show both sides.
+async function runNatCheck(byHand) {
+  if (runNatCheck.busy) return;
+  runNatCheck.busy = true;
+  pageStep("this", "stun", "NAT check · binding requests to two STUN ports from one local port", "stun");
+  try {
+    netThis = await checkNat();
+    const ports = netThis.ports.length ? ` · ports ${netThis.ports.join(", ")}` : "";
+    pageStep("stun", "this", netThis.public ? `you are ${netThis.public}${ports} · NAT ${netThis.nat}` : `no answer · ${netThis.nat}`, netThis.udp ? "stun" : "blocked");
+    log(`network check: NAT ${netThis.nat}${netThis.public ? `, public ${netThis.public}` : ""}${ports}`);
+    if (session?.share_network) await session.share_network(JSON.stringify(netThis)).catch(() => {});
+    if (byHand) toast(`NAT: ${netThis.nat}`);
+  } catch (e) {
+    log(`network check failed: ${e.message ?? e}`);
+  } finally {
+    runNatCheck.busy = false;
+    drawView(true);
   }
 }
 
-// TURN check: one relay-only peer connection per TURN URL, so each transport and port is
-// tested on its own. A relay candidate means this network reached the TURN server that way.
-const TURN_ORDER = (u) => {
-  const m = /^(turns?):[^:?]+:(\d+)(?:\?transport=(\w+))?/.exec(u);
-  if (!m) return [9, 0, u];
-  const t = m[1] === "turns" ? "tls" : m[3] ?? "udp";
-  return [{ udp: 0, tcp: 1, tls: 2 }[t] ?? 3, Number(m[2]), `${t.toUpperCase()} ${m[2]}`];
-};
-async function checkTurnUrl(server, url) {
-  const t = performance.now();
-  const pc = new RTCPeerConnection({
-    iceServers: [{ urls: [url], username: server.username, credential: server.credential }],
-    iceTransportPolicy: "relay",
-  });
+// Each TURN URL on its own: which transports and ports this network lets out.
+async function runTurnCheck() {
+  if (!session?.ice_servers || turnCheck?.running) return;
+  const s = session;
+  turnCheck = { at: null, rows: turnCheck?.rows ?? [], running: true };
+  drawView(true);
   try {
-    pc.createDataChannel("turn-check");
-    const got = new Promise((resolve) => {
-      pc.onicecandidate = (e) => {
-        if (e.candidate && / typ relay /.test(e.candidate.candidate)) resolve(performance.now() - t);
-        if (!e.candidate) resolve(null);
-      };
-      setTimeout(() => resolve(null), 6000);
+    const cfg = JSON.parse(await s.ice_servers());
+    const rows = [];
+    pageStep("this", "turn", "TURN check · allocate on each URL on its own", "turn");
+    turnCheck.rows = rows;
+    await checkTurn(cfg.iceServers, {
+      onRow: (r) => {
+        if (!rows.includes(r)) rows.push(r);
+        drawView(true);
+      },
     });
-    await pc.setLocalDescription(await pc.createOffer());
-    return await got;
-  } finally {
-    pc.close();
-  }
-}
-$("turnCheckBtn").onclick = async () => {
-  if (!session?.ice_servers) return;
-  const btn = $("turnCheckBtn");
-  btn.disabled = true;
-  const ul = $("turnResults");
-  ul.textContent = "";
-  try {
-    const cfg = JSON.parse(await session.ice_servers());
-    const jobs = [];
-    for (const s of cfg.iceServers) {
-      for (const u of s.urls ?? []) if (/^turns?:/.test(u)) jobs.push({ s, u, o: TURN_ORDER(u) });
-    }
-    if (!jobs.length) {
-      ul.append(el("li", null, "No TURN servers came with this session."));
-      return;
-    }
-    jobs.sort((a, b) => a.o[0] - b.o[0] || a.o[1] - b.o[1]);
-    const results = await Promise.all(
-      jobs.map(async (j) => {
-        const li = el("li");
-        li.dataset.s = "pending";
-        const r = el("span", "r", "testing");
-        li.append(el("span", null, j.o[2]), r);
-        ul.append(li);
-        const ms = await checkTurnUrl(j.s, j.u).catch(() => null);
-        li.dataset.s = ms != null ? "ok" : "failed";
-        r.textContent = ms != null ? `works · ${Math.round(ms)} ms` : "no answer";
-        return { transport: j.o[2], ok: ms != null, ms: ms != null ? Math.round(ms) : null };
-      }),
-    );
-    turnCheck = results;
-    const ok = results.filter((x) => x.ok).length;
-    log(`TURN check: ${ok} of ${results.length} transports work (${results.map((x) => `${x.transport} ${x.ok ? "ok" : "no"}`).join(", ")})`);
+    const ok = rows.filter((r) => r.ok);
+    pageStep("turn", "this", `${ok.length} of ${rows.length} TURN URLs work${ok.length ? `: ${ok.map((r) => `${r.transport} ${r.port}`).join(", ")}` : ""}`, ok.length ? "turn" : "blocked");
+    log(`TURN check: ${rows.map((r) => `${r.transport} ${r.port} ${r.ok ? "ok" : `no (${r.reason})`}`).join(", ")}`);
+    turnCheck = { at: Date.now(), rows, running: false };
   } catch (e) {
-    ul.append(el("li", null, `Couldn't run the check: ${e.message ?? e}`));
-  } finally {
-    btn.disabled = !session;
+    log(`TURN check failed: ${e.message ?? e}`);
+    turnCheck = { ...turnCheck, running: false };
   }
-};
-let turnCheck = null;
+  drawView(true);
+}
 
 // Coming back to the page, or a network change, is a good moment to try direct again.
 function retryDirect(why) {
@@ -517,11 +408,10 @@ function activity() {
 }
 for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) addEventListener(ev, activity, { passive: true });
 document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && activity());
-$("moreDetails").addEventListener("toggle", activity);
 function pingBusy() {
   return (
     Date.now() - lastActive < 60000 ||
-    $("moreDetails").open ||
+    view === "connection" ||
     transfers.some((t) => !t.finished && !t.error)
   );
 }
@@ -649,7 +539,10 @@ function renderSaved() {
     who.append(el("span", null, p.name), el("span", "muted small mono", `  ${p.rec.peer.slice(0, 8)}`));
     who.append(el("div", "muted small", pairingDetails(p)));
     const go = el("button", "small", "Reconnect");
-    go.onclick = () => start(() => reconnect("", JSON.stringify(p.rec), log, options.webrtc), p.auto ? undefined : p.name);
+    go.onclick = () => {
+      start.how = "reconnect with the saved pairing (pinned keys)";
+      start(() => reconnect("", JSON.stringify(p.rec), log, options.webrtc), p.auto ? undefined : p.name);
+    };
     const rm = el("button", "ghost small", "Forget");
     rm.onclick = () => {
       localStorage.setItem(STORE, JSON.stringify(pairings().filter((x) => x.rec.peer !== p.rec.peer)));
@@ -673,10 +566,8 @@ async function start(connect, name) {
   $("pairError").hidden = true;
   t0 = performance.now();
   setStatus("connecting", "Connecting to the relay");
-  // Before the library reports anything, show the first rung as being tried.
-  rungEls["relay-websocket"].li.dataset.s = "pending";
-  rungEls["relay-websocket"].state.textContent = STATE_LABEL.pending;
   log(`connecting through ${WORKER}${options.webrtc ? "" : " (relay only)"}`);
+  pageStep("this", "this", `start · ${start.how ?? "pairing"}`, "note");
   try {
     session = await connect();
   } catch (e) {
@@ -687,7 +578,8 @@ async function start(connect, name) {
     $("hosting").hidden = true;
     $("pairStart").hidden = false;
     setStatus("error", "Not connected");
-    drawLadder();
+    pageStep("this", "worker", `couldn't connect: ${msg}`, "blocked");
+    drawView(true);
     busy(false);
     return;
   }
@@ -707,11 +599,13 @@ function attach(s, name) {
   lastPeer = rec.peer;
   heard();
   $("closeBtn").hidden = false;
-  $("turnCheckBtn").disabled = !session.ice_servers;
   $("tryCard").dataset.live = "true";
   document.body.classList.add("live");
   session.serve(onChat, onFile);
   pingLoop(session);
+  // Find this network's NAT kind and tell the other device (it shows both sides).
+  if (netThis && session.share_network) session.share_network(JSON.stringify(netThis)).catch(() => {});
+  else setTimeout(() => session === s && runNatCheck(false), 1500);
   refresh();
   clearInterval(refresh.timer);
   refresh.timer = setInterval(refresh, 250);
@@ -786,7 +680,8 @@ const linuxLine = (code) =>
 $("linuxHost").textContent = linuxLine();
 for (const b of document.querySelectorAll("[data-copy]")) b.onclick = () => copy($(b.dataset.copy).textContent, "Command copied");
 
-$("hostBtn").onclick = () =>
+$("hostBtn").onclick = () => {
+  start.how = "show a code";
   start(() =>
     host(
       WORKER,
@@ -802,15 +697,21 @@ $("hostBtn").onclick = () =>
         $("hosting").hidden = false;
         setStatus("pairing", "Waiting for the other device");
         log("showing a pairing code");
+        pageStep("this", "worker", "claim a pairing slot · show the code", "relay");
       },
       log,
       options.webrtc,
     ),
   );
+};
 $("joinForm").onsubmit = (e) => {
   e.preventDefault();
   const code = $("codeIn").value.trim().toLowerCase();
-  if (code) start(() => join(WORKER, code, log, options.webrtc));
+  if (code) {
+    start.how = "join with a code";
+    start(() => join(WORKER, code, log, options.webrtc));
+    pageStep("this", "worker", "join · PAKE messages through the mailbox (it can't read them)", "relay");
+  }
 };
 $("closeBtn").onclick = async () => {
   userClosed = true;
@@ -1020,7 +921,11 @@ function debugReport() {
     path: lastPath, // the winning WebRTC pair, with addresses: this report is yours
     peer_addrs: peerAddrs, // the other device's direct addresses, when it's an installed app
     last_heard_ms_ago: lastHeard ? Date.now() - lastHeard : null,
-    turn_check: turnCheck,
+    turn_check: turnCheck?.rows ?? null,
+    network: { this: netThis, peer: session?.peer_network ? json(() => session.peer_network(), null) : null },
+    candidates: session?.candidates ? json(() => session.candidates(), null) : null, // with addresses: this report is yours
+    pairs: session?.pairs_detail ? json(() => session.pairs_detail(), null) : null,
+    timeline: snapshot().timeline,
     events,
   };
 }
@@ -1041,14 +946,16 @@ $("copyReport").onclick = () => copy(JSON.stringify(debugReport(), null, 2), "De
 
 // ---------- start ----------
 
-drawLadder();
 await init();
 wasmReady = true;
 if (params.has("noreports")) set_error_reports(false);
 $("version").textContent = `v${version()}`;
 renderSaved();
+setView(view, params.get("tab"));
 const fromLink = decodeURIComponent(location.hash.slice(1)).trim();
 if (fromLink) {
   $("codeIn").value = fromLink;
+  start.how = "join from an invite link";
   start(() => join(WORKER, fromLink, log, options.webrtc));
+  pageStep("this", "worker", "join · PAKE messages through the mailbox (it can't read them)", "relay");
 }
