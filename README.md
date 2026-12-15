@@ -54,7 +54,11 @@ hp2p recv --dir ~/Downloads   # follow incoming files (and change where they go)
 hp2p forward 9222             # let paired devices reach 127.0.0.1:9222 here
 hp2p open desktop 9222        # on the other device: 127.0.0.1:9222 now reaches it
 hp2p up --worker URL          # use your own Worker (remembered; or set HP2P_WORKER)
+hp2p serve PROTO SOCKET       # for an app: streams paired devices open for PROTO reach a unix socket
+hp2p connect desktop PROTO    # for an app: a stream to a device for PROTO on stdin and stdout
 ```
+
+**Apps on top of the daemon.** Another program on the device (youros, for one) can use hp2p's connections without linking hp2p. `serve` (or `{"cmd":"serve","proto":P,"socket":S}` on the daemon's socket) makes each stream a paired device opens for `P` a new connection to the unix socket `S`, which first reads one line of JSON: the pairing's `peer` name, its key `id`, `browser`, `hostname`, its group key `member`, and `group` when it is a member of this device's group right now. `connect` (`{"cmd":"connect","peer":N,"proto":P}`) answers one such line and then is the stream. Pairing, groups, `hp2p allow` and the route stay the daemon's; `hp2p/*` protocols are its own. `node test/app-e2e.mjs` checks both against a local Worker.
 
 Any command starts hp2p if it isn't running. A paired device that drops off reconnects by itself, and one that comes back on a new connection (a reloaded page, a restarted app) is taken over at once. A browser can pair with a daemon too: open the invite link `hp2p pair` prints. Pairings live in `~/.local/share/hp2p` (or `$HP2P_HOME`) and hold private keys, so they are readable by you only.
 

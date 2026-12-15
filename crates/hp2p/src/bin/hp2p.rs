@@ -77,6 +77,12 @@ Using a connection:
                                 reach a device's forwarded PORT at ADDR here
                                 (default 127.0.0.1:PORT) until you press Ctrl-C
 
+For apps built on hp2p (another program on this device, such as youros):
+  hp2p serve PROTO SOCKET       while this runs, each stream a paired device opens for PROTO
+                                is a connection to the unix SOCKET: a line of JSON saying who
+                                (its name, key, and group if it is in this device's), then bytes
+  hp2p connect NAME PROTO       a stream to NAME for PROTO on stdin and stdout
+
 Settings (remembered until you change them):
   hp2p up --worker URL          use another HP2P Worker (the default is hp2p.csbaird.com)
   hp2p up --no-reports          stop sending error and connection reports to the Worker
@@ -829,6 +835,8 @@ async fn handle(
                 }
             }
         }
+        "serve" => app_serve(d, &req, reply, lines).await,
+        "connect" => app_connect(d, &req, reply, lines).await,
         "forget" => {
             let name = d.resolve(str_arg(&req, "peer").ok_or_else(|| anyhow!("which peer?"))?)?;
             drop_peer(&d, &name);
@@ -853,6 +861,115 @@ async fn open_one(d: &D, name: &str, port: u16, tcp: TcpStream) -> Result<()> {
     }
     pipe(tcp, send, recv).await;
     Ok(())
+}
+
+// ---------- app protocols ----------
+//
+// Another program on this device (youros, for one) uses hp2p's connections without
+// linking hp2p: it names a protocol, and streams paired devices open for it reach a unix
+// socket of its own; and it opens a stream to a paired device over the control socket.
+// Pairing, groups, grants (`hp2p allow`) and routes stay hp2p's.
+
+/// Whether an app may take `proto`: not hp2p's own, and a plain name.
+fn app_proto(proto: &str) -> Result<()> {
+    if proto.starts_with("hp2p/") || proto.is_empty() || proto.len() > 128 || proto.chars().any(|c| c.is_control() || c == ' ') {
+        bail!("{proto:?} isn't a protocol an app may use");
+    }
+    Ok(())
+}
+
+/// Who opened a stream, as the app hears it: the pairing's name and key, and the peer's
+/// group key and group when it is a member of this device's group now.
+fn app_peer(d: &D, name: &str) -> Value {
+    let file = d.peers.lock().unwrap().get(name).cloned();
+    let state = d.group.lock().unwrap().membership.as_ref().and_then(|m| m.state().ok());
+    let member = file.as_ref().and_then(|f| f.member.clone());
+    let group = match (&state, &member) {
+        (Some(st), Some(k)) if st.members.contains_key(k) => Some(st.group.clone()),
+        _ => None,
+    };
+    json!({
+        "peer": name,
+        "id": file.as_ref().map(|f| f.record.peer.clone()),
+        "browser": file.as_ref().map(|f| f.record.peer_is_browser),
+        "hostname": file.as_ref().and_then(|f| f.hostname.clone()),
+        "member": member,
+        "group": group,
+    })
+}
+
+/// `hp2p serve PROTO SOCKET`, for an app: while this request stays open, each stream a
+/// paired device opens for PROTO is a new connection to SOCKET, which first reads one
+/// line of JSON saying who opened it ([`app_peer`]), then the stream's bytes.
+async fn app_serve(
+    d: D,
+    req: &Value,
+    reply: &mut Reply,
+    mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+) -> Result<()> {
+    let proto = str_arg(req, "proto").ok_or_else(|| anyhow!("which protocol?"))?.to_string();
+    app_proto(&proto)?;
+    let socket = PathBuf::from(str_arg(req, "socket").ok_or_else(|| anyhow!("which socket?"))?);
+    let mut incoming = d.node.handle(&proto);
+    reply.send(json!({"msg": format!("streams for {proto} now reach {}", socket.display()), "serving": proto})).await?;
+    loop {
+        tokio::select! {
+            i = incoming.recv() => {
+                let Some(i) = i else { return Ok(()) };
+                let (d, socket) = (d.clone(), socket.clone());
+                tokio::spawn(async move {
+                    let head = app_peer(&d, &i.peer);
+                    let Ok(mut c) = UnixStream::connect(&socket).await else {
+                        d.emit(json!({"event": "app_error", "peer": i.peer, "error": format!("nothing listens on {}", socket.display())}));
+                        return;
+                    };
+                    let mut line = serde_json::to_vec(&head).unwrap_or_default();
+                    line.push(b'\n');
+                    if c.write_all(&line).await.is_err() { return }
+                    let (r, w) = c.into_split();
+                    splice(r, w, i.send, i.recv).await;
+                });
+            }
+            l = lines.next_line() => if !matches!(l, Ok(Some(_))) { return Ok(()) },
+        }
+    }
+}
+
+/// `{"cmd":"connect","peer":NAME,"proto":PROTO}`: one line back saying who it reached,
+/// then this control connection is the stream.
+async fn app_connect(
+    d: D,
+    req: &Value,
+    reply: &mut Reply,
+    lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+) -> Result<()> {
+    let proto = str_arg(req, "proto").ok_or_else(|| anyhow!("which protocol?"))?;
+    app_proto(proto)?;
+    let name = d.resolve(str_arg(req, "peer").ok_or_else(|| anyhow!("which peer?"))?)?;
+    let (send, recv) = d.node.open(&name, proto).await?;
+    let mut head = app_peer(&d, &name);
+    head["connected"] = json!(true);
+    reply.send(head).await?;
+    splice(lines.into_inner(), &mut reply.w, send, recv).await;
+    Ok(())
+}
+
+/// Bytes both ways between a local connection and a stream, each direction closed when
+/// its sender is done.
+async fn splice<R, W>(mut r: R, mut w: W, mut send: SendStream, mut recv: RecvStream)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let up = async {
+        let _ = tokio::io::copy(&mut r, &mut send).await;
+        let _ = send.finish();
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut recv, &mut w).await;
+        let _ = w.shutdown().await;
+    };
+    tokio::join!(up, down);
 }
 
 /// `--allow a,b` as grants: None for all.
@@ -2182,6 +2299,35 @@ async fn request(req: Value, autostart: bool) -> Result<Vec<Value>> {
     bail!("the daemon closed the connection")
 }
 
+/// `hp2p connect PEER PROTO`: a stream to PEER for PROTO on stdin and stdout, the line
+/// saying who it reached on stderr.
+async fn connect_client(peer: &str, proto: &str) -> Result<()> {
+    let s = connect(true).await?;
+    let (r, mut w) = s.into_split();
+    let mut line = serde_json::to_vec(&json!({"cmd": "connect", "peer": peer, "proto": proto}))?;
+    line.push(b'\n');
+    w.write_all(&line).await?;
+    let mut r = BufReader::new(r);
+    let mut first = String::new();
+    r.read_line(&mut first).await?;
+    let v: Value = serde_json::from_str(first.trim()).map_err(|_| anyhow!("the daemon closed the connection"))?;
+    if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+        return Err(anyhow::Error::new(FromDaemon(e.to_string())));
+    }
+    eprintln!("{}", first.trim());
+    let up = async {
+        let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut w).await;
+        let _ = w.shutdown().await;
+    };
+    let down = async {
+        let mut out = tokio::io::stdout();
+        let _ = tokio::io::copy(&mut r, &mut out).await;
+        let _ = out.flush().await;
+    };
+    tokio::join!(up, down);
+    Ok(())
+}
+
 fn print_status(v: &Value) {
     let s = &v["status"];
     println!("worker  {}", s["worker"].as_str().filter(|w| !w.is_empty()).unwrap_or("(not set)"));
@@ -2441,6 +2587,15 @@ async fn run(args: Vec<String>) -> Result<()> {
         "open" => {
             let [peer, port] = pos.as_slice() else { bail!("usage: hp2p open PEER PORT [--listen ADDR]") };
             request(json!({"cmd": "open", "peer": peer, "port": port.parse::<u16>()?, "listen": opt(&args, "--listen")}), true).await?;
+        }
+        "serve" => {
+            let [proto, socket] = pos.as_slice() else { bail!("usage: hp2p serve PROTO SOCKET") };
+            let socket = std::path::absolute(socket)?;
+            request(json!({"cmd": "serve", "proto": proto, "socket": socket}), true).await?;
+        }
+        "connect" => {
+            let [peer, proto] = pos.as_slice() else { bail!("usage: hp2p connect PEER PROTO") };
+            connect_client(peer, proto).await?;
         }
         "key" => key_client(&args, &pos).await?,
         "group" => group_client(&args, &pos).await?,
