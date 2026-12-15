@@ -6,7 +6,9 @@
 //   4. The browser touches the key and signs itself in, then connects to the other daemon
 //      through the group, with no code.
 //   5. The browser is revoked: both daemons drop it.
-// Usage: node test/group-e2e.mjs [BASE] [HP2P_BIN]; needs Playwright with Chromium.
+// Usage: node test/group-e2e.mjs [BASE] [HP2P_BIN]; needs Playwright with Chromium. Against a
+// deployed Worker (an https BASE), set HP2P_TEST_RP to its KEY_RP_ID if that isn't its host;
+// an HTTPS proxy in the environment is used by the daemons and the browser alike.
 import { createRequire } from "node:module";
 import { execFileSync, spawn } from "node:child_process";
 import { rmSync, readdirSync, existsSync } from "node:fs";
@@ -14,8 +16,11 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 const [BASE = "http://localhost:8787", BIN = new URL("../target/debug/hp2p", import.meta.url).pathname] = process.argv.slice(2);
 const ROOT = "/tmp/group-e2e";
+const LOCAL = BASE.startsWith("http://");
+const RP = process.env.HP2P_TEST_RP ?? new URL(BASE).hostname;
+const PROXY = LOCAL ? null : process.env.HTTPS_PROXY ?? process.env.https_proxy ?? null;
 const base = { ...process.env, HP2P_NO_REPORTS: "1" };
-for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) delete base[k];
+if (LOCAL) for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) delete base[k];
 const envOf = (n, extra = {}) => ({ ...base, HP2P_HOME: `${ROOT}/${n}`, HP2P_NAME: n, ...extra });
 const cli = (n, args, extra = {}) => execFileSync(BIN, args, { env: envOf(n, extra), encoding: "utf8" });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -44,7 +49,17 @@ function show(host) {
 }
 {
   const { code, done } = await show("A");
-  cli("B", ["pair", code]);
+  // The code's device may still be opening its lobby (it falls back to polling behind a
+  // proxy that breaks WebSockets): try again for a while.
+  for (let i = 0; ; i++) {
+    try {
+      cli("B", ["pair", code]);
+      break;
+    } catch (e) {
+      if (i >= 10 || !/isn't online/.test(String(e.stderr))) throw e;
+      await sleep(2000);
+    }
+  }
   await done;
 }
 await sleep(3000);
@@ -53,8 +68,8 @@ const other = rootHolder === "A" ? "B" : "A";
 check(rootHolder, `the first pairing made a group, with its key file on ${rootHolder}`);
 check(/a member/.test(cli(other, ["group"])), `${other} is a member`);
 
-const browser = await chromium.launch();
-const page = await browser.newPage();
+const browser = await chromium.launch(PROXY ? { proxy: { server: PROXY } } : {});
+const page = await (await browser.newContext(PROXY ? { ignoreHTTPSErrors: true } : {})).newPage();
 const errors = [];
 page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
 page.on("pageerror", (e) => errors.push(String(e)));
@@ -86,18 +101,18 @@ check(st && !st.certified, "the browser joined the group, waiting for a root");
 
 // 3. Set a security key up on the page, add it as a root on the key file's daemon, and
 //    retire the key file.
-await page.click("#closeBtn");
+await Promise.all([page.waitForEvent("load"), page.click("#closeBtn")]); // Close reloads the page
 await page.waitForFunction(() => document.getElementById("version").textContent.length > 0);
 await page.click("#keySetupLink");
 await page.click("#keyMake");
 await page.waitForSelector("#keyDevices:not([hidden])");
-const prf = await page.evaluate(async () => {
-  const c = await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: "localhost", userVerification: "required", allowCredentials: [],
+const prf = await page.evaluate(async (rp) => {
+  const c = await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), rpId: rp, userVerification: "required", allowCredentials: [],
     extensions: { prf: { eval: { first: new TextEncoder().encode("hp2p identity v1") } } } } });
   return [...new Uint8Array(c.getClientExtensionResults().prf.results.first)].map((b) => b.toString(16).padStart(2, "0")).join("");
-});
-console.log(cli(rootHolder, ["group", "add-key", "--rp", "localhost", "--label", "virtual key"], { HP2P_INSECURE_TEST_PRF: prf }).trim());
-console.log(cli(rootHolder, ["group", "retire", "file", "--rp", "localhost"], { HP2P_INSECURE_TEST_PRF: prf }).trim());
+}, RP);
+console.log(cli(rootHolder, ["group", "add-key", "--rp", RP, "--label", "virtual key"], { HP2P_INSECURE_TEST_PRF: prf }).trim());
+console.log(cli(rootHolder, ["group", "retire", "file", "--rp", RP], { HP2P_INSECURE_TEST_PRF: prf }).trim());
 check(!readdirSync(`${ROOT}/${rootHolder}/roots`).length, "the key file is gone");
 await sleep(3000);
 check(/list v3/.test(cli(other, ["group"])), `${other} has the new root list`);
@@ -119,7 +134,7 @@ check(/Chrome/.test(peers), `${rootHolder} lists the browser, connected through 
 
 // 5. Revoke the browser: both daemons drop it.
 const name = JSON.parse(await page.evaluate(() => window.hp2pGroupStatus())).members.find((m) => m.browser).name;
-console.log(cli(rootHolder, ["group", "revoke", name, "--rp", "localhost"], { HP2P_INSECURE_TEST_PRF: prf }).trim());
+console.log(cli(rootHolder, ["group", "revoke", name, "--rp", RP], { HP2P_INSECURE_TEST_PRF: prf }).trim());
 await sleep(5000);
 for (const n of ["A", "B"]) {
   const s = cli(n, ["status"]);
