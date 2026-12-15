@@ -231,7 +231,7 @@ Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 
 
 ## Intent
 
-See [INTENT.md](INTENT.md).
+See [INTENT.md](INTENT.md). Future goals, such as billing past the rate limits, are in [ROADMAP.md](ROADMAP.md).
 
 
 ## Builds
