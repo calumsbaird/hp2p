@@ -9,3 +9,13 @@ iroh = { path = "vendor/iroh" }
 
 [profile.release]
 opt-level = "s"
+
+# ML-DSA is slow unoptimized; group tests sign and verify a lot.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3

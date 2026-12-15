@@ -369,6 +369,24 @@ test("security key group: only the token's holders list, host and knock; knocks 
   assert.deepEqual((await (await fetch(url("devices"))).json()).map((d) => d.id), [b]);
 });
 
+test("device group state: kept for the token's holders, in chunks, replaced whole", async () => {
+  const token = randHex(32);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", Buffer.from(token, "hex")));
+  const group = hex(digest.slice(0, 16));
+  const url = `${BASE}/key/${group}/state?token=${token}`;
+  assert.equal((await fetch(url)).status, 404, "nothing kept yet");
+  assert.equal((await fetch(url, { method: "POST", body: "not json" })).status, 400);
+  assert.equal((await fetch(`${BASE}/key/${group}/state?token=${randHex(32)}`)).status, 403);
+  // Bigger than one Durable Object value (128 KiB), so it's kept in chunks.
+  const big = JSON.stringify({ rosters: [{ body: "x".repeat(300 * 1024) }], certs: [], revoked: [] });
+  assert.equal((await fetch(url, { method: "POST", body: big })).status, 204);
+  assert.equal(await (await fetch(url)).text(), big);
+  const small = JSON.stringify({ rosters: [], certs: [], revoked: [] });
+  assert.equal((await fetch(url, { method: "POST", body: small })).status, 204);
+  assert.equal(await (await fetch(url)).text(), small, "a smaller copy replaces it whole");
+  assert.equal((await fetch(url, { method: "POST", body: "x".repeat(2 * 1024 * 1024 + 1) })).status, 413);
+});
+
 test("pairing mailbox works over HTTPS polling (WebSocket on the other side)", async () => {
   const nameplate = await newMailbox();
   const ws = new WebSocket(`${WS_BASE}/pair/${nameplate}`);

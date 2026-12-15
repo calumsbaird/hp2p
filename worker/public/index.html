@@ -96,6 +96,15 @@
     <div id="pairedInfo" hidden>
       <p class="small muted">Paired with <span class="mono" id="peer"></span><span id="peerDevice"></span>. Its key is pinned, so only that device can use this pairing again.</p>
     </div>
+    <div id="groupWrap" hidden>
+      <h3 id="group">Your devices</h3>
+      <p class="small muted" id="groupNote"></p>
+      <ul class="saved" id="groupList"></ul>
+      <div class="row">
+        <button class="small" id="groupKeyBtn" hidden>Sign in with my security key</button>
+        <button class="ghost small" id="groupLeaveBtn">Leave the group</button>
+      </div>
+    </div>
     <div id="savedWrap" hidden>
       <h3>Paired before</h3>
       <ul class="saved" id="saved"></ul>

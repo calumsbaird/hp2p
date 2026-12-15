@@ -22,7 +22,8 @@
 //! What it protects against, and what not: a device that has seen the secret can pair with
 //! your enrolled devices until you move them to a new secret (`generation`), so touch the
 //! key only on computers you'd trust with a pairing code. Per-device certificates that the
-//! key signs, so one device can be revoked alone, are a later step.
+//! key signs, so one device can be revoked alone, are [`crate::group`], with the key as a
+//! root.
 use anyhow::{Context, Result, anyhow, bail};
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,

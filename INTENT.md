@@ -23,6 +23,7 @@ Connect any two endpoints, binary or browser, by the fastest path that works, en
 - **Cloudflare TURN** is the default relay; your own relay is an option.
 - **Built on iroh**, adding the Worker relay, WebRTC and HTTPS polling as iroh transports.
 - **Pair with a short code or one-time link, or a security key you carry**, then pin keys. No accounts.
+- **Pair a device once for all your devices.** A group's roots (a key file, or security keys) sign its members with hybrid Ed25519 + ML-DSA-65; sessions stay pairwise.
 
 ## Project split
 

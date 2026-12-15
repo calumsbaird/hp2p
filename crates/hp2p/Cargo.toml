@@ -24,10 +24,12 @@ spake2 = "0.4.0"
 hkdf = "0.12"
 sha2 = "0.10"
 blake3 = "1"
+# Hybrid signatures for device groups: Ed25519 and ML-DSA-65 (FIPS 204), both must verify.
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
 chacha20poly1305 = "0.10"
 rand = "0.8"
 futures = "0.3"
-tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
+tokio = { version = "1", default-features = false, features = ["sync", "macros", "io-util"] }
 noq-udp = { version = "1.7.0", default-features = false }
 # Post-quantum hybrid key exchange (X25519MLKEM768) for iroh's QUIC handshake, on every target.
 noq-proto = { version = "=1.7.0", default-features = false, features = ["ring-ml-kem"] }

@@ -51,6 +51,14 @@ Everyday:
   hp2p key                      this device's key enrollment and the key's devices
   hp2p key setup | leave        make the key's hp2p credential (once per key) | stop
                                 (needs libfido2's tools: `apt install fido2-tools`)
+  hp2p group                    this device's group: devices you pair with join it, and then
+                                every device in it trusts them, with no more pairing
+  hp2p group add-key            add a security key (YubiKey) as a root: it can sign devices in
+  hp2p group retire ROOT|file   retire a root (`file`: this device's key file, so only your
+                                security keys remain); members stay in
+  hp2p group revoke NAME        cut a device off from every device in the group
+  hp2p group admit NAME|me      sign in a device that's waiting (a touch, if no root is here)
+  hp2p group leave | off | on   leave the group | stay out of groups | allow them again
   hp2p allow NAME all|PROTO,... which protocols a paired device may use here
                                 (pair and invite take --allow too; default all)
   hp2p status                   paired devices, the route each one uses, and why
@@ -118,6 +126,10 @@ struct Config {
     /// Don't send error or connection reports to the Worker (`hp2p up --no-reports`).
     #[serde(default)]
     no_reports: bool,
+    /// Stay out of device groups: don't make one on the first pairing, and don't join one
+    /// a paired device offers (`hp2p group off`).
+    #[serde(default)]
+    no_groups: bool,
 }
 
 impl Config {
@@ -142,6 +154,13 @@ struct PeerFile {
     #[serde(default)]
     hostname: Option<String>,
     record: PairRecord,
+    /// The peer's group key, pinned at its first group hello: if the group revokes it,
+    /// this pairing goes too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member: Option<String>,
+    /// Made through the group lobby rather than a code: the peer must stay a member.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    group: bool,
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -162,6 +181,11 @@ fn make_private_dir(dir: &Path) -> Result<()> {
 }
 
 fn hostname() -> String {
+    if let Ok(n) = std::env::var("HP2P_NAME")
+        && !n.trim().is_empty()
+    {
+        return n.trim().to_string();
+    }
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
         .or_else(|| std::env::var("HOSTNAME").ok())
@@ -188,6 +212,10 @@ struct Daemon {
     /// This device's security key enrollment, kept in key.json, and its lobby.
     key: Mutex<Option<KeyIdentity>>,
     key_lobby: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// This device's group, its group key and the roots it holds (group.json,
+    /// member.key, roots/), and the group lobby.
+    group: Mutex<GroupHere>,
+    group_lobby: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 type D = Arc<Daemon>;
@@ -233,9 +261,10 @@ impl Daemon {
     }
 
     fn save_peer(&self, name: &str) -> Result<()> {
-        let file = self.peers.lock().unwrap().get(name).cloned();
-        if let Some(f) = file {
-            write_private(&home().join("peers").join(format!("{name}.json")), &serde_json::to_vec_pretty(&f)?)?;
+        // Written under the lock, so a pairing dropped meanwhile can't be written back.
+        let peers = self.peers.lock().unwrap();
+        if let Some(f) = peers.get(name) {
+            write_private(&home().join("peers").join(format!("{name}.json")), &serde_json::to_vec_pretty(f)?)?;
         }
         Ok(())
     }
@@ -268,6 +297,10 @@ fn serve(d: D) {
             match e {
                 NodeEvent::Connected { peer } | NodeEvent::Reconnected { peer } => {
                     d2.emit(json!({"event": "connected", "peer": peer}));
+                    // The side that dials opens the group hello; the other answers it below.
+                    if d2.node.info(&peer).is_some_and(|p| p.record.role == "join") {
+                        tokio::spawn(group_hello(d2.clone(), peer.clone(), None));
+                    }
                     let d3 = d2.clone();
                     tokio::spawn(async move {
                         let host = hostname();
@@ -293,6 +326,13 @@ fn serve(d: D) {
                 NodeEvent::Route { peer, text } => d2.emit(json!({"event": "route", "peer": peer, "text": text})),
                 _ => {}
             }
+        }
+    });
+    let mut hellos = d.node.handle(hp2p::group::PROTO);
+    let d3 = d.clone();
+    tokio::spawn(async move {
+        while let Some(i) = hellos.recv().await {
+            tokio::spawn(group_hello(d3.clone(), i.peer, Some((i.send, i.recv))));
         }
     });
     let mut incoming = d.node.handle(hp2p::node::APP);
@@ -492,6 +532,8 @@ async fn daemon(worker: Option<String>, no_reports: Option<bool>) -> Result<()> 
         invites: Mutex::new(load_invites()),
         key: Mutex::new(load_key()),
         key_lobby: Mutex::new(None),
+        group: Mutex::new(GroupHere::load()?),
+        group_lobby: Mutex::new(None),
     });
     serve(d.clone());
     // Keep each live invite's lobby open; drop the ones that ran out while hp2p was off.
@@ -501,6 +543,8 @@ async fn daemon(worker: Option<String>, no_reports: Option<bool>) -> Result<()> 
     }
     // Enrolled with a security key: keep its lobby open.
     start_key_lobby(&d);
+    // In a group: keep its lobby open and reach its other members.
+    start_group(&d);
     // Load saved pairings and keep each one connected.
     let peers_dir = dir.join("peers");
     if let Ok(rd) = std::fs::read_dir(&peers_dir) {
@@ -603,6 +647,7 @@ async fn handle(
         "key_devices" => key_devices(&d, &req, reply).await,
         "key_connect" => key_connect(&d, &req, reply).await,
         "key_leave" => key_leave(&d, reply).await,
+        "group" => group_cmd(d.clone(), &req, reply).await,
         "invites" => {
             let mut all: Vec<Invite> = d.invites.lock().unwrap().values().cloned().collect();
             all.sort_by_key(|i| i.created_at);
@@ -785,9 +830,7 @@ async fn handle(
         }
         "forget" => {
             let name = d.resolve(str_arg(&req, "peer").ok_or_else(|| anyhow!("which peer?"))?)?;
-            d.peers.lock().unwrap().remove(&name);
-            d.node.remove(&name);
-            let _ = std::fs::remove_file(home().join("peers").join(format!("{name}.json")));
+            drop_peer(&d, &name);
             reply.msg(format!("forgot {name}")).await
         }
         c => bail!("unknown command {c}"),
@@ -859,7 +902,7 @@ fn add_paired_with(d: &D, session: Session, want: Option<&str>, keep: bool) -> R
             if record.peer_is_browser { format!("browser-{}", &record.peer[..6]) } else { format!("peer-{}", &record.peer[..6]) }
         });
         let name = unique_name(&peers, &want);
-        peers.insert(name.clone(), PeerFile { name: name.clone(), hostname: None, record: record.clone() });
+        peers.insert(name.clone(), PeerFile { name: name.clone(), hostname: None, record: record.clone(), member: None, group: false });
         name
     };
     if keep {
@@ -1188,6 +1231,690 @@ async fn key_client(args: &[String], pos: &[String]) -> Result<()> {
         }
         s => bail!("usage: hp2p key [enroll|connect|devices|setup|leave], not {s}"),
     }
+    Ok(())
+}
+
+// ---------- device groups ----------
+
+use hp2p::group::{self, Local, Membership, Outcome, RootKey};
+
+fn group_path() -> PathBuf {
+    home().join("group.json")
+}
+fn member_key_path() -> PathBuf {
+    home().join("member.key")
+}
+fn roots_dir() -> PathBuf {
+    home().join("roots")
+}
+
+/// This device's side of groups: its group key (kept across groups, so certs can name
+/// it), its group if any, and the roots it holds (key files, 0600).
+struct GroupHere {
+    key: iroh::SecretKey,
+    membership: Option<Membership>,
+    roots: Vec<RootKey>,
+}
+
+impl GroupHere {
+    fn load() -> Result<Self> {
+        let key = match std::fs::read_to_string(member_key_path()).ok().and_then(|s| hex::decode(s.trim()).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+            Some(b) => iroh::SecretKey::from_bytes(&b),
+            None => {
+                let k = iroh::SecretKey::generate();
+                write_private(&member_key_path(), hex::encode(k.to_bytes()).as_bytes())?;
+                k
+            }
+        };
+        let membership = std::fs::read(group_path()).ok().and_then(|b| serde_json::from_slice::<Membership>(&b).ok());
+        let mut roots = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(roots_dir()) {
+            for e in rd.flatten() {
+                if e.path().extension().and_then(|x| x.to_str()) == Some("key")
+                    && let Some(r) = std::fs::read_to_string(e.path()).ok().and_then(|s| RootKey::from_hex(&s).ok())
+                {
+                    roots.push(r);
+                }
+            }
+        }
+        Ok(Self { key, membership, roots })
+    }
+
+    fn save(&self) -> Result<()> {
+        match &self.membership {
+            Some(m) => write_private(&group_path(), &serde_json::to_vec_pretty(m)?)?,
+            None => {
+                let _ = std::fs::remove_file(group_path());
+            }
+        }
+        let keep: Vec<String> = self.roots.iter().map(|r| format!("{}.key", r.public().id())).collect();
+        for r in &self.roots {
+            let p = roots_dir().join(format!("{}.key", r.public().id()));
+            if !p.exists() {
+                write_private(&p, r.to_hex().as_bytes())?;
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(roots_dir()) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.ends_with(".key") && !keep.contains(&n) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Roots held here that are on the group's current list.
+    fn signers(&self) -> Vec<RootKey> {
+        let Some(st) = self.membership.as_ref().and_then(|m| m.state().ok()) else { return vec![] };
+        self.roots.iter().filter(|r| st.is_root(&r.public().id())).cloned().collect()
+    }
+}
+
+/// What this device brings to a group hello now.
+fn group_local(d: &D) -> Local {
+    let (no_groups, worker) = {
+        let c = d.cfg.lock().unwrap();
+        (c.no_groups, if c.worker.is_empty() { DEFAULT_WORKER.to_string() } else { c.worker.clone() })
+    };
+    let g = d.group.lock().unwrap();
+    Local {
+        membership: g.membership.clone(),
+        key: g.key.clone(),
+        name: hostname(),
+        browser: false,
+        roots: g.roots.clone(),
+        auto: !no_groups,
+        wants: !no_groups,
+        worker,
+    }
+}
+
+/// Take what a hello (or the Worker) taught `after` into this device's group. Returns
+/// (joined a group just now, anything changed).
+fn group_adopt(d: &D, after: Local) -> (bool, bool) {
+    let mut g = d.group.lock().unwrap();
+    let had = g.membership.is_some();
+    let was_certified = g.membership.as_ref().is_some_and(|m| m.certified());
+    let mut changed = false;
+    match (g.membership.as_mut(), after.membership) {
+        (Some(cur), Some(new)) if cur.group() == new.group() => changed = cur.merge(&new.bundle).unwrap_or(false),
+        (None, Some(new)) => {
+            g.membership = Some(new);
+            changed = true;
+        }
+        _ => {}
+    }
+    // Only roots on the current list: a hello that started before a root retired still
+    // carries it, and must not bring its key file back.
+    let roster = g.membership.as_ref().and_then(|m| m.state().ok());
+    for r in after.roots {
+        if roster.as_ref().is_some_and(|st| st.is_root(&r.public().id())) && !g.roots.iter().any(|x| x.public() == r.public()) {
+            g.roots.push(r);
+            changed = true;
+        }
+    }
+    if changed && let Err(e) = g.save() {
+        eprintln!("saving the group: {e:#}");
+    }
+    // "Joined" also when a pending member got its cert: its lobby opens now.
+    let certified = g.membership.as_ref().is_some_and(|m| m.certified());
+    ((!had && g.membership.is_some()) || (!was_certified && certified), changed)
+}
+
+/// After a change: keep the Worker's copy current and drop devices that are out.
+fn group_changed(d: &D, joined: bool) {
+    if joined {
+        start_group(d);
+    }
+    group_enforce(d);
+    tokio::spawn(group_push(d.clone()));
+    // Tell the devices connected now: each merges and passes it on if it learned something,
+    // so news crosses the group in one round without waiting for reconnects.
+    for p in d.node.peers() {
+        if p.session.is_some() && d.peers.lock().unwrap().contains_key(&p.name) {
+            tokio::spawn(group_hello(d.clone(), p.name, None));
+        }
+    }
+}
+
+/// Forget a pairing, here and on disk.
+fn drop_peer(d: &D, name: &str) {
+    {
+        let mut peers = d.peers.lock().unwrap();
+        peers.remove(name);
+        let _ = std::fs::remove_file(home().join("peers").join(format!("{name}.json")));
+    }
+    d.node.remove(name);
+}
+
+/// Drop pairings with revoked devices, and group connections to devices no longer
+/// members. Leave the group if this device was revoked.
+fn group_enforce(d: &D) {
+    let Some(m) = d.group.lock().unwrap().membership.clone() else { return };
+    let Ok(st) = m.state() else { return };
+    if st.revoked.contains_key(&m.me().to_string()) {
+        d.emit(json!({"event": "group_revoked", "group": st.group}));
+        // Its members won't answer any more: forget every pairing with them.
+        let gone: Vec<String> = d.peers.lock().unwrap().iter().filter(|(_, p)| p.member.as_ref().is_some_and(|k| st.members.contains_key(k))).map(|(n, _)| n.clone()).collect();
+        for n in gone {
+            drop_peer(d, &n);
+        }
+        leave_group_here(d);
+        return;
+    }
+    let out: Vec<String> = d
+        .peers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, p)| match &p.member {
+            Some(mem) => st.revoked.contains_key(mem) || (p.group && !st.members.contains_key(mem)),
+            None => false,
+        })
+        .map(|(n, _)| n.clone())
+        .collect();
+    for n in out {
+        // Connected: one last hello first, so it learns it's out, then drop it (the hello
+        // ends in NotMember, which drops it). Otherwise drop it now.
+        if d.node.info(&n).is_some_and(|p| p.session.is_some()) {
+            let d = d.clone();
+            tokio::spawn(async move {
+                // A page answers hellos only as it connects: don't wait long for one.
+                let _ = tokio::time::timeout(Duration::from_secs(4), group_hello(d.clone(), n.clone(), None)).await;
+                if d.peers.lock().unwrap().contains_key(&n) {
+                    drop_peer(&d, &n);
+                    d.emit(json!({"event": "group_dropped", "peer": n}));
+                }
+            });
+        } else {
+            drop_peer(d, &n);
+            d.emit(json!({"event": "group_dropped", "peer": n}));
+        }
+    }
+}
+
+/// Stop being in the group here: close its lobby and drop its group connections.
+fn leave_group_here(d: &D) {
+    if let Some(h) = d.group_lobby.lock().unwrap().take() {
+        h.abort();
+    }
+    {
+        let mut g = d.group.lock().unwrap();
+        g.membership = None;
+        g.roots.clear();
+        // A new group key, so a later group (or this one again) can let it in: a revoked
+        // key stays out for good.
+        g.key = iroh::SecretKey::generate();
+        let _ = write_private(&member_key_path(), hex::encode(g.key.to_bytes()).as_bytes());
+        let _ = g.save();
+    }
+    let gone: Vec<String> = d.peers.lock().unwrap().iter().filter(|(_, p)| p.group).map(|(n, _)| n.clone()).collect();
+    for n in gone {
+        drop_peer(d, &n);
+    }
+}
+
+/// Merge the Worker's copy of the group and give it this device's.
+async fn group_push(d: D) {
+    let Ok(opts) = d.opts() else { return };
+    let Some(mut m) = d.group.lock().unwrap().membership.clone() else { return };
+    if let Err(e) = group::store_state(&opts, &mut m).await {
+        tracing::info!("group state: {e:#}");
+    }
+    let mut local = group_local(&d);
+    local.membership = Some(m);
+    let (_, changed) = group_adopt(&d, local);
+    if changed {
+        group_enforce(&d);
+    }
+}
+
+/// Swap group hellos with a connected peer: on every connection, so revocations reach
+/// everyone and a device that pairs is signed into the group.
+async fn group_hello(d: D, peer: String, stream: Option<(SendStream, RecvStream)>) {
+    let Some(info) = d.node.info(&peer) else { return };
+    let Some(sess) = info.session.clone() else { return };
+    // A browser visiting through a security key keeps nothing: no group for it.
+    if info.record.key_device.as_deref() == Some(hp2p::key::VISITOR) {
+        return;
+    }
+    let (is_group, pinned) = match d.peers.lock().unwrap().get(&peer) {
+        Some(p) => (p.group, p.member.clone()),
+        None => return,
+    };
+    let (mut send, mut recv) = match stream {
+        Some(s) => s,
+        None => match d.node.open(&peer, group::PROTO).await {
+            Ok(s) => s,
+            Err(_) => return,
+        },
+    };
+    let mut local = group_local(&d);
+    let r = tokio::time::timeout(group::HELLO_WAIT, group::exchange(&mut send, &mut recv, &mut local, is_group.then_some(sess.peer))).await;
+    let _ = send.finish();
+    let (outcome, theirs) = match r {
+        Err(_) => return,
+        Ok(Err(e)) if group::is_not_member(&e) => {
+            d.emit(json!({"event": "group_dropped", "peer": peer, "why": format!("{e:#}")}));
+            // Give our hello (with the revocation in it) time to arrive before the
+            // connection closes, so a revoked device learns it at once.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop_peer(&d, &peer);
+            return;
+        }
+        // An older hp2p doesn't know groups: the pairing simply stays as it is.
+        Ok(Err(e)) => {
+            tracing::info!("group hello with {peer}: {e:#}");
+            return;
+        }
+        Ok(Ok(x)) => x,
+    };
+    match &pinned {
+        None => {
+            if let Some(f) = d.peers.lock().unwrap().get_mut(&peer) {
+                f.member = Some(theirs.member.clone());
+            }
+            let _ = d.save_peer(&peer);
+        }
+        Some(p) if *p != theirs.member => {
+            d.emit(json!({"event": "group_key_changed", "peer": peer}));
+        }
+        _ => {}
+    }
+    let (joined, changed) = group_adopt(&d, local);
+    match &outcome {
+        Outcome::Nothing | Outcome::Synced { changed: false } => {}
+        o => d.emit(json!({"event": "group", "peer": peer, "outcome": format!("{o:?}").split([' ', '{']).next().unwrap_or(""), "group": d.group.lock().unwrap().membership.as_ref().map(|m| m.group())})),
+    }
+    if joined || changed {
+        group_changed(&d, joined);
+    }
+}
+
+/// (Re)start this device's group lobby and member sync, if it is in a group.
+fn start_group(d: &D) {
+    if let Some(h) = d.group_lobby.lock().unwrap().take() {
+        h.abort();
+    }
+    if d.group.lock().unwrap().membership.is_none() {
+        return;
+    }
+    let h = tokio::spawn(serve_group(d.clone()));
+    *d.group_lobby.lock().unwrap() = Some(h);
+}
+
+/// How often a member looks for members it hasn't connected to, and syncs with the Worker.
+const GROUP_SYNC_EVERY: Duration = Duration::from_secs(300);
+
+async fn serve_group(d: D) {
+    let Ok(opts) = d.opts() else { return };
+    let Some(m) = d.group.lock().unwrap().membership.clone() else { return };
+    // A pending member keeps no lobby: nobody can connect to it through the group yet.
+    let certified = m.certified();
+    let lobby = {
+        let (d, opts) = (d.clone(), opts.clone());
+        async move {
+            if !certified {
+                return;
+            }
+            let Ok(mut lobby) = group::lobby(&opts, &m) else { return };
+            loop {
+                let knock = match lobby.next().await {
+                    Ok(k) => k,
+                    Err(e) => {
+                        d.emit(json!({"event": "group_lobby_closed", "why": format!("{e:#}")}));
+                        return;
+                    }
+                };
+                let (d, opts) = (d.clone(), opts.clone());
+                tokio::spawn(async move {
+                    let mut local = group_local(&d);
+                    match Box::pin(group::answer(&opts, &mut local, &knock)).await {
+                        Ok((s, _, theirs)) => add_group_peer(&d, s, local, &theirs),
+                        Err(e) => d.emit(json!({"event": "group_refused", "error": format!("{e:#}")})),
+                    }
+                });
+            }
+        }
+    };
+    let sync = {
+        let d = d.clone();
+        async move {
+            let mut first = true;
+            loop {
+                group_push(d.clone()).await;
+                group_dial(&d, first).await;
+                first = false;
+                tokio::time::sleep(GROUP_SYNC_EVERY).await;
+            }
+        }
+    };
+    tokio::join!(lobby, sync);
+}
+
+/// Keep a group connection: name it after the member, replace an older one to it.
+fn add_group_peer(d: &D, s: Session, local: Local, theirs: &group::Hello) {
+    let (joined, changed) = group_adopt(d, local);
+    let old: Vec<String> = d.peers.lock().unwrap().iter().filter(|(_, p)| p.member.as_deref() == Some(&theirs.member)).map(|(n, _)| n.clone()).collect();
+    for n in old {
+        drop_peer(d, &n);
+    }
+    match add_paired_with(d, s, Some(&theirs.name), true) {
+        Ok(name) => {
+            if let Some(f) = d.peers.lock().unwrap().get_mut(&name) {
+                f.member = Some(theirs.member.clone());
+                f.group = true;
+            }
+            let _ = d.save_peer(&name);
+            d.emit(json!({"event": "paired", "peer": name, "via": "group"}));
+        }
+        Err(e) => d.emit(json!({"event": "group_error", "error": format!("{e:#}")})),
+    }
+    if joined || changed {
+        group_changed(d, joined);
+    }
+}
+
+/// Connect to the group's online members this device has no pairing with. Normally the
+/// lower id dials, so two members don't dial each other at once; `all` (just joined)
+/// dials every one.
+async fn group_dial(d: &D, all: bool) {
+    let Ok(opts) = d.opts() else { return };
+    let Some(m) = d.group.lock().unwrap().membership.clone() else { return };
+    if !m.certified() {
+        return;
+    }
+    let me = group::device_id(&m.me().to_string());
+    let Ok(list) = group::devices(&opts, &m).await else { return };
+    for dev in list.into_iter().filter(|x| x.online && x.app.is_none() && x.id != me && (all || me < x.id)) {
+        let known = d.peers.lock().unwrap().values().any(|p| p.member.as_deref().is_some_and(|k| group::device_id(k) == dev.id));
+        if known {
+            continue;
+        }
+        let mut local = group_local(d);
+        match Box::pin(group::connect(opts.clone(), &mut local, &dev.id)).await {
+            Ok((s, _, theirs)) => add_group_peer(d, s, local, &theirs),
+            Err(e) => d.emit(json!({"event": "group_connect_failed", "device": dev.name, "error": format!("{e:#}")})),
+        }
+    }
+}
+
+/// The root to sign with: one held here (not `except`), else the security key the client
+/// touched (`signer_prf`).
+fn group_signer(d: &D, req: &Value, except: &[String]) -> Result<RootKey> {
+    if let Some(prf) = str_arg(req, "signer_prf") {
+        let r = RootKey::from_prf(&hex::decode(prf).context("bad key secret")?)?;
+        let st = d.group.lock().unwrap().membership.as_ref().ok_or_else(|| anyhow!("this device isn't in a group"))?.state()?;
+        if !st.is_root(&r.public().id()) {
+            bail!("that security key isn't a root of this group (`hp2p group` lists them)");
+        }
+        return Ok(r);
+    }
+    d.group
+        .lock()
+        .unwrap()
+        .signers()
+        .into_iter()
+        .find(|r| !except.contains(&r.public().id()))
+        .ok_or_else(|| anyhow!("no root here to sign with: touch a security key that is one (the command asks when it needs to)"))
+}
+
+/// Run `f` on this device's group, then save it and pass the news on.
+fn group_edit(d: &D, f: impl FnOnce(&mut GroupHere) -> Result<()>) -> Result<()> {
+    {
+        let mut g = d.group.lock().unwrap();
+        if g.membership.is_none() {
+            bail!("this device isn't in a group yet: pair it with another device, or `hp2p group create`");
+        }
+        f(&mut g)?;
+        g.save()?;
+    }
+    group_changed(d, false);
+    Ok(())
+}
+
+/// A member key from a peer name, "me", a member's name in the group or the start of its key.
+fn group_member(d: &D, who: &str) -> Result<(String, String, bool)> {
+    let g = d.group.lock().unwrap();
+    let m = g.membership.as_ref().ok_or_else(|| anyhow!("this device isn't in a group"))?;
+    if who == "me" {
+        return Ok((m.me().to_string(), m.name.clone(), false));
+    }
+    drop(g);
+    if let Ok(name) = d.resolve(who) {
+        let p = d.peers.lock().unwrap().get(&name).cloned().unwrap();
+        let mem = p.member.ok_or_else(|| anyhow!("{name} hasn't said its group key yet (it does when it next connects)"))?;
+        return Ok((mem, p.hostname.unwrap_or(name), p.record.peer_is_browser));
+    }
+    let st = d.group.lock().unwrap().membership.as_ref().unwrap().state()?;
+    let hits: Vec<_> = st.members.values().filter(|c| c.name == who || (who.len() >= 6 && c.member.starts_with(who))).collect();
+    match hits.as_slice() {
+        [c] => Ok((c.member.clone(), c.name.clone(), c.browser)),
+        [] => bail!("no device {who} here or in the group (`hp2p group` lists them)"),
+        _ => bail!("{who} matches more than one device; use the start of its key"),
+    }
+}
+
+async fn group_cmd(d: D, req: &Value, reply: &mut Reply) -> Result<()> {
+    match str_arg(req, "sub").unwrap_or("status") {
+        "status" => group_status(&d, reply).await,
+        "status_quiet" => {
+            let v = {
+                let g = d.group.lock().unwrap();
+                let roots = g.membership.as_ref().and_then(|m| m.state().ok()).map(|st| st.roster.roots).unwrap_or_default();
+                let held: Vec<String> = g.signers().iter().map(|r| r.public().id()).collect();
+                json!({"local_roots": held, "roots": roots.iter().map(|r| json!({"id": r.key.id(), "label": r.label, "kind": r.kind})).collect::<Vec<_>>()})
+            };
+            reply.send(v).await
+        }
+        "create" => {
+            let already = d.group.lock().unwrap().membership.is_some();
+            if already {
+                bail!("this device is in a group already");
+            }
+            {
+                let mut g = d.group.lock().unwrap();
+                let root = RootKey::generate();
+                let worker = d.opts()?.base();
+                let label = format!("{} key file", hostname());
+                g.membership = Some(Membership::create(&worker, &hostname(), &g.key, &root, &label, "file", false)?);
+                g.roots.push(root);
+                g.save()?;
+            }
+            group_changed(&d, true);
+            reply.msg("made a group with a key file here as its root: devices you pair with join it").await
+        }
+        "add_root" => {
+            let prf = hex::decode(str_arg(req, "prf").ok_or_else(|| anyhow!("touch the key to add"))?).context("bad key secret")?;
+            let new = RootKey::from_prf(&prf)?;
+            let signer = group_signer(&d, req, &[])?;
+            let label = str_arg(req, "label").unwrap_or("security key").to_string();
+            group_edit(&d, |g| g.membership.as_mut().unwrap().add_root(&signer, new.public(), &label, "security-key"))?;
+            reply.msg(format!("added the security key as root {}: it can sign devices in and retire other roots", new.public().id())).await
+        }
+        "retire" => {
+            let which = str_arg(req, "root").ok_or_else(|| anyhow!("usage: hp2p group retire ROOT|file"))?;
+            let st = d.group.lock().unwrap().membership.as_ref().ok_or_else(|| anyhow!("this device isn't in a group"))?.state()?;
+            let ids: Vec<String> = if which == "file" {
+                st.roster.roots.iter().filter(|r| r.kind == "file").map(|r| r.key.id()).collect()
+            } else {
+                st.roster.roots.iter().map(|r| r.key.id()).filter(|id| id.starts_with(which)).collect()
+            };
+            if ids.is_empty() {
+                bail!("no root {which} in this group (`hp2p group` lists them)");
+            }
+            if ids.len() >= st.roster.roots.len() {
+                bail!("that would leave the group with no root: add a security key first (`hp2p group add-key`)");
+            }
+            let signer = group_signer(&d, req, &ids)?;
+            group_edit(&d, |g| {
+                for id in &ids {
+                    g.membership.as_mut().unwrap().retire_root(&signer, id)?;
+                }
+                g.roots.retain(|r| !ids.contains(&r.public().id()));
+                Ok(())
+            })?;
+            reply.msg(format!("retired {}; every member was re-signed by root {}, and the key file is deleted here", ids.join(", "), signer.public().id())).await
+        }
+        "revoke" => {
+            let who = str_arg(req, "who").ok_or_else(|| anyhow!("usage: hp2p group revoke NAME"))?;
+            let (member, name, _) = group_member(&d, who)?;
+            if Some(&member) == d.group.lock().unwrap().membership.as_ref().map(|m| m.me().to_string()).as_ref() {
+                bail!("that's this device: use `hp2p group leave`");
+            }
+            let signer = group_signer(&d, req, &[])?;
+            group_edit(&d, |g| g.membership.as_mut().unwrap().revoke(&signer, &member))?;
+            reply.msg(format!("revoked {name}: every member drops it as soon as it hears (the Worker keeps the list for devices that are offline)")).await
+        }
+        "admit" => {
+            let who = str_arg(req, "who").ok_or_else(|| anyhow!("usage: hp2p group admit NAME|me"))?;
+            let (member, name, browser) = group_member(&d, who)?;
+            let signer = group_signer(&d, req, &[])?;
+            group_edit(&d, |g| g.membership.as_mut().unwrap().admit(&signer, &member, &name, browser))?;
+            if who == "me" {
+                start_group(&d);
+            }
+            reply.msg(format!("signed {name} into the group")).await
+        }
+        "leave" => {
+            let Some(m) = d.group.lock().unwrap().membership.clone() else {
+                return reply.msg("this device isn't in a group").await;
+            };
+            let id = m.lobby_identity();
+            let _ = hp2p::key::forget(&d.opts()?, &id, id.device.as_deref().unwrap_or_default()).await;
+            leave_group_here(&d);
+            reply.msg("left the group: its devices no longer reach this one through it (pairings made with a code stay)").await
+        }
+        "off" | "on" => {
+            let off = str_arg(req, "sub") == Some("off");
+            {
+                let mut c = d.cfg.lock().unwrap();
+                c.no_groups = off;
+                c.save()?;
+            }
+            reply.msg(if off { "this device stays out of groups from now on (a group it's in stays: `hp2p group leave`)" } else { "this device joins and makes groups again" }).await
+        }
+        s => bail!("usage: hp2p group [create|add-key|retire|revoke|admit|leave|off|on], not {s}"),
+    }
+}
+
+async fn group_status(d: &D, reply: &mut Reply) -> Result<()> {
+    let (m, held) = {
+        let g = d.group.lock().unwrap();
+        (g.membership.clone(), g.roots.iter().map(|r| r.public().id()).collect::<Vec<_>>())
+    };
+    let off = d.cfg.lock().unwrap().no_groups;
+    let Some(m) = m else {
+        let text = if off { "not in a group, and staying out of them (`hp2p group on`)" } else { "not in a group yet: the first device this one pairs with starts one (or `hp2p group create`)" };
+        return reply.send(json!({"msg": text, "in_group": false, "local_roots": []})).await;
+    };
+    let st = m.state()?;
+    let online: HashMap<String, bool> = match tokio::time::timeout(Duration::from_secs(5), group::devices(&d.opts()?, &m)).await {
+        Ok(Ok(l)) => l.into_iter().map(|x| (x.id, x.online)).collect(),
+        _ => HashMap::new(),
+    };
+    let peers = d.peers.lock().unwrap().clone();
+    let me = m.me().to_string();
+    let mut lines = vec![format!(
+        "group {} (this device: \"{}\", {})",
+        &st.group[..8],
+        m.name,
+        if st.members.contains_key(&me) { "a member" } else { "waiting for a root to sign it in: `hp2p group admit me` with a security key" }
+    )];
+    lines.push(format!("roots (list v{}):", st.roster.version));
+    for r in &st.roster.roots {
+        let id = r.key.id();
+        lines.push(format!("  {id}  {:<24} {}{}", r.label, r.kind, if held.contains(&id) { ", held here" } else { "" }));
+    }
+    lines.push("members:".into());
+    for c in st.members.values() {
+        let paired = peers.values().find(|p| p.member.as_deref() == Some(&c.member)).map(|p| format!(", paired as {}", p.name)).unwrap_or_default();
+        let on = match online.get(&group::device_id(&c.member)) {
+            Some(true) => ", online",
+            Some(false) => ", offline",
+            None => "",
+        };
+        lines.push(format!(
+            "  {:<24} {}{}{}{}",
+            c.name,
+            &c.member[..10],
+            if c.browser { " browser" } else { "" },
+            if c.member == me { ", this device" } else { on },
+            paired
+        ));
+    }
+    if !st.revoked.is_empty() {
+        lines.push(format!("revoked: {}", st.revoked.len()));
+    }
+    let local_roots: Vec<String> = st.roster.roots.iter().map(|r| r.key.id()).filter(|id| held.contains(id)).collect();
+    reply
+        .send(json!({"msg": lines.join("\n"), "in_group": true, "group": st.group, "local_roots": local_roots,
+            "roots": st.roster.roots.iter().map(|r| json!({"id": r.key.id(), "label": r.label, "kind": r.kind})).collect::<Vec<_>>()}))
+        .await
+}
+
+async fn group_client(args: &[String], pos: &[String]) -> Result<()> {
+    let sub = pos.first().map(String::as_str).unwrap_or("status");
+    // Whether this device holds a root that may sign (not one of `except`).
+    async fn can_sign(except: &[String]) -> Result<(bool, Value)> {
+        let out = request(json!({"cmd": "group", "sub": "status_quiet"}), true).await.ok();
+        let st = match out {
+            Some(o) => o.into_iter().next().unwrap_or_default(),
+            None => Value::Null,
+        };
+        let roots: Vec<String> = st["local_roots"].as_array().cloned().unwrap_or_default().into_iter().filter_map(|v| v.as_str().map(String::from)).collect();
+        Ok((roots.iter().any(|r| !except.iter().any(|e| r.starts_with(e.as_str()))), st))
+    }
+    let mut req = json!({"cmd": "group", "sub": sub});
+    match sub {
+        "" | "status" | "list" => {
+            req["sub"] = json!("status");
+        }
+        "create" | "leave" | "off" | "on" => {}
+        "add-key" => {
+            req["sub"] = json!("add_root");
+            let rp = key_rp(args).await?;
+            let (ok, _) = can_sign(&[]).await?;
+            eprintln!("The security key to add as a root:");
+            req["prf"] = json!(touch_key(&rp)?);
+            req["label"] = json!(opt(args, "--label").unwrap_or_else(|| "security key".into()));
+            if !ok {
+                eprintln!("No root here to sign with. Now a security key that is a root already:");
+                req["signer_prf"] = json!(touch_key(&rp)?);
+            }
+        }
+        "retire" | "revoke" | "admit" => {
+            let Some(arg) = pos.get(1) else { bail!("usage: hp2p group {sub} {}", if sub == "retire" { "ROOT|file" } else { "NAME" }) };
+            if sub == "retire" {
+                req["root"] = json!(arg);
+            } else {
+                req["who"] = json!(arg);
+            }
+            let (ok, st) = can_sign(&[]).await?;
+            let mut ok = ok;
+            if sub == "retire" {
+                // The root that signs can't be one being retired.
+                let retiring: Vec<String> = st["roots"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| if arg == "file" { r["kind"] == "file" } else { r["id"].as_str().is_some_and(|i| i.starts_with(arg.as_str())) })
+                    .filter_map(|r| r["id"].as_str().map(String::from))
+                    .collect();
+                ok = can_sign(&retiring).await?.0;
+            }
+            if !ok || flag(args, "--touch") {
+                let rp = key_rp(args).await?;
+                eprintln!("Signing with a security key that is a root of the group:");
+                req["signer_prf"] = json!(touch_key(&rp)?);
+            }
+        }
+        s => bail!("usage: hp2p group [create|add-key|retire|revoke|admit|leave|off|on], not {s}"),
+    }
+    request(req, true).await?;
     Ok(())
 }
 
@@ -1715,6 +2442,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             request(json!({"cmd": "open", "peer": peer, "port": port.parse::<u16>()?, "listen": opt(&args, "--listen")}), true).await?;
         }
         "key" => key_client(&args, &pos).await?,
+        "group" => group_client(&args, &pos).await?,
         "unpair" | "forget" => {
             let [peer] = pos.as_slice() else { bail!("usage: hp2p unpair NAME (see `hp2p status` for names)") };
             request(json!({"cmd": "forget", "peer": peer}), true).await?;

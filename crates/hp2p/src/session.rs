@@ -243,7 +243,12 @@ impl std::fmt::Debug for PairRecord {
 
 impl PairRecord {
     /// Whether the other device may open `proto` here.
+    /// The group hello ([`crate::group::PROTO`]) is always allowed: it is how a revoked
+    /// device is turned away, so a grant can't switch it off.
     pub fn allows(&self, proto: &str) -> bool {
+        if proto == crate::group::PROTO {
+            return true;
+        }
         match &self.grants {
             None => true,
             Some(g) => g.iter().any(|p| match p.strip_suffix('*') {
