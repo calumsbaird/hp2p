@@ -191,7 +191,8 @@ What it doesn't change:
 - **HTTP proxies.** The CLI sends everything for the Worker through `--proxy URL`, or else `HTTPS_PROXY` (then `ALL_PROXY`), unless `NO_PROXY` names the Worker's host. `http://user:pass@proxy:3128` sends Basic credentials. NTLM, Kerberos and PAC files aren't supported: point hp2p at a local helper such as `px` or `cntlm`. A browser uses its own proxy settings, PAC and sign-in included.
 - **Proxies that inspect TLS** sign with the company's own root certificate. The CLI trusts the system certificate store (and `SSL_CERT_FILE`), so it keeps the relay WebSocket; a browser trusts whatever the machine trusts. The proxy sees only the session's QUIC ciphertext either way: sessions are end to end encrypted inside it, and pairing is SPAKE2, so a proxy that tampers makes pairing fail.
 - **Proxies that break WebSockets** get HTTPS polling, for pairing and for the session.
-- **UDP blocked.** Sessions stay on the Worker relay. Browsers are also offered TURN over TCP and TLS on 443.
+- **UDP blocked.** Sessions start on the Worker relay, then try TURN over TCP (ports 80 and 3478); browsers also use TURN over TLS on 443. The CLI's WebRTC library doesn't do TURN over TLS yet, so where only 443 gets out it stays on the Worker relay.
+- **IPv6.** Installed apps offer their IPv6 addresses for direct paths (iroh and WebRTC), and browsers do already.
 
 ## Telemetry and error reports (optional)
 
