@@ -50,6 +50,8 @@ pub const USER_NAME: &str = "hp2p";
 pub const VISITOR: &str = "visitor";
 
 const HKDF_SALT: &[u8] = b"hp2p-key-v1";
+/// Between an app and the device name in a sealed name.
+const APP_SEP: char = '\u{1f}';
 const NAME_AAD: &[u8] = b"hp2p-key-name";
 /// Longest device name the group keeps.
 pub const MAX_NAME: usize = 120;
@@ -97,6 +99,10 @@ pub struct KeyIdentity {
     /// Unix seconds.
     #[serde(default)]
     pub enrolled_at: u64,
+    /// Which app this device runs for the group, when it isn't the hp2p daemon (e.g.
+    /// `"remote-browser"`). Sealed with the name, so only key holders see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
 }
 
 impl std::fmt::Debug for KeyIdentity {
@@ -117,6 +123,9 @@ pub struct KeyDevice {
     pub id: String,
     /// Its name, if it opened with this key (None if sealed under something else).
     pub name: Option<String>,
+    /// The app it enrolled for; None for the hp2p daemon (see [`KeyIdentity::app`]).
+    #[serde(default)]
+    pub app: Option<String>,
     /// Whether its lobby is open now, so a knock can pair with it.
     pub online: bool,
     /// Unix seconds it was last online.
@@ -141,6 +150,7 @@ impl KeyIdentity {
             name: None,
             grants: None,
             enrolled_at: 0,
+            app: None,
         })
     }
 
@@ -168,10 +178,15 @@ impl KeyIdentity {
         format!("hp2p-key:{}:{dev}:{}", self.group(), hex::encode(self.expand("pair")))
     }
 
-    /// A device name sealed for the Worker to keep: base64url(nonce || ciphertext).
+    /// A device name (and its app, if any) sealed for the Worker to keep:
+    /// base64url(nonce || ciphertext).
     pub fn seal_name(&self, name: &str) -> String {
         use rand::RngCore;
-        let name: String = name.chars().take(MAX_NAME).collect();
+        let name: String = name.chars().take(MAX_NAME).filter(|c| *c != APP_SEP).collect();
+        let name = match &self.app {
+            Some(app) => format!("{app}{APP_SEP}{name}"),
+            None => name,
+        };
         let mut nonce = [0u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let c = ChaCha20Poly1305::new(&self.expand("names").into());
@@ -181,7 +196,17 @@ impl KeyIdentity {
         data_encoding::BASE64URL_NOPAD.encode(&out)
     }
 
-    /// A name sealed by [`Self::seal_name`]; None if it doesn't open with this key.
+    /// A name sealed by [`Self::seal_name`], split into the name and its app; None if it
+    /// doesn't open with this key.
+    pub fn open_name_app(&self, sealed: &str) -> Option<(String, Option<String>)> {
+        let n = self.open_name(sealed)?;
+        Some(match n.split_once(APP_SEP) {
+            Some((app, name)) => (name.to_string(), Some(app.to_string())),
+            None => (n, None),
+        })
+    }
+
+    /// A name sealed by [`Self::seal_name`], as sealed (with the app prefix, if any).
     pub fn open_name(&self, sealed: &str) -> Option<String> {
         let b = data_encoding::BASE64URL_NOPAD.decode(sealed.as_bytes()).ok()?;
         if b.len() < 12 + 16 {
@@ -250,9 +275,11 @@ pub async fn devices(opts: &Options, id: &KeyIdentity) -> Result<Vec<KeyDevice>>
         .unwrap_or_default()
         .into_iter()
         .filter_map(|d| {
+            let opened = d["name"].as_str().and_then(|n| id.open_name_app(n));
             Some(KeyDevice {
                 id: d["id"].as_str()?.to_string(),
-                name: d["name"].as_str().and_then(|n| id.open_name(n)),
+                app: opened.as_ref().and_then(|o| o.1.clone()),
+                name: opened.map(|o| o.0),
                 online: d["online"].as_bool().unwrap_or(false),
                 seen: d["seen"].as_u64().unwrap_or(0),
             })
@@ -481,6 +508,11 @@ mod tests {
         assert_eq!(a.open_name(&s).as_deref(), Some("laptop"));
         assert_eq!(id(2).open_name(&s), None);
         assert_eq!(a.open_name("garbage"), None);
+        let mut rb = id(1);
+        rb.app = Some("remote-browser".into());
+        let s = rb.seal_name("desk");
+        assert_eq!(a.open_name_app(&s), Some(("desk".into(), Some("remote-browser".into()))));
+        assert_eq!(a.open_name_app(&a.seal_name("laptop")), Some(("laptop".into(), None)));
     }
 
     #[test]

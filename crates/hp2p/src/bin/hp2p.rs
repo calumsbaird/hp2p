@@ -1009,7 +1009,7 @@ async fn key_enroll(d: D, req: &Value, reply: &mut Reply) -> Result<()> {
     let opts = d.opts()?;
     let paired = key_peers(&d);
     let list = hp2p::key::devices(&opts, &id).await.unwrap_or_default();
-    for dev in list.iter().filter(|x| x.online && Some(&x.id) != id.device.as_ref() && !paired.contains_key(&x.id)) {
+    for dev in list.iter().filter(|x| x.online && x.app.is_none() && Some(&x.id) != id.device.as_ref() && !paired.contains_key(&x.id)) {
         let label = dev.name.clone().unwrap_or_else(|| dev.id.clone());
         match Box::pin(hp2p::key::connect(opts.clone(), &id, &dev.id, false)).await {
             Ok(s) => {
@@ -1034,8 +1034,9 @@ async fn key_devices(d: &D, req: &Value, reply: &mut Reply) -> Result<()> {
         .map(|x| {
             let me = id.device.as_ref() == Some(&x.id);
             format!(
-                "  {:<24} {}{}{}",
+                "  {:<24} {}{}{}{}",
                 x.name.clone().unwrap_or_else(|| "(unreadable name)".into()),
+                x.app.as_ref().map(|a| format!("[{a}] ")).unwrap_or_default(),
                 if x.online { "online" } else { "offline" },
                 if me { ", this device" } else { "" },
                 paired.get(&x.id).map(|n| format!(", paired as {n}")).unwrap_or_default()
@@ -1056,7 +1057,8 @@ async fn key_connect(d: &D, req: &Value, reply: &mut Reply) -> Result<()> {
         .filter(|x| id.device.as_ref() != Some(&x.id))
         .filter(|x| match want {
             Some(w) => x.name.as_deref() == Some(w) || (w.len() >= 4 && x.id.starts_with(w)),
-            None => x.online && !paired.contains_key(&x.id),
+            // Devices of other apps (a remote browser's host) speak their own protocol.
+            None => x.online && !paired.contains_key(&x.id) && x.app.is_none(),
         })
         .collect();
     if targets.is_empty() {

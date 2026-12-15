@@ -955,9 +955,10 @@ async function showKeyDevices() {
   for (const d of list) {
     const li = el("li");
     const who = el("div");
-    who.append(el("span", null, d.name ?? "(a device)"), el("div", "muted small", d.online ? "online" : `offline · last seen ${ago(d.seen * 1000)}`));
+    const status = d.online ? "online" : `offline · last seen ${ago(d.seen * 1000)}`;
+    who.append(el("span", null, d.name ?? "(a device)"), el("div", "muted small", d.app ? `${d.app} · ${status} · open it from its own page` : status));
     const go = el("button", "small", "Connect");
-    go.disabled = !d.online;
+    go.disabled = !d.online || !!d.app;
     go.onclick = () => {
       const keep = $("keyKeep").checked;
       $("keyWrap").hidden = true;
