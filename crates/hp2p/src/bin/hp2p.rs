@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use hp2p::{
-    Invite, InviteSpec, NodeEvent, Options, PairRecord, Session,
+    Invite, InviteSpec, KeyIdentity, NodeEvent, Options, PairRecord, Session,
     demo::{self, ChatOut},
     errors::{self, ErrorReport},
 };
@@ -45,6 +45,12 @@ Everyday:
                                 nobody at this one (default: 1 use, 24h; --uses 0: no limit)
   hp2p invites                  this device's invites, with their codes and links
   hp2p revoke ID                withdraw an invite
+  hp2p key enroll [--name NAME] with a security key (YubiKey): touch it here once, and any
+                                device you touch it on later can reach this one, with no code
+  hp2p key connect [NAME]       touch the key and pair with the key's other devices (or one)
+  hp2p key                      this device's key enrollment and the key's devices
+  hp2p key setup | leave        make the key's hp2p credential (once per key) | stop
+                                (needs libfido2's tools: `apt install fido2-tools`)
   hp2p allow NAME all|PROTO,... which protocols a paired device may use here
                                 (pair and invite take --allow too; default all)
   hp2p status                   paired devices, the route each one uses, and why
@@ -179,6 +185,9 @@ struct Daemon {
     stop: tokio::sync::Notify,
     /// This device's invites by id, kept in invites.json.
     invites: Mutex<HashMap<u32, Invite>>,
+    /// This device's security key enrollment, kept in key.json, and its lobby.
+    key: Mutex<Option<KeyIdentity>>,
+    key_lobby: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 type D = Arc<Daemon>;
@@ -481,6 +490,8 @@ async fn daemon(worker: Option<String>, no_reports: Option<bool>) -> Result<()> 
         events,
         stop: tokio::sync::Notify::new(),
         invites: Mutex::new(load_invites()),
+        key: Mutex::new(load_key()),
+        key_lobby: Mutex::new(None),
     });
     serve(d.clone());
     // Keep each live invite's lobby open; drop the ones that ran out while hp2p was off.
@@ -488,6 +499,8 @@ async fn daemon(worker: Option<String>, no_reports: Option<bool>) -> Result<()> 
     for id in ids {
         tokio::spawn(serve_invite(d.clone(), id));
     }
+    // Enrolled with a security key: keep its lobby open.
+    start_key_lobby(&d);
     // Load saved pairings and keep each one connected.
     let peers_dir = dir.join("peers");
     if let Ok(rd) = std::fs::read_dir(&peers_dir) {
@@ -585,6 +598,11 @@ async fn handle(
         }
         "pair" => pair(d, &req, reply).await,
         "invite" => invite_cmd(d, &req, reply).await,
+        "key_status" => key_status(&d, reply).await,
+        "key_enroll" => key_enroll(d, &req, reply).await,
+        "key_devices" => key_devices(&d, &req, reply).await,
+        "key_connect" => key_connect(&d, &req, reply).await,
+        "key_leave" => key_leave(&d, reply).await,
         "invites" => {
             let mut all: Vec<Invite> = d.invites.lock().unwrap().values().cloned().collect();
             all.sort_by_key(|i| i.created_at);
@@ -829,6 +847,11 @@ async fn pair(d: D, req: &Value, reply: &mut Reply) -> Result<()> {
 
 /// Keep a device that just paired: name it, save it and keep it connected.
 fn add_paired(d: &D, session: Session, want: Option<&str>) -> Result<String> {
+    add_paired_with(d, session, want, true)
+}
+
+/// As [`add_paired`]; with `keep` false the pairing lives in memory only (a visit).
+fn add_paired_with(d: &D, session: Session, want: Option<&str>, keep: bool) -> Result<String> {
     let record = session.pair_record();
     let name = {
         let mut peers = d.peers.lock().unwrap();
@@ -839,7 +862,9 @@ fn add_paired(d: &D, session: Session, want: Option<&str>) -> Result<String> {
         peers.insert(name.clone(), PeerFile { name: name.clone(), hostname: None, record: record.clone() });
         name
     };
-    d.save_peer(&name)?;
+    if keep {
+        d.save_peer(&name)?;
+    }
     d.node.add_session(&name, session);
     Ok(name)
 }
@@ -848,6 +873,322 @@ fn qr_text(link: &str) -> String {
     qrcode::QrCode::new(link.as_bytes())
         .map(|q| q.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build())
         .unwrap_or_default()
+}
+
+// ---------- security keys ----------
+
+fn key_path() -> PathBuf {
+    home().join("key.json")
+}
+
+fn load_key() -> Option<KeyIdentity> {
+    std::fs::read(key_path()).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Visits (a browser that touched the key once) are forgotten after this long offline.
+const VISIT_GONE: Duration = Duration::from_secs(600);
+
+/// (Re)open the lobby of this device's key enrollment, if it has one.
+fn start_key_lobby(d: &D) {
+    if let Some(h) = d.key_lobby.lock().unwrap().take() {
+        h.abort();
+    }
+    let Some(id) = d.key.lock().unwrap().clone() else { return };
+    let h = tokio::spawn(serve_key(d.clone(), id));
+    *d.key_lobby.lock().unwrap() = Some(h);
+}
+
+/// Answer knocks from other key holders until the enrollment ends.
+async fn serve_key(d: D, id: KeyIdentity) {
+    let Ok(opts) = d.opts() else { return };
+    let Ok(mut lobby) = hp2p::key::lobby(&opts, &id) else { return };
+    loop {
+        let knock = match lobby.next().await {
+            Ok(k) => k,
+            Err(e) => {
+                d.emit(json!({"event": "key_lobby_closed", "why": format!("{e:#}")}));
+                return;
+            }
+        };
+        let (d, opts, id) = (d.clone(), opts.clone(), id.clone());
+        tokio::spawn(async move {
+            match Box::pin(hp2p::key::answer(&opts, &id, &knock)).await {
+                Ok(s) => {
+                    // An enrolled device says which it is: name the pairing after it.
+                    let mut want = None;
+                    if let Some(from) = &knock.from
+                        && let Ok(list) = hp2p::key::devices(&opts, &id).await
+                    {
+                        want = list.into_iter().find(|x| &x.id == from).and_then(|x| x.name);
+                    }
+                    let (route, _) = s.current_route();
+                    let keep = !knock.temp;
+                    match add_paired_with(&d, s, want.as_deref(), keep) {
+                        Ok(name) => {
+                            d.emit(json!({"event": "paired", "peer": name, "via": "key", "visit": !keep, "route": route}));
+                            if !keep {
+                                tokio::spawn(forget_visit_later(d.clone(), name));
+                            }
+                        }
+                        Err(e) => d.emit(json!({"event": "key_error", "error": format!("{e:#}")})),
+                    }
+                }
+                Err(e) => {
+                    d.report("key.answer", "pairing", &e);
+                    d.emit(json!({"event": "key_failed", "error": format!("{e:#}")}));
+                }
+            }
+        });
+    }
+}
+
+/// A visit is kept in memory only, and dropped once it has been gone a while.
+async fn forget_visit_later(d: D, name: String) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let Some(info) = d.node.info(&name) else { return };
+        if info.state != hp2p::PeerState::Connected && info.since >= VISIT_GONE {
+            d.peers.lock().unwrap().remove(&name);
+            d.node.remove(&name);
+            d.emit(json!({"event": "visit_ended", "peer": name}));
+            return;
+        }
+    }
+}
+
+/// The key identity a request means: the PRF output the client sent (it touched the key),
+/// else this device's enrollment.
+fn key_identity(d: &D, req: &Value) -> Result<KeyIdentity> {
+    if let (Some(prf), Some(rp)) = (str_arg(req, "prf"), str_arg(req, "rp")) {
+        let bytes = hex::decode(prf).context("bad key secret")?;
+        let worker = d.opts()?.base();
+        let mut id = KeyIdentity::from_prf(&worker, rp, &bytes)?;
+        // The same key as the enrollment: keep its device id.
+        if let Some(cur) = d.key.lock().unwrap().clone()
+            && cur.group() == id.group()
+        {
+            id = cur;
+        }
+        return Ok(id);
+    }
+    d.key.lock().unwrap().clone().ok_or_else(|| anyhow!("usage: this device isn't enrolled with a security key (`hp2p key enroll`)"))
+}
+
+/// Peers paired through the key, by the key device each one is.
+fn key_peers(d: &D) -> HashMap<String, String> {
+    d.peers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(n, p)| Some((p.record.key_device.clone()?, n.clone())))
+        .collect()
+}
+
+async fn key_status(d: &D, reply: &mut Reply) -> Result<()> {
+    let Some(id) = d.key.lock().unwrap().clone() else {
+        return reply.send(json!({"text": "not enrolled with a security key (`hp2p key enroll`)", "enrolled": false})).await;
+    };
+    reply
+        .send(json!({"text": format!("enrolled with a security key as \"{}\" (site {})", id.name.clone().unwrap_or_default(), id.rp_id),
+            "enrolled": true, "rp": id.rp_id, "name": id.name, "device": id.device, "group": id.group()}))
+        .await
+}
+
+async fn key_enroll(d: D, req: &Value, reply: &mut Reply) -> Result<()> {
+    if str_arg(req, "prf").is_none() {
+        bail!("usage: hp2p key enroll (touch the key when it asks)");
+    }
+    let mut id = key_identity(&d, req)?;
+    let name = str_arg(req, "name").map(String::from).unwrap_or_else(hostname);
+    id.enroll(&name, grants_arg(req));
+    write_private(&key_path(), &serde_json::to_vec_pretty(&id)?)?;
+    *d.key.lock().unwrap() = Some(id.clone());
+    start_key_lobby(&d);
+    reply.msg(format!("enrolled as \"{name}\": any device you touch this key on can pair with this one now")).await?;
+    // Pair with the key's other devices that are online now.
+    let opts = d.opts()?;
+    let paired = key_peers(&d);
+    let list = hp2p::key::devices(&opts, &id).await.unwrap_or_default();
+    for dev in list.iter().filter(|x| x.online && x.app.is_none() && Some(&x.id) != id.device.as_ref() && !paired.contains_key(&x.id)) {
+        let label = dev.name.clone().unwrap_or_else(|| dev.id.clone());
+        match Box::pin(hp2p::key::connect(opts.clone(), &id, &dev.id, false)).await {
+            Ok(s) => {
+                let n = add_paired(&d, s, Some(&label))?;
+                reply.msg(format!("paired with {n}")).await?;
+            }
+            Err(e) => reply.msg(format!("couldn't pair with {label}: {e:#}")).await?,
+        }
+    }
+    Ok(())
+}
+
+async fn key_devices(d: &D, req: &Value, reply: &mut Reply) -> Result<()> {
+    let id = key_identity(d, req)?;
+    let list = hp2p::key::devices(&d.opts()?, &id).await?;
+    let paired = key_peers(d);
+    if list.is_empty() {
+        return reply.send(json!({"msg": "no devices have enrolled with this key yet (`hp2p key enroll` on one)", "devices": []})).await;
+    }
+    let lines: Vec<String> = list
+        .iter()
+        .map(|x| {
+            let me = id.device.as_ref() == Some(&x.id);
+            format!(
+                "  {:<24} {}{}{}{}",
+                x.name.clone().unwrap_or_else(|| "(unreadable name)".into()),
+                x.app.as_ref().map(|a| format!("[{a}] ")).unwrap_or_default(),
+                if x.online { "online" } else { "offline" },
+                if me { ", this device" } else { "" },
+                paired.get(&x.id).map(|n| format!(", paired as {n}")).unwrap_or_default()
+            )
+        })
+        .collect();
+    reply.send(json!({"msg": format!("devices enrolled with this key:\n{}", lines.join("\n")), "devices": list})).await
+}
+
+async fn key_connect(d: &D, req: &Value, reply: &mut Reply) -> Result<()> {
+    let id = key_identity(d, req)?;
+    let opts = d.opts()?;
+    let list = hp2p::key::devices(&opts, &id).await?;
+    let paired = key_peers(d);
+    let want = str_arg(req, "target");
+    let targets: Vec<_> = list
+        .into_iter()
+        .filter(|x| id.device.as_ref() != Some(&x.id))
+        .filter(|x| match want {
+            Some(w) => x.name.as_deref() == Some(w) || (w.len() >= 4 && x.id.starts_with(w)),
+            // Devices of other apps (a remote browser's host) speak their own protocol.
+            None => x.online && !paired.contains_key(&x.id) && x.app.is_none(),
+        })
+        .collect();
+    if targets.is_empty() {
+        return match want {
+            Some(w) => bail!("no device called {w} has enrolled with this key (`hp2p key` lists them)"),
+            None => reply.msg("nothing new to pair with: every online device of this key is paired already").await,
+        };
+    }
+    for dev in targets {
+        let label = dev.name.clone().unwrap_or_else(|| dev.id.clone());
+        if let Some(n) = paired.get(&dev.id) {
+            reply.msg(format!("{label} is paired already, as {n}")).await?;
+            continue;
+        }
+        reply.msg(format!("pairing with {label}...")).await?;
+        match Box::pin(hp2p::key::connect(opts.clone(), &id, &dev.id, false)).await {
+            Ok(s) => {
+                let (route, _) = s.current_route();
+                let n = add_paired(d, s, Some(&label))?;
+                reply.msg(format!("paired with {n} (now on {route}); it reconnects by itself from now on")).await?;
+            }
+            Err(e) => reply.msg(format!("couldn't pair with {label}: {e:#}")).await?,
+        }
+    }
+    Ok(())
+}
+
+async fn key_leave(d: &D, reply: &mut Reply) -> Result<()> {
+    let Some(id) = d.key.lock().unwrap().take() else {
+        return reply.msg("this device isn't enrolled with a security key").await;
+    };
+    if let Some(h) = d.key_lobby.lock().unwrap().take() {
+        h.abort();
+    }
+    let _ = std::fs::remove_file(key_path());
+    if let Some(dev) = &id.device {
+        let _ = hp2p::key::forget(&d.opts()?, &id, dev).await;
+    }
+    reply.msg("left: other devices can't pair with this one through the key any more (pairings already made stay; `hp2p unpair` ends them)").await
+}
+
+/// The relying party for the key: `--rp`, else the enrollment's, else the Worker's.
+async fn key_rp(args: &[String]) -> Result<String> {
+    if let Some(rp) = opt(args, "--rp") {
+        return Ok(rp);
+    }
+    if let Ok(out) = request(json!({"cmd": "key_status"}), true).await
+        && let Some(rp) = out.iter().find_map(|v| v["rp"].as_str().map(String::from))
+    {
+        return Ok(rp);
+    }
+    let cfg = Config::load();
+    let worker = if cfg.worker.is_empty() { DEFAULT_WORKER.to_string() } else { cfg.worker };
+    hp2p::key::rp_id(&Options::new(worker)).await
+}
+
+/// Ask the security key for hp2p's secret (its PIN, then a touch). Offers to make the
+/// credential when the key has none.
+fn touch_key(rp: &str) -> Result<String> {
+    if let Ok(h) = std::env::var("HP2P_INSECURE_TEST_PRF") {
+        eprintln!("hp2p: using HP2P_INSECURE_TEST_PRF instead of a security key (tests only)");
+        return Ok(h);
+    }
+    eprintln!("Security key: enter its PIN if asked, then touch it when it blinks.");
+    match hp2p::key::fido2::derive(rp) {
+        Ok(s) => Ok(hex::encode(s)),
+        Err(e) if format!("{e:#}").contains("no hp2p credential") => {
+            eprint!("This key has no hp2p credential for {rp} yet. Make one now? [y/N] ");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            if !line.trim().eq_ignore_ascii_case("y") {
+                bail!("usage: no credential made; `hp2p key setup` makes one");
+            }
+            eprintln!("Making it: PIN, then touch. Then once more to read the secret.");
+            hp2p::key::fido2::create(rp)?;
+            Ok(hex::encode(hp2p::key::fido2::derive(rp)?))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn key_client(args: &[String], pos: &[String]) -> Result<()> {
+    let sub = pos.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "" | "status" => {
+            let out = request(json!({"cmd": "key_status"}), true).await?;
+            for v in &out {
+                if let Some(t) = v["text"].as_str() {
+                    println!("{t}");
+                }
+            }
+            if out.iter().any(|v| v["enrolled"] == json!(true)) {
+                request(json!({"cmd": "key_devices"}), true).await?;
+            }
+        }
+        "setup" => {
+            let rp = key_rp(args).await?;
+            if std::env::var("HP2P_INSECURE_TEST_PRF").is_err() {
+                eprintln!("Checking the key for an hp2p credential for {rp} first: PIN, then touch.");
+                if hp2p::key::fido2::has_credential(&rp)? {
+                    println!("This key is set up for {rp} already. (Making another would change its secret and cut off every enrolled device.)");
+                    return Ok(());
+                }
+                eprintln!("Making it: PIN, then touch.");
+                hp2p::key::fido2::create(&rp)?;
+            }
+            println!("Set up for {rp}. Next: `hp2p key enroll` on each device you want to reach.");
+        }
+        "enroll" => {
+            let rp = key_rp(args).await?;
+            let prf = touch_key(&rp)?;
+            request(json!({"cmd": "key_enroll", "prf": prf, "rp": rp, "name": opt(args, "--name"), "allow": opt(args, "--allow")}), true)
+                .await?;
+        }
+        "devices" | "list" | "connect" => {
+            let enrolled = request(json!({"cmd": "key_status"}), true).await?.iter().any(|v| v["enrolled"] == json!(true));
+            let mut req = json!({"cmd": if sub == "connect" { "key_connect" } else { "key_devices" }, "target": pos.get(1)});
+            if !enrolled || flag(args, "--touch") {
+                let rp = key_rp(args).await?;
+                req["prf"] = json!(touch_key(&rp)?);
+                req["rp"] = json!(rp);
+            }
+            request(req, true).await?;
+        }
+        "leave" => {
+            request(json!({"cmd": "key_leave"}), true).await?;
+        }
+        s => bail!("usage: hp2p key [enroll|connect|devices|setup|leave], not {s}"),
+    }
+    Ok(())
 }
 
 // ---------- invites ----------
@@ -1180,7 +1521,7 @@ fn opt(args: &[String], name: &str) -> Option<String> {
 
 /// Positional arguments after the command, skipping options and their values.
 fn positional(args: &[String]) -> Vec<String> {
-    let with_value = ["--worker", "--name", "--dir", "--listen", "--uses", "--expires", "--words", "--allow"];
+    let with_value = ["--worker", "--name", "--dir", "--listen", "--uses", "--expires", "--words", "--allow", "--rp"];
     let mut out = vec![];
     let mut i = 2;
     while i < args.len() {
@@ -1373,6 +1714,7 @@ async fn run(args: Vec<String>) -> Result<()> {
             let [peer, port] = pos.as_slice() else { bail!("usage: hp2p open PEER PORT [--listen ADDR]") };
             request(json!({"cmd": "open", "peer": peer, "port": port.parse::<u16>()?, "listen": opt(&args, "--listen")}), true).await?;
         }
+        "key" => key_client(&args, &pos).await?,
         "unpair" | "forget" => {
             let [peer] = pos.as_slice() else { bail!("usage: hp2p unpair NAME (see `hp2p status` for names)") };
             request(json!({"cmd": "forget", "peer": peer}), true).await?;

@@ -123,6 +123,7 @@
   </figure>
   <ul>
     <li><b>Pairing code.</b> A one-time password for SPAKE2, so someone who sees the code's number, the Worker included, can't recover the key, and a guesser gets one try. From the shared key both devices derive the room id and swap their device keys encrypted.</li>
+    <li><b>Security key.</b> A YubiKey's PRF (<code>hmac-secret</code>) gives the same 32 secret bytes in any browser and in the app, after its PIN and a touch. From them come a token that lets you into your key's group on the Worker, and a SPAKE2 password per device, which the Worker never sees. So touching the key pairs you with your enrolled devices like a code would, and the Worker can't do it in your place. Anyone who has had the secret can pair with your devices, so touch the key only on computers you'd type a pairing code on.</li>
     <li><b>Pinned keys.</b> Each device stores the other's Ed25519 key. Reconnecting later needs no code, and only that device is accepted. A saved pairing holds this device's private key, so treat it like a password.</li>
     <li><b>Session encryption.</b> QUIC with TLS 1.3, offering X25519MLKEM768 first. The Connection page shows which exchange a session used, on its Traffic tab.</li>
     <li><b>Carriers.</b> The Worker relay, TURN and WebRTC's DTLS each wrap QUIC packets that are already encrypted. WebRTC's DTLS is the browser's own and classical, which is fine because it only wraps.</li>

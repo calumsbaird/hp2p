@@ -1,7 +1,7 @@
 // Demo page glue. All networking, pairing and encryption is the Rust library compiled to
 // WebAssembly (pkg/hp2p.js); this file only draws the page, keeps saved pairings and
 // builds the debug report.
-import init, { host, join, reconnect, qr_svg, version, report_error, set_error_reports, create_invite, invite_from_json } from "./pkg/hp2p.js";
+import init, { host, join, reconnect, qr_svg, version, report_error, set_error_reports, create_invite, invite_from_json, key_webauthn, key_rp_id, key_from_prf } from "./pkg/hp2p.js";
 import { createConnView } from "./conn-view.js";
 import { checkNat, checkTurn } from "./netcheck.js";
 
@@ -263,7 +263,7 @@ function refresh() {
     const key = `${rec.peer_device}|${rec.last_route}|${rec.last_state}`;
     if (key !== refresh.saved) {
       refresh.saved = key;
-      savePairing(rec);
+      if (sessionKeep) savePairing(rec);
       if (rec.peer_device) $("peerDevice").textContent = ` (${rec.peer_device})`;
     }
   } catch {}
@@ -640,11 +640,11 @@ function renderSaved() {
 }
 
 function busy(on) {
-  for (const id of ["hostBtn", "joinBtn", "codeIn", "noWebrtc"]) $(id).disabled = on;
+  for (const id of ["hostBtn", "joinBtn", "codeIn", "noWebrtc", "keyBtn"]) $(id).disabled = on;
   $("saved").querySelectorAll("button").forEach((b) => (b.disabled = on));
 }
 
-async function start(connect, name) {
+async function start(connect, name, keep = true) {
   options = { webrtc: !$("noWebrtc").checked };
   busy(true);
   $("pairError").hidden = true;
@@ -667,14 +667,17 @@ async function start(connect, name) {
     busy(false);
     return;
   }
-  attach(session, name);
+  attach(session, name, keep);
 }
 
 // Wire a connected session into the page (a new pairing, a saved one, or a reconnect).
-function attach(s, name) {
+// `keep` false: a visit through a security key, which this browser doesn't save.
+let sessionKeep = true;
+function attach(s, name, keep = true) {
   session = s;
+  sessionKeep = keep;
   const rec = JSON.parse(session.pair_record());
-  savePairing(rec, name);
+  if (keep) savePairing(rec, name);
   history.replaceState(null, "", location.pathname + location.search); // drop the used code
   $("pairStart").hidden = $("hosting").hidden = $("savedWrap").hidden = true;
   $("pairedInfo").hidden = false;
@@ -726,7 +729,7 @@ async function resume(why) {
   if (next) {
     log("the other device reconnected");
     resume.on = false;
-    attach(next);
+    attach(next, undefined, sessionKeep);
     return;
   }
   old.close().catch(() => {});
@@ -739,7 +742,7 @@ async function resume(why) {
       const s = await reconnect("", rec, log, options.webrtc);
       log("reconnected");
       resume.on = false;
-      attach(s);
+      attach(s, undefined, sessionKeep);
       return;
     } catch (e) {
       log(`reconnect failed: ${e.message ?? e}; next try in ${Math.round(wait / 1000)} s`);
@@ -797,6 +800,132 @@ $("joinForm").onsubmit = (e) => {
     pageStep("this", "worker", "join · PAKE messages through the mailbox (it can't read them)", "relay");
   }
 };
+// ---------- security keys ----------
+// The key's PRF (WebAuthn's prf extension; hmac-secret on the key) gives the same 32 bytes
+// here as in the hp2p app. The library derives everything from them; the page holds them
+// for this visit only. See crates/hp2p/src/key.rs.
+
+const te = new TextEncoder();
+const randomBytes = (n) => crypto.getRandomValues(new Uint8Array(n));
+let keyRp = null;
+let theKey = null; // Hp2pKey, for this visit
+async function rpId() {
+  keyRp ??= params.get("rp") ?? (await key_rp_id(WORKER));
+  return keyRp;
+}
+function keyError(e) {
+  const m = e?.name === "NotAllowedError"
+    ? "The key didn't answer (cancelled, timed out, or it has no hp2p credential for this site yet: Set up a key)."
+    : e?.name === "SecurityError"
+      ? `This page can't use security keys for ${keyRp} (the site has to be ${keyRp} or under it).`
+      : e?.message ?? String(e);
+  $("pairError").textContent = m;
+  $("pairError").hidden = false;
+  log(`security key: ${m}`);
+}
+const webauthn = () => JSON.parse(key_webauthn());
+
+async function touchKey() {
+  if (!window.PublicKeyCredential || !navigator.credentials) throw new Error("This browser can't use security keys.");
+  const k = webauthn();
+  const cred = await navigator.credentials.get({
+    publicKey: {
+      challenge: randomBytes(32),
+      rpId: await rpId(),
+      userVerification: "required",
+      allowCredentials: [],
+      timeout: 120000,
+      extensions: { prf: { eval: { first: te.encode(k.prf_input) } } },
+    },
+  });
+  const out = cred.getClientExtensionResults().prf?.results?.first;
+  if (!out) throw new Error("This browser didn't get a secret from the key (no PRF support). Try Chrome, Edge or Firefox, or the hp2p app.");
+  return key_from_prf(WORKER, keyRp, new Uint8Array(out));
+}
+
+async function showKeyDevices() {
+  const list = JSON.parse(await theKey.devices());
+  $("keyWrap").hidden = false;
+  $("keySetup").hidden = true;
+  $("keyDevices").hidden = false;
+  const ul = $("keyList");
+  ul.textContent = "";
+  $("keyNote").textContent = list.length
+    ? "Devices enrolled with this key. Connecting pairs this browser with one, end to end: the Worker can't."
+    : "No devices have enrolled with this key yet: run `hp2p key enroll` on one.";
+  for (const d of list) {
+    const li = el("li");
+    const who = el("div");
+    const status = d.online ? "online" : `offline · last seen ${ago(d.seen * 1000)}`;
+    who.append(el("span", null, d.name ?? "(a device)"), el("div", "muted small", d.app ? `${d.app} · ${status} · open it from its own page` : status));
+    const go = el("button", "small", "Connect");
+    go.disabled = !d.online || !!d.app;
+    go.onclick = () => {
+      const keep = $("keyKeep").checked;
+      $("keyWrap").hidden = true;
+      start(() => theKey.connect(d.id, keep, log, options.webrtc), d.name ?? undefined, keep);
+    };
+    li.append(who, go);
+    ul.append(li);
+  }
+}
+
+$("keyBtn").onclick = async () => {
+  $("pairError").hidden = true;
+  $("keyBtn").disabled = true;
+  try {
+    setStatus("pairing", "Touch your security key");
+    theKey = await touchKey();
+    log("security key: got its secret");
+    await showKeyDevices();
+    setStatus("idle", "Not connected");
+  } catch (e) {
+    setStatus("idle", "Not connected");
+    keyError(e);
+  } finally {
+    $("keyBtn").disabled = false;
+  }
+};
+$("keySetupLink").onclick = (e) => {
+  e.preventDefault();
+  $("keyWrap").hidden = false;
+  $("keyDevices").hidden = true;
+  $("keySetup").hidden = false;
+};
+$("keyMake").onclick = async () => {
+  $("pairError").hidden = true;
+  $("keyMake").disabled = true;
+  try {
+    const k = webauthn();
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: randomBytes(32),
+        rp: { id: await rpId(), name: "hp2p" },
+        user: { id: te.encode(k.user_id), name: k.user_name, displayName: k.user_name },
+        pubKeyCredParams: [
+          { type: "public-key", alg: -7 },
+          { type: "public-key", alg: -8 },
+          { type: "public-key", alg: -257 },
+        ],
+        authenticatorSelection: { authenticatorAttachment: "cross-platform", residentKey: "required", requireResidentKey: true, userVerification: "required" },
+        hints: ["security-key"],
+        timeout: 120000,
+        extensions: { prf: {} },
+      },
+    });
+    if (cred.getClientExtensionResults().prf?.enabled === false) {
+      throw new Error("This key can't make secrets (no hmac-secret), so it can't be used with hp2p.");
+    }
+    toast("Key set up");
+    theKey = await touchKey();
+    await showKeyDevices();
+  } catch (e) {
+    keyError(e);
+  } finally {
+    $("keyMake").disabled = false;
+  }
+};
+
 // ---------- invites ----------
 // Each live invite waits here for devices to redeem it, while the page is open.
 

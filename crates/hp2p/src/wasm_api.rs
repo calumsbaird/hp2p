@@ -498,3 +498,56 @@ impl Hp2pInvite {
         crate::invite::revoke(&self.opts, &inv).await.map_err(err)
     }
 }
+
+/// What the page passes to WebAuthn for security keys: `{prf_input, user_id, user_name}`
+/// (strings; `user_id` is the credential's user handle as text). See [`crate::key`].
+#[wasm_bindgen]
+pub fn key_webauthn() -> String {
+    serde_json::json!({
+        "prf_input": crate::key::PRF_INPUT,
+        "user_id": String::from_utf8_lossy(crate::key::USER_ID),
+        "user_name": crate::key::USER_NAME,
+    })
+    .to_string()
+}
+
+/// The WebAuthn relying party id the Worker uses for security keys.
+#[wasm_bindgen]
+pub async fn key_rp_id(worker: String) -> Result<String, JsError> {
+    crate::key::rp_id(&opts(worker, None)).await.map_err(err)
+}
+
+/// A security key's secret, as this page holds it for one visit (never stored).
+#[wasm_bindgen]
+pub struct Hp2pKey {
+    id: crate::KeyIdentity,
+}
+
+/// From the 32 bytes WebAuthn's `prf` extension gave (`results.first`).
+#[wasm_bindgen]
+pub fn key_from_prf(worker: String, rp_id: String, prf: Vec<u8>) -> Result<Hp2pKey, JsError> {
+    Ok(Hp2pKey { id: crate::KeyIdentity::from_prf(&worker, &rp_id, &prf).map_err(err)? })
+}
+
+#[wasm_bindgen]
+impl Hp2pKey {
+    /// The devices enrolled with the key, as JSON: `[{id, name, online, seen}]`.
+    pub async fn devices(&self) -> Result<String, JsError> {
+        let o = opts(self.id.worker.clone(), None);
+        let list = crate::key::devices(&o, &self.id).await.map_err(|e| reported(&self.id.worker, "key.devices", "pairing", e))?;
+        Ok(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+    }
+
+    /// Pair with device `dev` of the key. `keep`: this page will keep the pairing (else
+    /// the device forgets it once the page has been gone a while).
+    pub async fn connect(&self, dev: String, keep: bool, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
+        let o = opts(self.id.worker.clone(), webrtc);
+        let s = crate::key::connect(o, &self.id, &dev, !keep).await.map_err(|e| reported(&self.id.worker, "key.connect", "pairing", e))?;
+        Ok(wrap(s, on_event))
+    }
+
+    /// The group's public id (for display and tests).
+    pub fn group(&self) -> String {
+        self.id.group()
+    }
+}

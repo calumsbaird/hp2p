@@ -7,6 +7,7 @@
 pub mod device;
 pub mod netinfo;
 pub mod invite;
+pub mod key;
 pub mod node;
 pub mod pairing;
 pub mod poll;
@@ -40,6 +41,7 @@ pub const DEFAULT_WORKER: &str = match option_env!("HP2P_DEFAULT_WORKER") {
 pub const USER_AGENT: &str = concat!("hp2p/", env!("CARGO_PKG_VERSION"), " (+https://github.com/calumsbaird/hp2p)");
 
 pub use invite::{Invite, InviteSpec, Lobby, Ticket};
+pub use key::{KeyDevice, KeyIdentity};
 pub use node::{Datagram, Incoming, Node, NodeEvent, PeerInfo, PeerState};
 pub use session::{Hosting, IceServer, Options, PairRecord, Session, host, join, reconnect};
 

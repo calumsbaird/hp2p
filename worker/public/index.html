@@ -42,6 +42,10 @@
           <button id="joinBtn">Join</button>
         </form>
       </div>
+      <div class="keyrow">
+        <button id="keyBtn" title="Touch your YubiKey (or another FIDO2 security key) to reach the devices you enrolled with it">Use my security key</button>
+        <a href="#key-setup" class="small" id="keySetupLink">Set up a key</a>
+      </div>
       <label class="check"><input type="checkbox" id="noWebrtc"> Stay on the relay</label>
       <p class="small"><a href="#invites" id="inviteLink">Make an invite</a> <span class="muted">to pair a device you aren't next to.</span></p>
 
@@ -74,6 +78,19 @@
         <p class="muted small">On a Linux machine, this installs the app and joins:</p>
         <div class="cmd"><code class="mono small" id="linuxJoin"></code><button class="ghost small" data-copy="linuxJoin">Copy</button></div>
         <p class="muted small waiting"><span class="spinner"></span> Waiting for the other device</p>
+      </div>
+    </div>
+    <div id="keyWrap" hidden>
+      <h3 id="key-setup">Security key</h3>
+      <div id="keySetup" hidden>
+        <p class="small">A key needs setting up once: this makes an hp2p credential on it, with a secret only the key holds (it asks for the key's PIN, then a touch). Then <code class="mono">hp2p key enroll</code> on each device you want to reach, and touch the key on any computer to reach them.</p>
+        <p class="small muted">If this key is set up already, setting it up again changes its secret, and every enrolled device has to enroll again. "Use my security key" tells you whether it is.</p>
+        <button id="keyMake">Set up this key</button>
+      </div>
+      <div id="keyDevices" hidden>
+        <p class="small muted" id="keyNote"></p>
+        <ul class="saved" id="keyList"></ul>
+        <label class="check small"><input type="checkbox" id="keyKeep"> Keep these pairings on this browser (only on your own computer)</label>
       </div>
     </div>
     <div id="pairedInfo" hidden>
