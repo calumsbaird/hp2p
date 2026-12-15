@@ -53,6 +53,13 @@ bin="$dir/hp2p"
 echo "Installed $("$bin" --version) to $bin"
 case ":$PATH:" in *":$dir:"*) cmd=hp2p ;; *) cmd="$bin"; echo "Add $dir to your PATH to run it as hp2p." ;; esac
 
+# hp2p already running here: restart it on the build just installed (an old daemon may use
+# Worker routes that are gone). A stale socket with nothing behind it starts nothing.
+state="${HP2P_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/hp2p}"
+if [ -S "$state/hp2p.sock" ] && [ "${1:-}" != "pair" ]; then
+  "$bin" ping >/dev/null 2>&1 || true
+fi
+
 flags=""
 if [ -n "${HP2P_NO_REPORTS:-}" ] && [ "${HP2P_NO_REPORTS}" != 0 ]; then flags="--no-reports"; fi
 

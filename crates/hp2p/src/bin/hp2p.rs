@@ -646,7 +646,7 @@ async fn handle(
     mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
 ) -> Result<()> {
     match str_arg(&req, "cmd").unwrap_or("") {
-        "ping" => reply.send(json!({"pong": true})).await,
+        "ping" => reply.send(json!({"pong": true, "build": BUILD})).await,
         "down" => {
             reply.msg("hp2p stopped").await?;
             d.stop.notify_one();
@@ -2295,7 +2295,96 @@ fn start_daemon(worker: Option<&str>, no_reports: Option<bool>) -> Result<()> {
     Ok(())
 }
 
+/// This build: its commit in released binaries, else the crate version. A daemon that
+/// answers `ping` with another build (or none, from before builds were reported) is
+/// restarted on this one, since an old daemon may call Worker routes that are gone.
+const BUILD: &str = match option_env!("HP2P_COMMIT") {
+    Some(c) => c,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+/// The build the running daemon reports, "" for one too old to say, None if none answers.
+async fn running_build() -> Option<String> {
+    let ask = async {
+        let s = UnixStream::connect(socket_path()).await.ok()?;
+        let (r, mut w) = s.into_split();
+        w.write_all(b"{\"cmd\":\"ping\"}\n").await.ok()?;
+        let mut lines = BufReader::new(r).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            let v: Value = serde_json::from_str(&l).ok()?;
+            if v.get("pong").is_some() {
+                return Some(v["build"].as_str().unwrap_or("").to_string());
+            }
+        }
+        None
+    };
+    tokio::time::timeout(Duration::from_secs(3), ask).await.ok().flatten()
+}
+
+fn service_unit() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .join("systemd/user/hp2p.service")
+}
+
+/// Released builds only: if the running daemon is another build, restart it on this one
+/// (through systemd when hp2p runs as the user service, else by stopping and starting it).
+async fn restart_if_stale() -> Result<()> {
+    if option_env!("HP2P_COMMIT").is_none() {
+        return Ok(());
+    }
+    let Some(running) = running_build().await else { return Ok(()) };
+    if running == BUILD {
+        return Ok(());
+    }
+    let was = if running.is_empty() { "An older hp2p".to_string() } else { format!("hp2p {running}") };
+    eprintln!("{was} was running; restarting it on this version ({BUILD}).");
+    let systemd = service_unit().exists()
+        && std::process::Command::new("systemctl")
+            .args(["--user", "restart", "hp2p.service"])
+            .status()
+            .is_ok_and(|s| s.success());
+    if !systemd {
+        let _ = request_raw(json!({"cmd": "down"})).await;
+        for _ in 0..50 {
+            if UnixStream::connect(socket_path()).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        start_daemon(None, None)?;
+    }
+    for _ in 0..50 {
+        if running_build().await.as_deref() == Some(BUILD) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("hp2p didn't restart on this version; run `hp2p down`, then try again (log: {})", home().join("daemon.log").display())
+}
+
+/// Send one request and wait for it to finish, printing nothing.
+async fn request_raw(req: Value) -> Result<()> {
+    let s = UnixStream::connect(socket_path()).await?;
+    let (r, mut w) = s.into_split();
+    let mut line = serde_json::to_vec(&req)?;
+    line.push(b'\n');
+    w.write_all(&line).await?;
+    let mut lines = BufReader::new(r).lines();
+    while let Some(l) = lines.next_line().await? {
+        if serde_json::from_str::<Value>(&l)?.get("done").is_some() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn connect(autostart: bool) -> Result<UnixStream> {
+    if autostart {
+        restart_if_stale().await?;
+    }
     if let Ok(s) = UnixStream::connect(socket_path()).await {
         return Ok(s);
     }
@@ -2509,6 +2598,7 @@ async fn run(args: Vec<String>) -> Result<()> {
                 }
                 return res;
             }
+            restart_if_stale().await?;
             if UnixStream::connect(socket_path()).await.is_ok() {
                 if let Some(w) = worker {
                     bail!("hp2p is already running; stop it with `hp2p down`, then run `hp2p up --worker {w}`");
@@ -2541,6 +2631,8 @@ async fn run(args: Vec<String>) -> Result<()> {
         "down" => {
             request(json!({"cmd": "down"}), false).await?;
         }
+        // For install.sh: restart a running daemon that is another build; start nothing.
+        "ping" => restart_if_stale().await?,
         "doctor" => doctor().await?,
         "pair" => {
             request(json!({"cmd": "pair", "code": pos.first(), "name": opt(&args, "--name"), "allow": opt(&args, "--allow"), "group": opt(&args, "--group")}), true).await?;
