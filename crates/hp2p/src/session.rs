@@ -24,11 +24,12 @@ use web_time::Instant;
 
 use crate::{
     invite::{Invite, InviteSpec, Lobby, Ticket},
+    netinfo::{NetInfo, Step},
     pairing::{AnyMailbox, Paired, PollMailbox},
     poll::{POLL_TRANSPORT_ID, PollRelay, poll_transport_addr},
     platform::{self, RtcPeer},
     report::{ConnState, ConnectionReport, IceSummary, PairStat, RouteState},
-    signal::{self, MAX_PROTO_NAME, STREAM_APP, STREAM_HELLO, STREAM_PROTO, STREAM_SIGNAL, SignalMsg},
+    signal::{self, MAX_PROTO_NAME, STREAM_APP, STREAM_HELLO, STREAM_NETINFO, STREAM_PROTO, STREAM_SIGNAL, SignalMsg},
     transport::{DataChannelTransport, WEBRTC_TRANSPORT_ID, webrtc_transport_addr},
 };
 
@@ -324,6 +325,8 @@ struct Setup {
     /// The report as it stood when the connection came up (routes tried so far).
     report: ConnectionReport,
     polling: bool,
+    /// Installed apps: this device's network, from the STUN probe.
+    net: Option<NetInfo>,
 }
 
 /// How long the joiner waits for the host to answer before giving up on this try.
@@ -389,9 +392,49 @@ struct Ctx {
     /// ICE servers, kept while their TURN credentials are fresh, so a retry every few
     /// seconds doesn't ask the Worker (and Cloudflare's TURN API) each time.
     ice: Arc<Mutex<Option<(Instant, Vec<IceServer>, String)>>>,
+    /// The steps this session took, for the sequence diagram. This device only.
+    timeline: Arc<Mutex<Vec<Step>>>,
+    /// This device's network, and the other device's as it said.
+    net: Arc<Mutex<Option<NetInfo>>>,
+    peer_net: Arc<Mutex<Option<NetInfo>>>,
+    /// The latest WebRTC attempt's SDPs (local, remote) and candidate pairs, with addresses,
+    /// for this device's own page.
+    sdps: Arc<Mutex<Option<(String, String)>>>,
+    pairs: Arc<Mutex<Vec<PairStat>>>,
 }
 
+/// "1 candidate", "3 candidates".
+fn candidates_n(sdp: &str) -> String {
+    match crate::netinfo::candidates(sdp).len() {
+        1 => "1 candidate".into(),
+        n => format!("{n} candidates"),
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+fn epoch_ms() -> f64 {
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+}
+
+/// Steps kept: the first ones (how the session came up), then the latest.
+const TIMELINE_HEAD: usize = 60;
+const TIMELINE_MAX: usize = 200;
+
 impl Ctx {
+    /// Note a step for the sequence diagram: `from` and `to` are "this", "worker", "stun",
+    /// "turn" or "peer"; `kind` is how to draw it (see [`Step`]).
+    fn step(&self, from: &str, to: &str, label: impl Into<String>, kind: &str) {
+        self.step_at(epoch_ms(), from, to, label, kind);
+    }
+
+    fn step_at(&self, at: f64, from: &str, to: &str, label: impl Into<String>, kind: &str) {
+        let mut t = self.timeline.lock().unwrap();
+        if t.len() >= TIMELINE_MAX {
+            t.remove(TIMELINE_HEAD);
+        }
+        t.push(Step { at, from: from.into(), to: to.into(), label: label.into(), kind: kind.into() });
+    }
+
     fn event(&self, s: impl Into<String>) {
         let s = s.into();
         tracing::info!("{s}");
@@ -408,6 +451,7 @@ impl Ctx {
             (from, r.transition(to, why.clone()))
         };
         if moved {
+            self.step("this", "this", format!("state: {}", to.as_str()), "note");
             let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
             self.event(format!("state: {from} -> {}{why}", to.as_str()));
             self.changed.notify_one();
@@ -611,6 +655,10 @@ impl Session {
             Err(e) => return Err(anyhow::Error::from(e).context("binding endpoint")),
         };
         #[cfg(not(target_family = "wasm"))]
+        let net = probe.as_ref().map(|p| p.net_info());
+        #[cfg(target_family = "wasm")]
+        let net: Option<NetInfo> = None;
+        #[cfg(not(target_family = "wasm"))]
         if let Some(probe) = probe {
             public_lookup(&opts, &endpoint, probe, proxy.is_some(), public.clone()).await;
         }
@@ -699,14 +747,15 @@ impl Session {
                 c.close(1u32.into(), b"not paired");
             }
         };
-        let setup = Setup { opts, sk, paired, record, endpoint, transport, room_url, public, report, polling };
+        let setup = Setup { opts, sk, paired, record, endpoint, transport, room_url, public, report, polling, net };
         Ok(Self::start(setup, conn, started, false))
     }
 
     /// Run a session on a connection that is up: the first one, or (host only) a newer
     /// one the same peer opened on this endpoint, which takes over from the old one.
     fn start(setup: Setup, conn: Connection, started: Instant, resumed: bool) -> Session {
-        let Setup { opts, sk, paired, record, endpoint, transport, room_url, public, report, polling } = setup.clone();
+        let Setup { opts, sk, paired, record, endpoint, transport, room_url, public, report, polling, net } =
+            setup.clone();
         let mut report = report;
         report.t0 = Some(started);
         let first_byte = started.elapsed().as_secs_f64() * 1000.0;
@@ -734,7 +783,30 @@ impl Session {
             peer_device: Arc::new(Mutex::new(None)),
             path: Arc::new(Mutex::new(None)),
             public,
+            timeline: Arc::new(Mutex::new(vec![])),
+            net: Arc::new(Mutex::new(net.clone())),
+            peer_net: Arc::new(Mutex::new(None)),
+            sdps: Arc::new(Mutex::new(None)),
+            pairs: Arc::new(Mutex::new(vec![])),
         };
+        {
+            let begun = epoch_ms() - started.elapsed().as_secs_f64() * 1000.0;
+            let how = if polling { "relay over HTTPS polling (443)" } else { "relay WebSocket over TLS (443)" };
+            ctx.step_at(begun, "this", "worker", how, "relay");
+            let kx = ctx.report.lock().unwrap().key_exchange.clone().unwrap_or_else(|| "TLS 1.3".into());
+            ctx.step_at(
+                begun + 1.0,
+                "this",
+                "peer",
+                format!("QUIC handshake inside relay frames · TLS 1.3, {kx}"),
+                "e2e",
+            );
+            if resumed {
+                ctx.step("peer", "this", "the other device reconnected", "e2e");
+            } else {
+                ctx.step("peer", "this", format!("session open · first byte after {first_byte:.0} ms"), "e2e");
+            }
+        }
         ctx.transition(
             ConnState::Relay,
             Some(if polling { "relay over HTTPS polling" } else { "relay over WebSocket" }.to_string()),
@@ -772,6 +844,7 @@ impl Session {
                                 }
                             }
                             STREAM_HELLO => read_hello(&ctx, send, recv).await,
+                            STREAM_NETINFO => read_net_info(&ctx, send, recv).await,
                             STREAM_APP => {
                                 let _ = app_tx.send((send, recv)).await;
                             }
@@ -805,6 +878,11 @@ impl Session {
                     tracing::debug!("hello: {e:#}");
                 }
             });
+        }
+        // Installed apps know their network from the STUN probe: tell the other device.
+        if let Some(n) = net {
+            let ctx = ctx.clone();
+            platform::spawn(async move { send_net_info(&ctx, &n).await });
         }
         // Path watcher: record the route in use, and when the upgrade happened.
         {
@@ -969,6 +1047,53 @@ impl Session {
         self.ctx.path.lock().unwrap().clone()
     }
 
+    /// The steps this session took (relay, ICE servers, STUN, TURN, offer and answer, the
+    /// checks each way, path changes), oldest first. Addresses included: this device only.
+    pub fn timeline(&self) -> Vec<Step> {
+        self.ctx.timeline.lock().unwrap().clone()
+    }
+
+    /// This device's network, as found by the STUN probe (installed apps) or given by the
+    /// page ([`Session::share_network`]).
+    pub fn network(&self) -> Option<NetInfo> {
+        self.ctx.net.lock().unwrap().clone()
+    }
+
+    /// The other device's network, as it said over the session.
+    pub fn peer_network(&self) -> Option<NetInfo> {
+        self.ctx.peer_net.lock().unwrap().clone()
+    }
+
+    /// Keep this device's network (a browser's page finds it with WebRTC) and send it to
+    /// the other device for its connection views.
+    pub async fn share_network(&self, info: NetInfo) {
+        let info = info.sanitized();
+        *self.ctx.net.lock().unwrap() = Some(info.clone());
+        send_net_info(&self.ctx, &info).await;
+    }
+
+    /// Every candidate of the latest WebRTC attempt, each side's, with addresses.
+    pub fn candidates(&self) -> serde_json::Value {
+        let Some((l, r)) = self.ctx.sdps.lock().unwrap().clone() else {
+            return serde_json::Value::Null;
+        };
+        serde_json::json!({ "local": crate::netinfo::candidates(&l), "remote": crate::netinfo::candidates(&r) })
+    }
+
+    /// The latest attempt's candidate pairs with the checks each way and each end's address.
+    pub fn pairs_detail(&self) -> serde_json::Value {
+        let pairs = self.ctx.pairs.lock().unwrap();
+        pairs
+            .iter()
+            .map(|p| {
+                let mut v = serde_json::to_value(p).unwrap_or_default();
+                v["local_addr"] = p.local_addr.clone().into();
+                v["remote_addr"] = p.remote_addr.clone().into();
+                v
+            })
+            .collect()
+    }
+
     /// Installed apps: this device's public address candidates for hole punching (from
     /// Cloudflare's STUN server and from what the Worker saw). Null in a browser.
     pub fn public_addrs(&self) -> serde_json::Value {
@@ -1069,6 +1194,29 @@ async fn read_hello(ctx: &Ctx, send: SendStream, mut recv: RecvStream) {
     drop(send);
 }
 
+/// The other device's network, as it found out (see [`crate::netinfo`]).
+async fn read_net_info(ctx: &Ctx, send: SendStream, mut recv: RecvStream) {
+    let mut len = [0u8; 4];
+    if recv.read_exact(&mut len).await.is_err() {
+        return;
+    }
+    let n = u32::from_be_bytes(len) as usize;
+    if n > 4096 {
+        return;
+    }
+    let mut buf = vec![0u8; n];
+    if recv.read_exact(&mut buf).await.is_err() {
+        return;
+    }
+    if let Ok(info) = serde_json::from_slice::<NetInfo>(&buf) {
+        let info = info.sanitized();
+        ctx.step("peer", "this", format!("its network: NAT {}", info.nat), "e2e");
+        ctx.event(format!("the other device's network: NAT {}", info.nat));
+        *ctx.peer_net.lock().unwrap() = Some(info);
+    }
+    drop(send);
+}
+
 /// A protocol name as it goes on the wire: one length byte, then the name.
 fn proto_head(proto: &str) -> Result<Vec<u8>> {
     if proto.is_empty() || proto.len() > MAX_PROTO_NAME {
@@ -1110,6 +1258,7 @@ async fn watch_paths(ctx: Ctx) {
                 let ms = ctx.started.elapsed().as_secs_f64() * 1000.0;
                 let rtt_ms = rtt.map(|r| r.as_secs_f64() * 1000.0);
                 ctx.event(format!("session now on {route} (rtt {:.1} ms) at t+{ms:.0} ms", rtt_ms.unwrap_or(0.0)));
+                ctx.step("this", "this", format!("session now on {route} · rtt {:.0} ms", rtt_ms.unwrap_or(0.0)), "ok");
                 let via_turn = {
                     let mut r = ctx.report.lock().unwrap();
                     if !last.is_empty() {
@@ -1366,6 +1515,23 @@ async fn public_lookup(
     });
 }
 
+/// Send this device's network to the other device (stream tag [`STREAM_NETINFO`]).
+async fn send_net_info(ctx: &Ctx, info: &NetInfo) {
+    let send = async {
+        let (mut send, _recv) = ctx.conn.open_bi().await?;
+        let body = serde_json::to_vec(info)?;
+        send.write_all(&[STREAM_NETINFO]).await?;
+        send.write_all(&(body.len() as u32).to_be_bytes()).await?;
+        send.write_all(&body).await?;
+        let _ = send.finish();
+        anyhow::Ok(())
+    };
+    match send.await {
+        Ok(()) => ctx.step("this", "peer", format!("this network: NAT {}", info.nat), "e2e"),
+        Err(e) => tracing::debug!("net info: {e:#}"),
+    }
+}
+
 /// How long fetched ICE servers are reused. The Worker asks for TURN credentials that last
 /// an hour.
 const ICE_FRESH: Duration = Duration::from_secs(30 * 60);
@@ -1395,9 +1561,24 @@ async fn fetch_ice_now(ctx: &Ctx) -> Result<(Vec<IceServer>, String)> {
         hex::encode(ctx.sk.public().as_bytes()),
         hex::encode(sig.to_bytes())
     );
-    let v = platform::http_get_json(&url).await?;
+    ctx.step("this", "worker", "GET /ice · STUN and TURN servers", "relay");
+    let v = match platform::http_get_json(&url).await {
+        Ok(v) => v,
+        Err(e) => {
+            ctx.step("worker", "this", "no ICE servers: the request failed", "blocked");
+            return Err(e);
+        }
+    };
     let servers: Vec<IceServer> = serde_json::from_value(v["iceServers"].clone())?;
-    Ok((servers, v["turn"].as_str().unwrap_or("none").to_string()))
+    let turn = v["turn"].as_str().unwrap_or("none").to_string();
+    let n = servers.iter().map(|s| s.urls.len()).sum::<usize>();
+    ctx.step(
+        "worker",
+        "this",
+        format!("{n} server URLs · TURN: {turn}"),
+        if turn.starts_with("error") { "blocked" } else { "relay" },
+    );
+    Ok((servers, turn))
 }
 
 async fn ice_or_default(ctx: &Ctx) -> (Vec<IceServer>, String) {
@@ -1452,9 +1633,12 @@ fn kinds(sdp: &str) -> Vec<String> {
 
 /// Put the candidate-pair table and the direct verdict in the report.
 fn note_pairs(ctx: &Ctx, pairs: Vec<PairStat>, local_sdp: &str, remote_sdp: &str) {
+    *ctx.sdps.lock().unwrap() = Some((local_sdp.to_string(), remote_sdp.to_string()));
     if pairs.is_empty() {
         return;
     }
+    note_checks(ctx, &pairs);
+    *ctx.pairs.lock().unwrap() = pairs.clone();
     let (verdict, notes) =
         crate::report::diagnose_direct(&pairs, &kinds(remote_sdp), signal::same_public_ip(local_sdp, remote_sdp));
     let changed = {
@@ -1469,6 +1653,62 @@ fn note_pairs(ctx: &Ctx, pairs: Vec<PairStat>, local_sdp: &str, remote_sdp: &str
         let notes = notes.iter().map(|n| format!("; {n}")).collect::<String>();
         ctx.event(format!("direct: {verdict}{notes}"));
         ctx.changed.notify_one();
+    }
+}
+
+/// Sequence steps for what ICE gathered on this side: the address STUN saw, the TURN
+/// relay addresses, or that neither answered.
+fn note_gather(ctx: &Ctx, ice: &[IceServer], local_sdp: &str, tag: &str) {
+    let cands = crate::netinfo::candidates(local_sdp);
+    let stun = ice.iter().any(|s| s.urls.iter().any(|u| u.starts_with("stun:")));
+    let turn = ice.iter().any(|s| s.urls.iter().any(|u| u.starts_with("turn:") || u.starts_with("turns:")));
+    if stun {
+        ctx.step("this", "stun", format!("{tag}binding request · UDP"), "stun");
+        let srflx: Vec<String> =
+            cands.iter().filter(|c| c.kind == "srflx").map(|c| format!("{}:{}", c.address, c.port)).collect();
+        if srflx.is_empty() {
+            ctx.step("stun", "this", "no answer: UDP to STUN blocked", "blocked");
+        } else {
+            ctx.step("stun", "this", format!("you are {}", srflx.join(", ")), "stun");
+        }
+    }
+    if turn {
+        ctx.step("this", "turn", format!("{tag}allocate a relay address"), "turn");
+        let relays: Vec<String> =
+            cands.iter().filter(|c| c.kind == "relay").map(|c| format!("{}:{}", c.address, c.port)).collect();
+        if relays.is_empty() {
+            ctx.step("turn", "this", "no relay address: TURN unreachable from here", "blocked");
+        } else {
+            ctx.step("turn", "this", format!("relay {}", relays.join(", ")), "turn");
+        }
+    }
+}
+
+/// Sequence steps for the connectivity checks: direct pairs each way, and through TURN.
+fn note_checks(ctx: &Ctx, pairs: &[PairStat]) {
+    let direct: Vec<&PairStat> = pairs.iter().filter(|p| p.is_direct()).collect();
+    let (sent, answered, received) =
+        direct.iter().fold((0, 0, 0), |a, p| (a.0 + p.sent, a.1 + p.answered, a.2 + p.received));
+    let to = direct
+        .iter()
+        .filter(|p| p.remote.starts_with("srflx") || p.remote.starts_with("prflx"))
+        .find_map(|p| p.remote_addr.clone())
+        .map(|a| format!(" to {a}"))
+        .unwrap_or_default();
+    if let Some(ok) = direct.iter().find(|p| p.state == "succeeded") {
+        let rtt = ok.rtt_ms.map(|r| format!(" · rtt {r:.0} ms")).unwrap_or_default();
+        ctx.step("this", "peer", format!("direct checks{to} answered ({} ⇄ {}){rtt}", ok.local, ok.remote), "ok");
+    } else if !direct.is_empty() {
+        let k = if answered == 0 { "blocked" } else { "ok" };
+        ctx.step("this", "peer", format!("direct checks{to} · {sent} sent, {answered} answered"), k);
+        let k = if received == 0 { "blocked" } else { "ok" };
+        ctx.step("peer", "this", format!("their direct checks · {received} reached us"), k);
+    }
+    if let Some(t) = pairs.iter().find(|p| !p.is_direct() && p.state == "succeeded") {
+        ctx.step("this", "turn", "checks through TURN", "turn");
+        ctx.step("turn", "peer", format!("relayed ({} ⇄ {})", t.local, t.remote), "turn");
+        let rtt = t.rtt_ms.map(|r| format!(" · rtt {r:.0} ms")).unwrap_or_default();
+        ctx.step("turn", "this", format!("answered{rtt}"), "turn");
     }
 }
 
@@ -1520,6 +1760,7 @@ async fn offer_webrtc(ctx: &Ctx, direct_only: bool) -> Result<Offered> {
     if direct_only {
         ice = direct_ice(&ice);
     }
+    let tag = if direct_only { "direct retry · " } else { "" };
     let mut pc = RtcPeer::new(&ice).await?;
     let offer = match pc.offer().await {
         Ok(o) => o,
@@ -1528,6 +1769,8 @@ async fn offer_webrtc(ctx: &Ctx, direct_only: bool) -> Result<Offered> {
             return Err(e);
         }
     };
+    note_gather(ctx, &ice, &offer, tag);
+    ctx.step("this", "peer", format!("{tag}WebRTC offer · {} (inside the session)", candidates_n(&offer)), "e2e");
     let exchange = async {
         let (mut send, mut recv) = ctx.conn.open_bi().await?;
         send.write_all(&[STREAM_SIGNAL]).await?;
@@ -1535,9 +1778,13 @@ async fn offer_webrtc(ctx: &Ctx, direct_only: bool) -> Result<Offered> {
         signal::read(&mut recv).await
     };
     let answer = match exchange.await {
-        Ok(SignalMsg::Answer { sdp }) => sdp,
+        Ok(SignalMsg::Answer { sdp }) => {
+            ctx.step("peer", "this", format!("{tag}answer · {}", candidates_n(&sdp)), "e2e");
+            sdp
+        }
         Ok(SignalMsg::Unavailable { reason }) => {
             pc.close();
+            ctx.step("peer", "this", format!("can't do WebRTC: {reason}"), "blocked");
             if !direct_only {
                 note_webrtc(ctx, &ice, &turn, &offer, "", Err(anyhow!("peer: {reason}")), None, false);
             }
@@ -1563,9 +1810,11 @@ async fn offer_webrtc(ctx: &Ctx, direct_only: bool) -> Result<Offered> {
     note_webrtc(ctx, &ice, &turn, &offer, &answer, res, pair, direct_only);
     note_pairs(ctx, pc.pair_stats().await, &offer, &answer);
     if let Some(why) = failed {
+        ctx.step("this", "this", format!("{tag}{why}"), "blocked");
         pc.close();
         return Ok(Offered::Failed(why));
     }
+    ctx.step("this", "peer", format!("{tag}data channel open · QUIC adds the path, streams carry on"), "e2e");
     if direct_only {
         ctx.transition(ConnState::Direct, "a direct pair worked on a retry; TURN let go".to_string());
     }
@@ -1632,6 +1881,8 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
             return Err(e);
         }
     };
+    let tag = if direct_only { "direct retry · " } else { "" };
+    ctx.step("peer", "this", format!("{tag}WebRTC offer · {}", candidates_n(&offer)), "e2e");
     let answer = match pc.answer(offer.clone()).await {
         Ok(a) => a,
         Err(e) => {
@@ -1640,14 +1891,20 @@ async fn answer_webrtc(ctx: &Ctx, mut send: SendStream, mut recv: RecvStream) ->
             return Err(e);
         }
     };
+    note_gather(ctx, &ice, &answer, tag);
+    ctx.step("this", "peer", format!("{tag}answer · {} (inside the session)", candidates_n(&answer)), "e2e");
     send.write_all(&signal::encode(&SignalMsg::Answer { sdp: answer.clone() })).await?;
     let _ = send.finish();
     let wait = if direct_only { DIRECT_PROBE_TIMEOUT.min(ctx.opts.webrtc_timeout) } else { ctx.opts.webrtc_timeout };
     let res = pc.run_channel(ctx.transport.clone(), ctx.peer, wait).await;
     let pair = if res.is_ok() { pc.selected_pair().await } else { None };
     let failed = res.as_ref().err().map(|e| format!("{e:#}"));
-    if failed.is_none() {
-        ctx.event("webrtc data channel open");
+    match &failed {
+        None => {
+            ctx.event("webrtc data channel open");
+            ctx.step("this", "peer", format!("{tag}data channel open · QUIC adds the path, streams carry on"), "e2e");
+        }
+        Some(why) => ctx.step("this", "this", format!("{tag}{why}"), "blocked"),
     }
     note_webrtc(ctx, &ice, &turn, &answer, &offer, res, pair, direct_only);
     note_pairs(ctx, pc.pair_stats().await, &answer, &offer);

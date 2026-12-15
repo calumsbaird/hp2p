@@ -1855,6 +1855,21 @@ async fn doctor() -> Result<()> {
             e.as_deref().unwrap_or("blocked")
         ),
     }
+    let net = probe.net_info();
+    let ports = net.ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" and ");
+    match net.nat.as_str() {
+        "open" => println!("ok   no NAT: this device's own address is public"),
+        "endpoint-independent" => {
+            println!("ok   NAT keeps one public port for every destination ({ports}): hole punching usually works")
+        }
+        "symmetric" => println!(
+            "--   NAT gives each destination its own public port ({ports}, symmetric): direct paths need the other device on an open or forwarded port, else TURN carries it"
+        ),
+        _ => {}
+    }
+    for n in &net.notes {
+        println!("--   {n}");
+    }
 
     // Reports.
     if cfg.no_reports || !errors::enabled() {

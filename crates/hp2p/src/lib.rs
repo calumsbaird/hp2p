@@ -5,6 +5,7 @@
 //! channel, or iroh's own UDP hole punching natively) without interrupting the session,
 //! and reports which routes worked and which were blocked.
 pub mod device;
+pub mod netinfo;
 pub mod invite;
 pub mod key;
 pub mod node;

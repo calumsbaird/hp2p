@@ -177,6 +177,12 @@ pub struct PairStat {
     pub replied: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<f64>,
+    /// Each end's address and port, for this device's own page only: never serialized
+    /// into the report (see `Session::pairs_detail`).
+    #[serde(skip)]
+    pub local_addr: Option<String>,
+    #[serde(skip)]
+    pub remote_addr: Option<String>,
 }
 
 impl PairStat {
