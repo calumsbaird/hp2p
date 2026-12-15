@@ -283,3 +283,11 @@ button.big { padding: .75rem 1.4rem; font-size: 1rem; }
   .brand { margin-right: auto; }
   #pairCard:has(#pairStart:not([hidden])) { padding-top: 1.8rem; }
 }
+
+svg.seq { min-width: 560px; }
+/* Invites */
+.invites-new { margin-top: .75rem; }
+.invites-new select { font: inherit; }
+.invite .code { font-size: 1rem; word-break: break-word; }
+.invite .qr-small svg { width: 140px; height: 140px; background: #fff; border-radius: 8px; padding: 6px; display: block; }
+.invite { flex-direction: column; align-items: stretch !important; }

@@ -23,11 +23,12 @@ use tokio::sync::{Notify, mpsc};
 use web_time::Instant;
 
 use crate::{
-    pairing::{self, AnyMailbox, Code, Paired, PollMailbox},
+    invite::{Invite, InviteSpec, Lobby, Ticket},
+    pairing::{AnyMailbox, Paired, PollMailbox},
     poll::{POLL_TRANSPORT_ID, PollRelay, poll_transport_addr},
     platform::{self, RtcPeer},
     report::{ConnState, ConnectionReport, IceSummary, PairStat, RouteState},
-    signal::{self, STREAM_APP, STREAM_HELLO, STREAM_SIGNAL, SignalMsg},
+    signal::{self, MAX_PROTO_NAME, STREAM_APP, STREAM_HELLO, STREAM_PROTO, STREAM_SIGNAL, SignalMsg},
     transport::{DataChannelTransport, WEBRTC_TRANSPORT_ID, webrtc_transport_addr},
 };
 
@@ -84,7 +85,7 @@ impl Options {
         let w = if self.worker.trim().is_empty() { crate::DEFAULT_WORKER } else { self.worker.as_str() };
         w.trim_end_matches('/').to_string()
     }
-    fn ws_base(&self) -> String {
+    pub(crate) fn ws_base(&self) -> String {
         let b = self.base();
         if let Some(r) = b.strip_prefix("https://") { format!("wss://{r}") }
         else if let Some(r) = b.strip_prefix("http://") { format!("ws://{r}") }
@@ -92,77 +93,98 @@ impl Options {
     }
 }
 
-const IS_BROWSER: bool = cfg!(target_family = "wasm");
+pub(crate) const IS_BROWSER: bool = cfg!(target_family = "wasm");
 
-/// Host side, after the code is known and before the other side has typed it.
+/// Host side, after the code is known and before the other side has typed it: a one-use
+/// invite that lasts ten minutes (see [`crate::invite`]).
 pub struct Hosting {
-    pub code: Code,
-    mailbox: AnyMailbox,
-    sk: SecretKey,
+    /// The code to show: `482-maple-otter-tiger-pearl`.
+    pub code: String,
+    pub invite: Invite,
+    lobby: Lobby,
     opts: Options,
 }
 
 /// The pairing mailbox: WebSocket first, HTTPS polling if that doesn't open in time.
 /// Native only: every HTTP and WebSocket request to the Worker goes via `opts.proxy`,
 /// pairing included.
-fn use_proxy(_opts: &Options) {
+pub(crate) fn use_proxy(_opts: &Options) {
     #[cfg(not(target_family = "wasm"))]
     if let Some(p) = &_opts.proxy {
         platform::set_proxy(p);
     }
 }
 
-async fn open_mailbox(opts: &Options, nameplate: u32) -> Result<AnyMailbox> {
+/// `path` is the mailbox under the Worker, e.g. `pair/42`.
+pub(crate) async fn open_mailbox(opts: &Options, path: &str) -> Result<AnyMailbox> {
     use_proxy(opts);
-    let url = format!("{}/pair/{nameplate}", opts.ws_base());
+    let url = format!("{}/{path}", opts.ws_base());
     let ws = platform::mailbox_connect(&url);
     match n0_future_timeout(opts.websocket_timeout, ws).await {
         Some(Ok(m)) => return Ok(AnyMailbox::WebSocket(m)),
         Some(Err(e)) => tracing::info!("pairing mailbox WebSocket failed, polling instead: {e:#}"),
         None => tracing::info!("pairing mailbox WebSocket timed out, polling instead"),
     }
-    Ok(AnyMailbox::Polling(PollMailbox::join(&format!("{}/pair/{nameplate}", opts.base())).await?))
+    Ok(AnyMailbox::Polling(PollMailbox::join(&format!("{}/{path}", opts.base())).await?))
 }
 
-/// Reserve a code on the Worker. Show `code` to the user, then call [`Hosting::wait`].
+/// Make a code to show now (a one-use invite for ten minutes). Show `code` (or
+/// [`Hosting::link`]) to the user, then call [`Hosting::wait`].
 pub async fn host(opts: Options) -> Result<Hosting> {
-    use_proxy(&opts);
-    let pairing = crate::errors::Stage("pairing");
-    let v = platform::http_post_json(&format!("{}/pair/allocate", opts.base()), &serde_json::json!({}))
-        .await
-        .context(pairing)?;
-    let n: u32 = v["nameplate"].as_str().ok_or_else(|| anyhow!("no nameplate")).context(pairing)?.parse().context(pairing)?;
-    let code = Code::random(n);
-    let mailbox = open_mailbox(&opts, n).await.context(pairing)?;
-    let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
-    Ok(Hosting { code, mailbox, sk, opts })
+    let invite = crate::invite::create(&opts, &InviteSpec::pair_now()).await?;
+    let lobby = Lobby::new(&opts, &invite);
+    Ok(Hosting { code: invite.code(), invite, lobby, opts })
 }
 
 impl Hosting {
+    /// The link to show instead of the code: it carries a long secret.
+    pub fn link(&self) -> String {
+        self.invite.link()
+    }
+    /// The link's `#` fragment, for a page that makes its own link.
+    pub fn fragment(&self) -> String {
+        self.invite.fragment()
+    }
+
+    /// Wait for the other device, and pair. A wrong code doesn't end it: the code stays
+    /// good until it's used or expires, and wrong guesses only slow it down
+    /// (see [`crate::Invite::locked`]).
     pub async fn wait(mut self) -> Result<Session> {
-        let paired = pairing::run(&mut self.mailbox, &self.code, true, self.sk.public(), IS_BROWSER)
-            .await
-            .context(crate::errors::Stage("pairing"))?;
-        drop(self.mailbox);
-        Session::establish(self.opts, self.sk, paired).await.context(crate::errors::Stage("relay"))
+        let expires = Duration::from_secs(self.invite.expires_at.saturating_sub(
+            web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        ));
+        let r = timeout(expires, async {
+            loop {
+                let knock = self.lobby.next().await?;
+                if !self.invite.may_answer() {
+                    tracing::info!("ignored a knock: too many wrong codes lately");
+                    continue;
+                }
+                let r = Box::pin(crate::invite::answer(&self.opts, &self.invite, &knock)).await;
+                self.invite.record(&r);
+                match r {
+                    Ok(s) => return Ok(s),
+                    Err(e) => tracing::info!("a try to pair failed: {e:#}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|| Err(anyhow!("the code expired before anyone used it")));
+        let _ = crate::invite::revoke(&self.opts, &self.invite).await;
+        r
     }
 }
 
-/// Join with a code the other side shows.
+/// Join with a code the other side shows, or an invite (code or link).
 pub async fn join(opts: Options, code: &str) -> Result<Session> {
-    let pairing = crate::errors::Stage("pairing");
-    let code = Code::parse(code).context(pairing)?;
-    let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
-    let mut mb = open_mailbox(&opts, code.nameplate).await.context(pairing)?;
-    let paired = pairing::run(&mut mb, &code, false, sk.public(), IS_BROWSER).await.context(pairing)?;
-    drop(mb);
-    Session::establish(opts, sk, paired).await.context(crate::errors::Stage("relay"))
+    let ticket = Ticket::parse(code).context(crate::errors::Stage("pairing"))?;
+    Box::pin(crate::invite::redeem(opts, &ticket)).await
 }
 
 /// A pairing to keep: enough to reconnect later with no code. Both sides pin each other's
 /// key, and the room id came from the pairing secret, so the Worker can't join or swap in
 /// another device. It holds this device's secret key: store it like a password.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PairRecord {
     /// Connection manager the pair uses.
     pub worker: String,
@@ -190,6 +212,41 @@ pub struct PairRecord {
     /// Its connection state then ("direct", "turn", "relay-only"...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_state: Option<String>,
+    /// Protocols the other device may open on this one (see [`crate::Node`]), each a name
+    /// or a prefix ending in `*` (`"rb/*"`). None means all of them, as in records from
+    /// before grants. Local policy: the other device never sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<String>>,
+}
+
+/// The secret key never goes into logs.
+impl std::fmt::Debug for PairRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairRecord")
+            .field("worker", &self.worker)
+            .field("room", &self.room)
+            .field("secret_key", &"<hidden>")
+            .field("peer", &self.peer)
+            .field("peer_is_browser", &self.peer_is_browser)
+            .field("role", &self.role)
+            .field("paired_at", &self.paired_at)
+            .field("peer_device", &self.peer_device)
+            .field("grants", &self.grants)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PairRecord {
+    /// Whether the other device may open `proto` here.
+    pub fn allows(&self, proto: &str) -> bool {
+        match &self.grants {
+            None => true,
+            Some(g) => g.iter().any(|p| match p.strip_suffix('*') {
+                Some(prefix) => proto.starts_with(prefix),
+                None => p == proto,
+            }),
+        }
+    }
 }
 
 impl PairRecord {
@@ -239,6 +296,8 @@ pub struct Session {
     peer_device: Arc<Mutex<Option<String>>>,
     report: Arc<Mutex<ConnectionReport>>,
     app_streams: tokio::sync::Mutex<mpsc::Receiver<(SendStream, RecvStream)>>,
+    /// Streams the peer opened for a named protocol, with the name.
+    proto_streams: tokio::sync::Mutex<mpsc::Receiver<(String, SendStream, RecvStream)>>,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
     ctx: Ctx,
     /// What [`Session::take_newer`] needs to run a newer connection on the same endpoint.
@@ -413,6 +472,11 @@ fn relay_map(url: &RelayUrl) -> iroh::RelayMap {
     iroh::RelayMap::from(cfg)
 }
 
+/// `f`'s output, or None if it takes longer than `d`. Works in browsers too.
+pub async fn timeout<F: std::future::Future>(d: Duration, f: F) -> Option<F::Output> {
+    n0_future_timeout(d, f).await
+}
+
 async fn n0_future_timeout<F: std::future::Future>(d: Duration, f: F) -> Option<F::Output> {
     use futures::future::{Either, select};
     let f = std::pin::pin!(f);
@@ -435,7 +499,7 @@ fn route_of(addr: &TransportAddr) -> String {
 }
 
 impl Session {
-    async fn establish(opts: Options, sk: SecretKey, paired: Paired) -> Result<Session> {
+    pub(crate) async fn establish(opts: Options, sk: SecretKey, paired: Paired) -> Result<Session> {
         Self::establish_with(opts, sk, paired, None).await
     }
 
@@ -455,6 +519,7 @@ impl Session {
             last_connected_at: Some(now),
             last_route: None,
             last_state: None,
+            grants: prev.and_then(|p| p.grants.clone()),
         };
         let me = sk.public();
         // HTTPS polling goes through the Worker like the relay does: pace it like the relay
@@ -645,6 +710,7 @@ impl Session {
 
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let (app_tx, app_rx) = mpsc::channel(16);
+        let (proto_tx, proto_rx) = mpsc::channel(16);
         let ctx = Ctx {
             opts: opts.clone(),
             endpoint: endpoint.clone(),
@@ -678,57 +744,42 @@ impl Session {
             ));
         }
 
-        // Accept loop: signal streams and app streams.
+        // Accept loop: signal streams and app streams. Each stream's header is read in a
+        // task of its own, with a deadline, so one stream that stalls (or an app that's slow
+        // to take its streams) never holds up the others, WebRTC signalling included.
         {
             let ctx = ctx.clone();
             platform::spawn(async move {
                 loop {
-                    let Ok((send, mut recv)) = ctx.conn.accept_bi().await else { break };
-                    let mut tag = [0u8; 1];
-                    if recv.read_exact(&mut tag).await.is_err() {
-                        continue;
-                    }
-                    match tag[0] {
-                        STREAM_SIGNAL => {
-                            let ctx = ctx.clone();
-                            platform::spawn(async move {
+                    let Ok((send, recv)) = ctx.conn.accept_bi().await else { break };
+                    let (ctx, app_tx, proto_tx) = (ctx.clone(), app_tx.clone(), proto_tx.clone());
+                    platform::spawn(async move {
+                        let mut recv = recv;
+                        let mut tag = [0u8; 1];
+                        match n0_future_timeout(STREAM_HEADER_WAIT, recv.read_exact(&mut tag)).await {
+                            Some(Ok(())) => {}
+                            _ => return,
+                        }
+                        match tag[0] {
+                            STREAM_SIGNAL => {
                                 if let Err(e) = answer_webrtc(&ctx, send, recv).await {
                                     ctx.event(format!("webrtc: {e:#}"));
                                 }
-                            });
-                        }
-                        STREAM_HELLO => {
-                            let ctx = ctx.clone();
-                            platform::spawn(async move {
-                                let mut len = [0u8; 4];
-                                if recv.read_exact(&mut len).await.is_err() {
-                                    return;
-                                }
-                                let n = u32::from_be_bytes(len) as usize;
-                                if n > 1024 {
-                                    return;
-                                }
-                                let mut buf = vec![0u8; n];
-                                if recv.read_exact(&mut buf).await.is_err() {
-                                    return;
-                                }
-                                if let Ok(h) = serde_json::from_slice::<signal::Hello>(&buf) {
-                                    let d = crate::device::clean(&h.device);
-                                    if !d.is_empty() {
-                                        ctx.event(format!("the other device is {d}"));
-                                        *ctx.peer_device.lock().unwrap() = Some(d);
-                                    }
-                                }
-                                drop(send);
-                            });
-                        }
-                        STREAM_APP => {
-                            if app_tx.send((send, recv)).await.is_err() {
-                                break;
                             }
+                            STREAM_HELLO => read_hello(&ctx, send, recv).await,
+                            STREAM_APP => {
+                                let _ = app_tx.send((send, recv)).await;
+                            }
+                            STREAM_PROTO => {
+                                let Some(Some(name)) = n0_future_timeout(STREAM_HEADER_WAIT, read_proto_name(&mut recv)).await
+                                else {
+                                    return;
+                                };
+                                let _ = proto_tx.send((name, send, recv)).await;
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    }
+                    });
                 }
             });
         }
@@ -788,6 +839,7 @@ impl Session {
             peer_device: ctx.peer_device.clone(),
             report: ctx.report.clone(),
             app_streams: tokio::sync::Mutex::new(app_rx),
+            proto_streams: tokio::sync::Mutex::new(proto_rx),
             events: tokio::sync::Mutex::new(ev_rx),
             ctx,
             setup,
@@ -808,6 +860,12 @@ impl Session {
     /// Whether a newer connection from the same peer replaced this session.
     pub fn replaced(&self) -> bool {
         self.newer.lock().unwrap().is_some()
+    }
+
+    /// Set which protocols the other device may open here (saved with the record).
+    pub fn set_grants(&mut self, grants: Option<Vec<String>>) {
+        self.record.grants = grants.clone();
+        self.setup.record.grants = grants;
     }
 
     /// The pairing to save, so the two devices can reconnect later without a code.
@@ -834,6 +892,54 @@ impl Session {
     /// Accept the next application stream from the peer.
     pub async fn accept(&self) -> Option<(SendStream, RecvStream)> {
         self.app_streams.lock().await.recv().await
+    }
+
+    /// Open a stream for a named protocol, e.g. `"rb/view/1"`. The other side gets it from
+    /// [`Session::accept_proto`] (or a [`crate::Node`] handler for that name).
+    pub async fn open_proto(&self, proto: &str) -> Result<(SendStream, RecvStream)> {
+        let head = proto_head(proto)?;
+        let (mut s, r) = self.conn.open_bi().await?;
+        s.write_all(&[STREAM_PROTO]).await?;
+        s.write_all(&head).await?;
+        Ok((s, r))
+    }
+
+    /// Accept the next named-protocol stream from the peer, with its protocol name.
+    pub async fn accept_proto(&self) -> Option<(String, SendStream, RecvStream)> {
+        self.proto_streams.lock().await.recv().await
+    }
+
+    /// Send an unreliable datagram for a named protocol: it may be lost or reordered, and
+    /// is never retransmitted, so a late video frame never holds up the next one.
+    pub fn send_datagram(&self, proto: &str, data: &[u8]) -> Result<()> {
+        let mut b = proto_head(proto)?;
+        b.extend_from_slice(data);
+        if let Some(max) = self.conn.max_datagram_size()
+            && b.len() > max
+        {
+            bail!("datagram of {} bytes is over the path's limit of {max}", b.len());
+        }
+        self.conn.send_datagram(bytes::Bytes::from(b)).map_err(|e| anyhow!("sending a datagram: {e}"))
+    }
+
+    /// The largest payload [`Session::send_datagram`] takes for `proto` on the current
+    /// path, or None if the peer doesn't accept datagrams.
+    pub fn max_datagram(&self, proto: &str) -> Option<usize> {
+        self.conn.max_datagram_size().map(|m| m.saturating_sub(1 + proto.len()))
+    }
+
+    /// The next datagram from the peer, with its protocol name; None once the connection
+    /// has closed. Malformed datagrams are skipped.
+    pub async fn read_datagram(&self) -> Option<(String, bytes::Bytes)> {
+        loop {
+            let d = self.conn.read_datagram().await.ok()?;
+            let n = *d.first()? as usize;
+            if n == 0 || n > MAX_PROTO_NAME || d.len() < 1 + n {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(&d[1..1 + n]) else { continue };
+            return Some((name.to_string(), d.slice(1 + n..)));
+        }
     }
 
     /// Next human-readable event (connected, upgraded, path changes, the report).
@@ -924,6 +1030,55 @@ impl Session {
         }
         ("none".into(), None)
     }
+}
+
+/// How long a new stream may take to say what it is for.
+const STREAM_HEADER_WAIT: Duration = Duration::from_secs(10);
+
+async fn read_hello(ctx: &Ctx, send: SendStream, mut recv: RecvStream) {
+    let mut len = [0u8; 4];
+    if recv.read_exact(&mut len).await.is_err() {
+        return;
+    }
+    let n = u32::from_be_bytes(len) as usize;
+    if n > 1024 {
+        return;
+    }
+    let mut buf = vec![0u8; n];
+    if recv.read_exact(&mut buf).await.is_err() {
+        return;
+    }
+    if let Ok(h) = serde_json::from_slice::<signal::Hello>(&buf) {
+        let d = crate::device::clean(&h.device);
+        if !d.is_empty() {
+            ctx.event(format!("the other device is {d}"));
+            *ctx.peer_device.lock().unwrap() = Some(d);
+        }
+    }
+    drop(send);
+}
+
+/// A protocol name as it goes on the wire: one length byte, then the name.
+fn proto_head(proto: &str) -> Result<Vec<u8>> {
+    if proto.is_empty() || proto.len() > MAX_PROTO_NAME {
+        bail!("a protocol name is 1 to {MAX_PROTO_NAME} bytes");
+    }
+    let mut b = Vec::with_capacity(1 + proto.len());
+    b.push(proto.len() as u8);
+    b.extend_from_slice(proto.as_bytes());
+    Ok(b)
+}
+
+async fn read_proto_name(recv: &mut RecvStream) -> Option<String> {
+    let mut n = [0u8; 1];
+    recv.read_exact(&mut n).await.ok()?;
+    let n = n[0] as usize;
+    if n == 0 || n > MAX_PROTO_NAME {
+        return None;
+    }
+    let mut b = vec![0u8; n];
+    recv.read_exact(&mut b).await.ok()?;
+    String::from_utf8(b).ok()
 }
 
 async fn watch_paths(ctx: Ctx) {
@@ -1610,19 +1765,14 @@ fn note_webrtc(
     ));
 }
 
-/// The TLS crypto for iroh's QUIC handshake: ring, offering the post-quantum hybrid
-/// X25519MLKEM768 first and the classical groups after it. Two current builds agree on the
-/// hybrid; an older build that only knows X25519 still connects, classically. Identities
-/// stay Ed25519, so pairings and saved records don't change.
+/// The TLS crypto for iroh's QUIC handshake: ring, with the post-quantum hybrid
+/// X25519MLKEM768 as the only key exchange. Identities stay Ed25519.
 #[allow(deprecated)] // ring has no ML-KEM of its own; noq-proto supplies X25519MLKEM768.
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    use rustls::crypto::ring::{default_provider, kx_group};
-    let kx_groups = vec![
-        noq_proto::crypto::rustls::X25519MLKEM768,
-        kx_group::X25519,
-        kx_group::SECP256R1,
-        kx_group::SECP384R1,
-    ];
+    use rustls::crypto::ring::default_provider;
+    // Post-quantum hybrid only: both ends are always hp2p, so a classical fallback would
+    // only ever be used by a downgrade, or a build too old to connect safely.
+    let kx_groups = vec![noq_proto::crypto::rustls::X25519MLKEM768];
     Arc::new(rustls::crypto::CryptoProvider { kx_groups, ..default_provider() })
 }
 

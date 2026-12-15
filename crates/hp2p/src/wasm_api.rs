@@ -94,11 +94,12 @@ pub async fn join(worker: String, code: String, on_event: Function, webrtc: Opti
     Ok(wrap(s, on_event))
 }
 
-/// Host: `on_code` gets the code to show, then this resolves when the other side joins.
+/// Host: `on_code(code, fragment)` gets the code to show and the `#` fragment for a link
+/// (it carries a long secret), then this resolves when the other side joins.
 #[wasm_bindgen]
 pub async fn host(worker: String, on_code: Function, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
     let h = crate::host(opts(worker.clone(), webrtc)).await.map_err(|e| reported(&worker, "pair.host", "pairing", e))?;
-    let _ = on_code.call1(&JsValue::NULL, &h.code.to_string().into());
+    let _ = on_code.call2(&JsValue::NULL, &h.code.clone().into(), &h.fragment().into());
     let s = h.wait().await.map_err(|e| reported(&worker, "pair.host", "pairing", e))?;
     Ok(wrap(s, on_event))
 }
@@ -346,4 +347,117 @@ pub fn version() -> String {
 #[wasm_bindgen]
 pub fn qr_svg(text: String) -> Result<String, JsError> {
     crate::qr_svg(&text).map_err(err)
+}
+
+/// An invite this page made: devices pair with it (by its code or link) while the page is
+/// open, until it's used up or expires. Keep `to_json()` to bring it back after a reload;
+/// it holds the invite's secrets.
+#[wasm_bindgen]
+pub struct Hp2pInvite {
+    inv: RefCell<crate::Invite>,
+    lobby: RefCell<Option<crate::Lobby>>,
+    opts: Options,
+}
+
+/// Make an invite: `uses` devices (0: any number), for `ttl_secs`, with `words` secret words.
+#[wasm_bindgen]
+pub async fn create_invite(worker: String, uses: u32, ttl_secs: f64, words: u32) -> Result<Hp2pInvite, JsError> {
+    let o = opts(worker.clone(), None);
+    let spec = crate::InviteSpec { uses, ttl: std::time::Duration::from_secs(ttl_secs.max(60.0) as u64), words: words as usize };
+    let inv = crate::invite::create(&o, &spec).await.map_err(|e| reported(&worker, "invite.create", "pairing", e))?;
+    Ok(Hp2pInvite { inv: RefCell::new(inv), lobby: RefCell::new(None), opts: o })
+}
+
+/// An invite saved with `to_json()`.
+#[wasm_bindgen]
+pub fn invite_from_json(json: String) -> Result<Hp2pInvite, JsError> {
+    let inv: crate::Invite = serde_json::from_str(&json).map_err(|e| JsError::new(&e.to_string()))?;
+    let o = opts(inv.worker.clone(), None);
+    Ok(Hp2pInvite { inv: RefCell::new(inv), lobby: RefCell::new(None), opts: o })
+}
+
+#[wasm_bindgen]
+impl Hp2pInvite {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(&*self.inv.borrow()).unwrap_or_default()
+    }
+    pub fn id(&self) -> u32 {
+        self.inv.borrow().id
+    }
+    /// The code to write down or send: `4821-maple-otter-tiger-pearl-snow-river`.
+    pub fn code(&self) -> String {
+        self.inv.borrow().code()
+    }
+    /// The `#` fragment for a link (`i=<id>.<secret>`).
+    pub fn fragment(&self) -> String {
+        self.inv.borrow().fragment()
+    }
+    /// Unix seconds.
+    pub fn expires_at(&self) -> f64 {
+        self.inv.borrow().expires_at as f64
+    }
+    /// Devices it may still pair; -1 for no limit.
+    pub fn uses_left(&self) -> i32 {
+        self.inv.borrow().uses_left.map(|u| u as i32).unwrap_or(-1)
+    }
+    pub fn used(&self) -> u32 {
+        self.inv.borrow().used
+    }
+    /// Whether it can still pair anyone.
+    pub fn live(&self) -> bool {
+        self.inv.borrow().live()
+    }
+
+    /// Wait for the next device to redeem it, and pair. Rejects when a try fails (a wrong
+    /// code) or the invite has ended; call it again while `live()`. Save `to_json()` after
+    /// each call: the counts change.
+    pub async fn next(&self, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
+        if !self.live() {
+            return Err(JsError::new("this invite has ended"));
+        }
+        let mut lobby = self.lobby.borrow_mut().take().unwrap_or_else(|| crate::Lobby::new(&self.opts, &self.inv.borrow()));
+        // Past a few wrong codes, knocks are ignored for a while (see `Invite::locked`).
+        let knock = loop {
+            match lobby.next().await {
+                Ok(k) if !self.inv.borrow().may_answer() => {
+                    drop(k);
+                    if !self.live() {
+                        break Err(anyhow::anyhow!("this invite has ended"));
+                    }
+                }
+                other => break other,
+            }
+        };
+        *self.lobby.borrow_mut() = Some(lobby);
+        let knock = knock.map_err(err)?;
+        let inv = self.inv.borrow().clone();
+        let mut o = self.opts.clone();
+        o.webrtc = webrtc.unwrap_or(true);
+        let r = crate::invite::answer(&o, &inv, &knock).await;
+        let done = {
+            let mut i = self.inv.borrow_mut();
+            i.record(&r);
+            if r.is_ok() {
+                if let Some(u) = i.uses_left.as_mut() {
+                    *u = u.saturating_sub(1);
+                }
+            }
+            !i.live()
+        };
+        if done {
+            let _ = crate::invite::revoke(&self.opts, &self.inv.borrow().clone()).await;
+        }
+        match r {
+            Ok(s) => Ok(wrap(s, on_event)),
+            Err(e) => Err(reported(&self.opts.base(), "invite.answer", "pairing", e)),
+        }
+    }
+
+    /// Withdraw it, here and on the Worker.
+    pub async fn revoke(&self) -> Result<(), JsError> {
+        self.inv.borrow_mut().uses_left = Some(0);
+        self.lobby.borrow_mut().take();
+        let inv = self.inv.borrow().clone();
+        crate::invite::revoke(&self.opts, &inv).await.map_err(err)
+    }
 }

@@ -5,6 +5,8 @@
 //! channel, or iroh's own UDP hole punching natively) without interrupting the session,
 //! and reports which routes worked and which were blocked.
 pub mod device;
+pub mod invite;
+pub mod node;
 pub mod pairing;
 pub mod poll;
 pub mod report;
@@ -36,6 +38,8 @@ pub const DEFAULT_WORKER: &str = match option_env!("HP2P_DEFAULT_WORKER") {
 /// protection on the Worker's zone treats the CLI as a bot and answers 403.
 pub const USER_AGENT: &str = concat!("hp2p/", env!("CARGO_PKG_VERSION"), " (+https://github.com/calumsbaird/hp2p)");
 
+pub use invite::{Invite, InviteSpec, Lobby, Ticket};
+pub use node::{Datagram, Incoming, Node, NodeEvent, PeerInfo, PeerState};
 pub use session::{Hosting, IceServer, Options, PairRecord, Session, host, join, reconnect};
 
 /// An SVG QR code for an invite link.
