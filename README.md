@@ -37,6 +37,9 @@ hp2p pair --name laptop       # a QR code, a link and a 4-word code (one device,
                               # on the other device: hp2p pair CODE (or the link)
 hp2p invite --uses 3 --expires 7d   # 6 words and a link to write down or send; devices pair while hp2p runs here
 hp2p invites                  # this device's invites; hp2p revoke ID withdraws one
+hp2p key enroll --name home   # with a YubiKey: touch it here once; any device you touch it on
+                              # later can reach this one, with no code (needs fido2-tools)
+hp2p key connect              # touch the key and pair with the key's other devices
 hp2p allow laptop 'rb/*'      # which protocols a paired device may use here (all by default)
 hp2p status                   # paired devices, the route each one uses, and why
 hp2p unpair laptop            # forget a paired device
@@ -58,9 +61,27 @@ Any command starts hp2p if it isn't running. A paired device that drops off reco
 - **Codes** are a public number and secret words: `482-maple-otter-tiger-pearl` (32 bits) to pair now, and six words (48 bits) for an invite. The words are the password for SPAKE2, which runs end to end through the Worker, so the Worker gets no more than one guess per try. Only a wrong code counts as a guess; after 3, the device that made the code answers less and less often (30 s, doubling, up to once an hour), so guessing can't break it and can't be used to take it away.
 - **Links and QR codes** carry a 128-bit secret in the `#` fragment instead, which never reaches a server.
 - **Invites** (`hp2p invite`, or **Make an invite** on the page) last up to 30 days for any number of devices. The inviting device keeps a lobby open on the Worker (a hibernating WebSocket, or HTTPS polling) and pairs each device that knocks, with nobody at it. Knocks are capped at 30 an hour per invite.
+- **Security keys** (a YubiKey, or any FIDO2 key with `hmac-secret`) are the other way in: from any computer, touch the key and reach every device you enrolled with it. See [Security keys](#security-keys).
 - **Rooms are created only by a completed pairing.** Both sides report the room and each other's endpoint ids to the mailbox, which creates the room for exactly those two. The relay and TURN credentials serve only them, and a room nobody has used for 90 days is deleted. Rooms from before this keep the members they had.
 - **Post-quantum only.** Sessions offer only X25519MLKEM768, so there's no classical fallback to downgrade to.
 - **In the browser**, saved pairings and invites are encrypted (AES-GCM) under a non-extractable WebCrypto key kept in IndexedDB, and the page has a strict Content Security Policy (`worker/public/_headers`). A browser without IndexedDB or WebCrypto keeps them unencrypted, as before, and the page says so.
+
+## Security keys
+
+Carry one thing, a YubiKey, and reach your devices from any computer: in a browser on the Worker's page (**Use my security key**), or with `hp2p key connect`. Codes and invites still work as before.
+
+1. **Once per key:** **Set up a key** on the page, or `hp2p key setup`. This makes a discoverable FIDO2 credential with the `hmac-secret` extension (WebAuthn's `prf`) for the deployment's relying party, and needs the key's PIN.
+2. **Once per device you want to reach:** `hp2p key enroll --name home` (PIN, then a touch). The device keeps the key's secret in its state directory, as it keeps pairing keys, and holds a lobby open on the Worker.
+3. **From anywhere:** touch the key. The page (or `hp2p key connect`) lists the enrolled devices and pairs with the one you pick. A browser visit isn't saved unless you tick *Keep these pairings*, and the device forgets it ten minutes after it ends.
+
+How it works, and why the Worker doesn't have to be trusted:
+
+- The key's PRF turns a fixed input (`hp2p identity v1`) into 32 bytes that are the same in every browser and in the CLI, for that credential, and only come out after the PIN and a touch. User verification is required everywhere, because a key gives a different secret without it.
+- From those bytes (HKDF-SHA256): a **token** whose SHA-256 is the group's public id, so only key holders can list the group's devices or knock; a **SPAKE2 password** per device (256 bits of secret, bound to the group and the device id); and a **name key** that seals device names before the Worker keeps them.
+- A knock gets a fresh pairing mailbox and runs the same SPAKE2 as a code, so the result is an ordinary pairing: pinned keys, a minted room, post-quantum QUIC. The Worker sees the token, never the password, so it can't pair with a device or sit between two.
+- Anyone who has had the secret (a device you enrolled, a computer you touched the key on) can pair with your enrolled devices. Touch the key only where you'd type a pairing code. Per-device certificates signed by the key, so one device can be revoked alone, are a later step; for now `hp2p key leave` on a device takes it out of the group, and `hp2p unpair` ends pairings already made.
+- The relying party comes from the Worker's `KEY_RP_ID` (default: its own host name). Set it to a parent domain (`example.com`) so every site under it (the HP2P page, a remote browser's client) uses the same credential.
+- The CLI talks to the key through libfido2's tools (`sudo apt install fido2-tools`, `brew install libfido2`). Browsers: Chrome and Edge on desktop and Android, and recent Firefox, return PRF values from security keys; Safari's support for security keys (as opposed to passkeys) is new and has been reported to return wrong values, so check before relying on it there.
 
 ## Build on the core
 
@@ -112,7 +133,7 @@ npm test
 - `worker`: the connection manager as a Cloudflare Worker template: pairing mailboxes, an iroh relay per room (WebSocket and HTTPS polling), ICE servers, rate limits, telemetry, and the demo page. Import it from your own Worker or deploy it as is; account, limits and TURN credentials come from your config and secrets.
 - `dist`: the download server for Linux builds (see Builds below).
 - `vendor/iroh`: iroh 1.7.0 with a small patch. See `vendor/README.md`.
-- `test`: Worker tests are in `worker/test`; `test/browser-in-node.mjs` runs the browser build in Node with a WebRTC polyfill.
+- `test`: Worker tests are in `worker/test`; `test/browser-in-node.mjs` runs the browser build in Node with a WebRTC polyfill; `test/key-e2e.mjs` pairs Chromium (with a virtual security key) and a daemon through a key.
 
 ## Run your own instance
 

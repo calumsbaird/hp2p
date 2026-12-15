@@ -25,6 +25,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
 import { telemetry } from "./telemetry";
+import { keyGroup, keySocketClosed, keyAlarm } from "./keygroup";
 
 const MAILBOX_TTL_MS = 10 * 60 * 1000;
 const MAX_MESSAGES = 16;
@@ -110,6 +111,13 @@ export class Mailbox extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/invite/")) return this.invite(url, request);
+    if (url.pathname.startsWith("/key/")) {
+      return keyGroup(
+        { ctx: this.ctx, allocate: () => allocateMailbox(this.env), telemetry: (k, d) => this.telemetry(k, d) },
+        url,
+        request,
+      );
+    }
     const action = url.pathname.match(/\/(join|send|recv)$/)?.[1];
     if (action === "send" || action === "recv") {
       const side = this.sides.findIndex((x) => x?.token && x.token === url.searchParams.get("token"));
@@ -237,6 +245,7 @@ export class Mailbox extends DurableObject<Env> {
 
   async alarm() {
     if (await this.ctx.storage.get<InviteState>("invite")) return this.inviteExpired();
+    if (await keyAlarm(this.ctx)) return;
     if (!this.closed && this.outcomes.length < 2) {
       await this.telemetry("pairing", { event: "expired", sides_joined: this.sides.length });
     }
@@ -385,6 +394,7 @@ export class Mailbox extends DurableObject<Env> {
   // else is expected from the inviter.
   async webSocketMessage(_ws: WebSocket, _message: string | ArrayBuffer) {}
   async webSocketClose(ws: WebSocket, code: number) {
+    await keySocketClosed(this.ctx, ws);
     try {
       ws.close(code, "bye");
     } catch {}

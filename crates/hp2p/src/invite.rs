@@ -125,9 +125,10 @@ fn random_secret(n: usize) -> String {
 }
 
 /// How the device that knocks proves it has the invite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    #[default]
     Words,
     Link,
 }
@@ -244,15 +245,27 @@ pub async fn revoke(opts: &Options, inv: &Invite) -> Result<()> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Knock {
     pub nameplate: u32,
+    #[serde(default)]
     pub kind: Kind,
+    /// Security key lobbies ([`crate::key`]): the knocking device's id in the key's group,
+    /// if it is enrolled there itself.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Security key lobbies: the knocking device won't keep the pairing (a browser that
+    /// touched the key for one visit), so this side needn't either.
+    #[serde(default)]
+    pub temp: bool,
 }
 
 /// The inviting device's connection to its invite's lobby on the Worker. It reconnects by
-/// itself, WebSocket first, then HTTPS polling.
+/// itself, WebSocket first, then HTTPS polling. A device enrolled with a security key keeps
+/// one of these too ([`crate::key`]).
 pub struct Lobby {
     opts: Options,
-    id: u32,
-    token: String,
+    /// `invite/<id>` or `key/<group>`.
+    path: String,
+    /// The query that proves the right to it: `token=...` and, for a key, the device.
+    query: String,
     ws: Option<pairing::AnyMailbox>,
     queue: std::collections::VecDeque<Knock>,
     polling: bool,
@@ -260,13 +273,17 @@ pub struct Lobby {
 
 impl Lobby {
     pub fn new(opts: &Options, inv: &Invite) -> Self {
-        Self { opts: inv.opts(opts), id: inv.id, token: inv.token.clone(), ws: None, queue: Default::default(), polling: false }
+        Self::at(inv.opts(opts), format!("invite/{}", inv.id), format!("token={}", inv.token))
+    }
+
+    pub(crate) fn at(opts: Options, path: String, query: String) -> Self {
+        Self { opts, path, query, ws: None, queue: Default::default(), polling: false }
     }
 
     async fn connect(&mut self) -> Result<()> {
         crate::session::use_proxy(&self.opts);
         if !self.polling {
-            let url = format!("{}/invite/{}/host?token={}", self.opts.ws_base(), self.id, self.token);
+            let url = format!("{}/{}/host?{}", self.opts.ws_base(), self.path, self.query);
             match timeout(self.opts.websocket_timeout, platform::mailbox_connect(&url)).await {
                 Some(Ok(m)) => {
                     self.ws = Some(pairing::AnyMailbox::WebSocket(m));
@@ -289,7 +306,7 @@ impl Lobby {
                 return Ok(k);
             }
             if self.polling {
-                let url = format!("{}/invite/{}/wait?token={}&wait=25000", self.opts.base(), self.id, self.token);
+                let url = format!("{}/{}/wait?{}&wait=25000", self.opts.base(), self.path, self.query);
                 match platform::http_get_json(&url).await {
                     Ok(v) => {
                         backoff = Duration::from_secs(1);
@@ -342,7 +359,7 @@ impl Lobby {
                     tracing::info!("invite lobby closed: {e:#}");
                     self.ws = None;
                     // A lobby that won't reopen may be gone: ask over HTTPS, which says so.
-                    let url = format!("{}/invite/{}/wait?token={}&wait=0", self.opts.base(), self.id, self.token);
+                    let url = format!("{}/{}/wait?{}&wait=0", self.opts.base(), self.path, self.query);
                     if let Err(e) = platform::http_get_json(&url).await
                         && gone(&e)
                     {
@@ -370,18 +387,26 @@ pub async fn answer(opts: &Options, inv: &Invite, knock: &Knock) -> Result<Sessi
         Kind::Link => inv.link_secret.clone(),
     };
     let pw = password(inv.id, knock.kind, &secret);
+    let mut s = Box::pin(pair_on(o, knock.nameplate, &pw, true)).await?;
+    s.set_grants(inv.grants.clone());
+    Ok(s)
+}
+
+/// Run SPAKE2 with `pw` through the pairing mailbox `nameplate`, then start the session.
+/// Uses a fresh key, as every pairing does.
+pub(crate) async fn pair_on(opts: Options, nameplate: u32, pw: &str, host: bool) -> Result<Session> {
     let stage = crate::errors::Stage("pairing");
-    let sk = o.secret_key.clone().unwrap_or_else(SecretKey::generate);
-    let mut mb = open_mailbox(&o, &format!("pair/{}", knock.nameplate)).await.context(stage)?;
-    let paired = timeout(PAIR_WAIT, pairing::run(&mut mb, &pw, true, sk.public(), IS_BROWSER))
+    let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
+    let mut mb = open_mailbox(&opts, &format!("pair/{nameplate}")).await.context(stage)?;
+    let paired = timeout(PAIR_WAIT, pairing::run(&mut mb, pw, host, sk.public(), IS_BROWSER))
         .await
-        .ok_or_else(|| anyhow!("the other device left before pairing finished"))
+        .ok_or_else(|| {
+            if host { anyhow!("the other device left before pairing finished") } else { anyhow!("the other device didn't answer") }
+        })
         .context(stage)?
         .context(stage)?;
     drop(mb);
-    let mut s = Box::pin(Session::establish(o, sk, paired)).await.context(crate::errors::Stage("relay"))?;
-    s.set_grants(inv.grants.clone());
-    Ok(s)
+    Box::pin(Session::establish(opts, sk, paired)).await.context(crate::errors::Stage("relay"))
 }
 
 /// What a device was given to pair with: a code it typed, or a link (or its fragment).
@@ -436,15 +461,14 @@ pub async fn redeem(opts: Options, ticket: &Ticket) -> Result<Session> {
         .ok_or_else(|| anyhow!("no mailbox"))
         .context(stage)?;
     let pw = password(id, kind, &secret);
-    let sk = opts.secret_key.clone().unwrap_or_else(SecretKey::generate);
-    let mut mb = open_mailbox(&opts, &format!("pair/{nameplate}")).await.context(stage)?;
-    let paired = timeout(PAIR_WAIT, pairing::run(&mut mb, &pw, false, sk.public(), IS_BROWSER))
-        .await
-        .ok_or_else(|| anyhow!("the device that made this code or invite didn't answer (after a few wrong codes it waits a while before it answers again; try again in a minute)"))
-        .context(stage)?
-        .context(stage)?;
-    drop(mb);
-    Box::pin(Session::establish(opts, sk, paired)).await.context(crate::errors::Stage("relay"))
+    Box::pin(pair_on(opts, nameplate as u32, &pw, false)).await.map_err(|e| {
+        if format!("{e:#}").contains("didn't answer") {
+            anyhow!("the device that made this code or invite didn't answer (after a few wrong codes it waits a while before it answers again; try again in a minute)")
+                .context(stage)
+        } else {
+            e
+        }
+    })
 }
 
 #[cfg(test)]

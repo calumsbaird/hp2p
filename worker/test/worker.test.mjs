@@ -331,6 +331,44 @@ test("invite: the inviter's lobby gets each knock with a fresh mailbox, until it
   assert.equal((await knock()).status, 404, "a revoked invite is gone");
 });
 
+test("security key group: only the token's holders list, host and knock; knocks reach one device", async () => {
+  const token = randHex(32);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", Buffer.from(token, "hex")));
+  const group = hex(digest.slice(0, 16));
+  const url = (a, q = "") => `${BASE}/key/${group}/${a}?token=${token}${q}`;
+  assert.equal((await fetch(`${BASE}/key/config`)).status, 200);
+  assert.equal((await (await fetch(url("devices"))).json()).length, 0, "a new group is empty");
+  // Another token for this group is refused everywhere.
+  const other = randHex(32);
+  assert.equal((await fetch(`${BASE}/key/${group}/devices?token=${other}`)).status, 403);
+  assert.equal((await fetch(`${BASE}/key/${group}/knock?token=${other}`, { method: "POST", body: "{}" })).status, 403);
+  // Two devices: one with a lobby socket, one polling.
+  const [a, b] = [randHex(8), randHex(8)];
+  const sock = new WebSocket(`${WS_BASE}/key/${group}/host?token=${token}&dev=${a}&name=c2VhbGVk`);
+  const q = new Queue();
+  sock.onmessage = (ev) => q.push(JSON.parse(ev.data));
+  await new Promise((res, rej) => ((sock.onopen = res), (sock.onerror = rej)));
+  assert.deepEqual(await (await fetch(url("wait", `&dev=${b}&name=b3RoZXI&wait=0`))).json(), []);
+  const list = await (await fetch(url("devices"))).json();
+  assert.equal(list.length, 2);
+  assert.ok(list.every((d) => d.online));
+  assert.equal(list.find((d) => d.id === a).name, "c2VhbGVk", "names are kept as sealed");
+  const knock = (dev, extra = {}) => fetch(url("knock"), { method: "POST", body: JSON.stringify({ dev, ...extra }) });
+  const k = await (await knock(a, { from: b, temp: true })).json();
+  const got = await q.next();
+  assert.deepEqual(got, { type: "knock", nameplate: k.nameplate, from: b, temp: true });
+  // A knock for the polling device waits for its next poll, not on the other's socket.
+  const k2 = await (await knock(b)).json();
+  const polled = await (await fetch(url("wait", `&dev=${b}&name=b3RoZXI&wait=0`))).json();
+  assert.equal(polled[0].nameplate, k2.nameplate);
+  assert.equal(polled[0].temp, false);
+  assert.equal((await knock(randHex(8))).status, 404, "unknown device");
+  // Leaving: the socket is told and closed, and it's off the list.
+  assert.equal((await fetch(url("forget"), { method: "POST", body: JSON.stringify({ dev: a }) })).status, 204);
+  assert.equal((await q.next()).type, "gone");
+  assert.deepEqual((await (await fetch(url("devices"))).json()).map((d) => d.id), [b]);
+});
+
 test("pairing mailbox works over HTTPS polling (WebSocket on the other side)", async () => {
   const nameplate = await newMailbox();
   const ws = new WebSocket(`${WS_BASE}/pair/${nameplate}`);

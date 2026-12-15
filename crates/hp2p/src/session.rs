@@ -217,6 +217,10 @@ pub struct PairRecord {
     /// before grants. Local policy: the other device never sees it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grants: Option<Vec<String>>,
+    /// Paired through a security key ([`crate::key`]): the other device's id in the key's
+    /// group, or `"visitor"` for a device that touched the key without enrolling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_device: Option<String>,
 }
 
 /// The secret key never goes into logs.
@@ -520,6 +524,7 @@ impl Session {
             last_route: None,
             last_state: None,
             grants: prev.and_then(|p| p.grants.clone()),
+            key_device: prev.and_then(|p| p.key_device.clone()),
         };
         let me = sk.public();
         // HTTPS polling goes through the Worker like the relay does: pace it like the relay
@@ -866,6 +871,12 @@ impl Session {
     pub fn set_grants(&mut self, grants: Option<Vec<String>>) {
         self.record.grants = grants.clone();
         self.setup.record.grants = grants;
+    }
+
+    /// Mark the session as paired through a security key (see [`PairRecord::key_device`]).
+    pub fn set_key_device(&mut self, dev: Option<String>) {
+        self.record.key_device = dev.clone();
+        self.setup.record.key_device = dev;
     }
 
     /// The pairing to save, so the two devices can reconnect later without a code.
