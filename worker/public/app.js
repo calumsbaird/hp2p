@@ -1,7 +1,7 @@
 // Demo page glue. All networking, pairing and encryption is the Rust library compiled to
 // WebAssembly (pkg/hp2p.js); this file only draws the page, keeps saved pairings and
 // builds the debug report.
-import init, { host, join, reconnect, qr_svg, version, report_error, set_error_reports } from "./pkg/hp2p.js";
+import init, { host, join, reconnect, qr_svg, version, report_error, set_error_reports, create_invite, invite_from_json } from "./pkg/hp2p.js";
 import { createConnView } from "./conn-view.js";
 import { checkNat, checkTurn } from "./netcheck.js";
 
@@ -14,7 +14,91 @@ const el = (tag, cls, text) => {
 };
 const params = new URLSearchParams(location.search);
 const WORKER = params.get("worker") ?? location.origin;
-const STORE = "hp2p.pairings";
+const STORE = "hp2p.pairings"; // plain JSON: only where the vault below can't be used
+const INVITE_STORE = "hp2p.invites";
+
+// ---------- the vault: saved pairings and invites hold private keys ----------
+// They're kept in localStorage encrypted with AES-GCM under a key that WebCrypto made
+// non-extractable and IndexedDB keeps, so a copy of localStorage (a backup, a sync, a
+// script that dumps it) gets ciphertext, and not even this page's own script can read the
+// key out. Where IndexedDB or WebCrypto aren't there (some private windows, plain HTTP on
+// another host) it falls back to plain localStorage, as before, and says so.
+const SEALED = { [STORE]: "hp2p.vault.pairings", [INVITE_STORE]: "hp2p.vault.invites" };
+let vaultKey = null;
+let unreadable = false;
+const b64 = (u8) => btoa(String.fromCharCode(...u8));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+function idb(mode, fn) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("hp2p", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("keys");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction("keys", mode);
+      const req = fn(tx.objectStore("keys"));
+      tx.oncomplete = () => (open.result.close(), resolve(req.result));
+      tx.onerror = () => (open.result.close(), reject(tx.error));
+    };
+  });
+}
+async function openVault() {
+  try {
+    if (!globalThis.indexedDB || !crypto?.subtle) return null;
+    let key = await idb("readonly", (s) => s.get("vault"));
+    if (!key) {
+      key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+      await idb("readwrite", (s) => s.put(key, "vault"));
+      key = await idb("readonly", (s) => s.get("vault")); // make sure it really was kept
+    }
+    return key ?? null;
+  } catch {
+    return null;
+  }
+}
+async function sealedRead(store) {
+  if (vaultKey) {
+    const blob = localStorage.getItem(SEALED[store]);
+    if (blob) {
+      try {
+        const { iv, ct } = JSON.parse(blob);
+        const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(iv) }, vaultKey, unb64(ct));
+        return JSON.parse(new TextDecoder().decode(pt));
+      } catch {
+        // Keep the blob aside rather than let the next save write over it: it may yet be
+        // readable with the key it was sealed under (a restored profile, say).
+        const aside = `${SEALED[store]}.unreadable`;
+        if (!localStorage.getItem(aside)) localStorage.setItem(aside, blob);
+        unreadable = true;
+        log(`saved data couldn't be decrypted here (the browser's key store was cleared?); kept it aside as ${aside}`);
+        return [];
+      }
+    }
+  }
+  try {
+    return JSON.parse(localStorage.getItem(store) ?? "[]");
+  } catch {
+    return [];
+  }
+}
+const writes = {};
+function sealedWrite(store, value) {
+  // Writes go in order, so a slow encryption never lands after a newer one.
+  writes[store] = (writes[store] ?? Promise.resolve()).then(async () => {
+    if (vaultKey) {
+      try {
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, vaultKey, new TextEncoder().encode(JSON.stringify(value)));
+        localStorage.setItem(SEALED[store], JSON.stringify({ v: 1, iv: b64(iv), ct: b64(new Uint8Array(ct)) }));
+        localStorage.removeItem(store); // a plain copy from before the vault
+        return;
+      } catch {}
+    }
+    localStorage.setItem(store, JSON.stringify(value));
+  });
+  return writes[store];
+}
+let PAIRS = [];
+let INVITES = [];
 
 // Errors the library doesn't catch itself go to the Worker's error log too (code, a short
 // message and the recent log lines; no addresses, codes or keys). ?noreports=1 turns it off.
@@ -460,7 +544,7 @@ function heard() {
     const p = all.find((x) => x.rec.peer === lastPeer);
     if (p) {
       p.seen = now;
-      localStorage.setItem(STORE, JSON.stringify(all));
+      storePairings(all);
     }
   }
 }
@@ -486,11 +570,11 @@ setInterval(drawSeen, 1000);
 // ---------- pairing ----------
 
 function pairings() {
-  try {
-    return JSON.parse(localStorage.getItem(STORE) ?? "[]");
-  } catch {
-    return [];
-  }
+  return PAIRS.map((p) => ({ ...p }));
+}
+function storePairings(all) {
+  PAIRS = all;
+  sealedWrite(STORE, all);
 }
 // Keep a pairing (newest first). A name given here wins; otherwise the saved name stays,
 // or the other device's own description ("Safari 26 on iPhone") is used.
@@ -501,7 +585,7 @@ function savePairing(rec, name) {
   const keep = old && !old.auto ? old.name : null;
   const finalName = name ?? keep ?? auto(rec);
   all.unshift({ name: finalName, auto: !name && !keep, rec, last: Date.now() });
-  localStorage.setItem(STORE, JSON.stringify(all.slice(0, 20)));
+  storePairings(all.slice(0, 20));
 }
 
 const ago = (t) => {
@@ -525,7 +609,7 @@ function pairingDetails(p) {
   const bits = [what, `last connected ${ago(last)}${how ? `, ${how}` : ""}`];
   if (p.seen && p.seen > last + 60000) bits.push(`last heard ${ago(p.seen)}`);
   if (r.paired_at) bits.push(`paired ${ago(r.paired_at * 1000)}`);
-  bits.push(r.role === "host" ? "you showed the code" : "you typed the code");
+  bits.push(r.role === "host" ? "you showed the code or invite" : "you typed the code");
   return bits.join(" · ");
 }
 function renderSaved() {
@@ -545,7 +629,7 @@ function renderSaved() {
     };
     const rm = el("button", "ghost small", "Forget");
     rm.onclick = () => {
-      localStorage.setItem(STORE, JSON.stringify(pairings().filter((x) => x.rec.peer !== p.rec.peer)));
+      storePairings(pairings().filter((x) => x.rec.peer !== p.rec.peer));
       renderSaved();
     };
     const btns = el("div", "row");
@@ -685,8 +769,8 @@ $("hostBtn").onclick = () => {
   start(() =>
     host(
       WORKER,
-      (code) => {
-        const link = `${location.origin}${location.pathname}${location.search}#${code}`;
+      (code, fragment) => {
+        const link = `${location.origin}${location.pathname}${location.search}#${fragment}`;
         $("code").textContent = code;
         $("link").href = link;
         $("link").textContent = link.replace(/^https?:\/\//, "");
@@ -713,6 +797,111 @@ $("joinForm").onsubmit = (e) => {
     pageStep("this", "worker", "join · PAKE messages through the mailbox (it can't read them)", "relay");
   }
 };
+// ---------- invites ----------
+// Each live invite waits here for devices to redeem it, while the page is open.
+
+const liveInvites = new Map(); // id -> Hp2pInvite
+const linkFor = (inv) => `${location.origin}${location.pathname}${location.search}#${inv.fragment()}`;
+function saveInvites() {
+  INVITES = [...liveInvites.values()].map((inv) => inv.to_json());
+  sealedWrite(INVITE_STORE, INVITES);
+}
+const untilText = (t) => {
+  const s = Math.max(0, t - Date.now() / 1000);
+  return s > 2 * 86400 ? `${Math.round(s / 86400)} days` : s > 7200 ? `${Math.round(s / 3600)} hours` : `${Math.max(1, Math.round(s / 60))} min`;
+};
+function renderInvites() {
+  const ul = $("inviteList");
+  ul.textContent = "";
+  for (const inv of liveInvites.values()) {
+    const li = el("li", "invite");
+    const left = inv.uses_left();
+    li.append(
+      el("div", "code mono", inv.code()),
+      el(
+        "div",
+        "muted small",
+        `${left < 0 ? "Any number of devices" : left === 1 ? "1 more device" : `${left} more devices`} · ends in ${untilText(inv.expires_at())} · used ${inv.used()} times`,
+      ),
+    );
+    const qr = el("div", "qr-small");
+    qr.hidden = true;
+    const btns = el("div", "row");
+    const show = el("button", "ghost small", "QR code");
+    show.onclick = () => {
+      if (!qr.firstChild) qr.innerHTML = qr_svg(linkFor(inv)); // SVG made by the library from our own link
+      qr.hidden = !qr.hidden;
+    };
+    const cl = el("button", "ghost small", "Copy link");
+    cl.onclick = () => copy(linkFor(inv), "Invite link copied");
+    const cc = el("button", "ghost small", "Copy code");
+    cc.onclick = () => copy(inv.code(), "Invite code copied");
+    const rv = el("button", "ghost small", "Withdraw");
+    rv.onclick = async () => {
+      liveInvites.delete(inv.id());
+      saveInvites();
+      renderInvites();
+      await inv.revoke().catch((e) => log(`withdrawing invite: ${e.message ?? e}`));
+      toast("Invite withdrawn");
+    };
+    btns.append(cl, cc, show, rv);
+    li.append(btns, qr);
+    ul.append(li);
+  }
+}
+async function serveInvite(inv) {
+  const id = inv.id();
+  liveInvites.set(id, inv);
+  renderInvites();
+  while (liveInvites.has(id) && inv.live()) {
+    try {
+      const s = await inv.next(log, options.webrtc);
+      saveInvites();
+      const rec = JSON.parse(s.pair_record());
+      log(`a device paired with invite ${id}`);
+      if (!session && !resume.on) {
+        attach(s);
+      } else {
+        // This page carries one session at a time: keep the new pairing to reconnect later.
+        savePairing(rec);
+        s.close().catch(() => {});
+        toast("A device paired with your invite");
+        renderSaved();
+      }
+    } catch (e) {
+      saveInvites();
+      const msg = e.message ?? String(e);
+      log(`invite ${id}: ${msg}`);
+      if (/expired|withdrawn|ended/.test(msg)) break;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    renderInvites();
+  }
+  liveInvites.delete(id);
+  saveInvites();
+  renderInvites();
+}
+$("inviteLink").onclick = (e) => {
+  e.preventDefault();
+  $("invitesWrap").hidden = false;
+  $("invitesWrap").scrollIntoView({ behavior: "smooth" });
+};
+$("inviteForm").onsubmit = async (e) => {
+  e.preventDefault();
+  $("inviteBtn").disabled = true;
+  try {
+    const inv = await create_invite(WORKER, Number($("inviteUses").value), Number($("inviteTtl").value), 6);
+    serveInvite(inv);
+    saveInvites();
+    toast("Invite made");
+  } catch (err) {
+    log(`making an invite: ${err.message ?? err}`);
+    toast(`Couldn't make an invite: ${err.message ?? err}`);
+  } finally {
+    $("inviteBtn").disabled = false;
+  }
+};
+
 $("closeBtn").onclick = async () => {
   userClosed = true;
   wakeResume?.();
@@ -950,10 +1139,27 @@ await init();
 wasmReady = true;
 if (params.has("noreports")) set_error_reports(false);
 $("version").textContent = `v${version()}`;
+vaultKey = await openVault();
+PAIRS = await sealedRead(STORE);
+INVITES = await sealedRead(INVITE_STORE);
+if (vaultKey && localStorage.getItem(STORE)) storePairings(PAIRS); // seal a plain copy from before
+$("vaultNote").textContent = vaultKey
+  ? "Pairings and invites are kept encrypted, under a key this browser keeps and won't hand out."
+  : "This browser can't keep a private key store here, so pairings and invites are kept unencrypted in its local storage.";
+if (unreadable) $("vaultNote").textContent += " Pairings saved before couldn't be decrypted (this browser's key store was cleared), so pair those devices again.";
 renderSaved();
+for (const j of INVITES) {
+  try {
+    const inv = invite_from_json(j);
+    if (inv.live()) serveInvite(inv);
+  } catch {}
+}
+if (liveInvites.size) $("invitesWrap").hidden = false;
+saveInvites();
 setView(view, params.get("tab"));
 const fromLink = decodeURIComponent(location.hash.slice(1)).trim();
-if (fromLink) {
+if (fromLink === "invites") $("invitesWrap").hidden = false;
+else if (fromLink) {
   $("codeIn").value = fromLink;
   start.how = "join from an invite link";
   start(() => join(WORKER, fromLink, log, options.webrtc));

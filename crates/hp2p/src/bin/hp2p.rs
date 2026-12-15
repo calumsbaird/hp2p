@@ -11,7 +11,7 @@
 //! so a browser can pair with a daemon), `h` hello (the sender's host name), `f` a file and
 //! `t` a TCP forward.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use hp2p::{
-    Options, PairRecord, Session,
+    Invite, InviteSpec, NodeEvent, Options, PairRecord, Session,
     demo::{self, ChatOut},
     errors::{self, ErrorReport},
 };
@@ -37,7 +37,16 @@ const USAGE: &str = "hp2p: pair devices once, then send files, forward ports and
 Everyday:
   hp2p                          start (with the settings from last time) and show what's connected
   hp2p pair                     show a QR code, a link and a code for another device to join
-  hp2p pair CODE                join with a code another device shows
+                                (one device, 10 minutes)
+  hp2p pair CODE|LINK           join with a code or invite another device made
+  hp2p invite [--uses N] [--expires 7d] [--words 6]
+                                an invite to write down or send (email, Signal): a code of
+                                6 words and a link; devices pair with it while it lasts, with
+                                nobody at this one (default: 1 use, 24h; --uses 0: no limit)
+  hp2p invites                  this device's invites, with their codes and links
+  hp2p revoke ID                withdraw an invite
+  hp2p allow NAME all|PROTO,... which protocols a paired device may use here
+                                (pair and invite take --allow too; default all)
   hp2p status                   paired devices, the route each one uses, and why
   hp2p unpair NAME              forget a paired device
   hp2p doctor                   check this device's connection and say what to fix
@@ -161,21 +170,15 @@ fn now_secs() -> u64 {
 
 // ---------- daemon state ----------
 
-struct Peer {
-    file: PeerFile,
-    session: Option<Arc<Session>>,
-    state: String,
-    since: Instant,
-    last_error: Option<String>,
-    connects: u32,
-}
-
 struct Daemon {
     cfg: Mutex<Config>,
-    peers: Mutex<HashMap<String, Peer>>,
+    /// Saved pairings by name; the node keeps each one connected.
+    peers: Mutex<HashMap<String, PeerFile>>,
+    node: hp2p::Node,
     events: broadcast::Sender<Value>,
     stop: tokio::sync::Notify,
-    stopped: Mutex<HashSet<String>>,
+    /// This device's invites by id, kept in invites.json.
+    invites: Mutex<HashMap<u32, Invite>>,
 }
 
 type D = Arc<Daemon>;
@@ -206,7 +209,7 @@ impl Daemon {
         }
         let hits: Vec<&String> = peers
             .iter()
-            .filter(|(_, p)| p.file.hostname.as_deref() == Some(q) || (q.len() >= 4 && p.file.record.peer.starts_with(q)))
+            .filter(|(_, p)| p.hostname.as_deref() == Some(q) || (q.len() >= 4 && p.record.peer.starts_with(q)))
             .map(|(n, _)| n)
             .collect();
         match hits.as_slice() {
@@ -217,33 +220,19 @@ impl Daemon {
     }
 
     fn session(&self, name: &str) -> Result<Arc<Session>> {
-        let peers = self.peers.lock().unwrap();
-        let p = peers.get(name).ok_or_else(|| anyhow!("no peer called {name}"))?;
-        p.session.clone().ok_or_else(|| anyhow!("{name} isn't connected right now ({})", p.state))
+        self.node.session(name)
     }
 
     fn save_peer(&self, name: &str) -> Result<()> {
-        let file = self.peers.lock().unwrap().get(name).map(|p| p.file.clone());
+        let file = self.peers.lock().unwrap().get(name).cloned();
         if let Some(f) = file {
             write_private(&home().join("peers").join(format!("{name}.json")), &serde_json::to_vec_pretty(&f)?)?;
         }
         Ok(())
     }
-
-    fn set_state(&self, name: &str, state: &str, err: Option<String>) {
-        if let Some(p) = self.peers.lock().unwrap().get_mut(name) {
-            if p.state != state {
-                p.since = Instant::now();
-            }
-            p.state = state.into();
-            if err.is_some() {
-                p.last_error = err;
-            }
-        }
-    }
 }
 
-fn unique_name(peers: &HashMap<String, Peer>, want: &str) -> String {
+fn unique_name(peers: &HashMap<String, PeerFile>, want: &str) -> String {
     let clean: String = want
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
@@ -255,96 +244,55 @@ fn unique_name(peers: &HashMap<String, Peer>, want: &str) -> String {
     (2..).map(|i| format!("{base}-{i}")).find(|n| !peers.contains_key(n)).unwrap()
 }
 
-/// Keep one peer connected: reconnect whenever the connection drops, with backoff.
-async fn peer_loop(d: D, name: String, mut first: Option<Session>) {
-    let mut backoff = Duration::from_secs(1);
-    let mut failures = 0u32;
-    loop {
-        if d.stopped.lock().unwrap().contains(&name) {
-            return;
-        }
-        let s = match first.take() {
-            Some(s) => Ok(s),
-            None => {
-                let (rec, waiting) = match d.peers.lock().unwrap().get(&name) {
-                    Some(p) => (p.file.record.clone(), p.file.record.role == "host"),
-                    None => return,
-                };
-                d.set_state(&name, if waiting { "waiting for the peer" } else { "connecting" }, None);
-                // An empty Worker means: the one the pair was made on.
-                let opts = Options::new(String::new());
-                hp2p::reconnect(opts, &rec).await
-            }
-        };
-        match s {
-            Ok(s) => {
-                backoff = Duration::from_secs(1);
-                failures = 0;
-                let s = Arc::new(s);
-                {
-                    let mut peers = d.peers.lock().unwrap();
-                    let Some(p) = peers.get_mut(&name) else { return };
-                    p.session = Some(s.clone());
-                    p.connects += 1;
-                }
-                d.set_state(&name, "connected", None);
-                d.emit(json!({"event": "connected", "peer": name}));
-                serve_session(d.clone(), name.clone(), s.clone());
-                let reason = s.conn.closed().await;
-                if let Some(p) = d.peers.lock().unwrap().get_mut(&name) {
-                    p.session = None;
-                }
-                // The peer came back on a new connection (its page reloaded, its app
-                // restarted): carry on with that one, on the same endpoint, right away.
-                if let Some(next) = s.take_newer() {
-                    d.emit(json!({"event": "reconnected", "peer": name}));
-                    first = Some(next);
-                    continue;
-                }
-                s.endpoint.close().await;
-                d.set_state(&name, "disconnected", Some(reason.to_string()));
-                d.emit(json!({"event": "disconnected", "peer": name, "reason": reason.to_string()}));
-            }
-            Err(e) => {
-                failures += 1;
-                // A peer that's simply offline fails every time; report an outage once, on
-                // the third failure in a row.
-                if failures == 3 {
-                    d.report("session.reconnect", "relay", &e);
-                }
-                d.set_state(&name, "retrying", Some(format!("{e:#}")));
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
-            }
-        }
-    }
-}
-
-/// Handle the streams a connected peer opens, and say hello.
-fn serve_session(d: D, name: String, s: Arc<Session>) {
-    let ev = s.clone();
-    let (d2, n2) = (d.clone(), name.clone());
+/// Follow the node: say hello to each peer that connects, pass its events on, and handle
+/// the streams peers open (ping, chat, hello, files, ports).
+fn serve(d: D) {
+    let mut ev = d.node.subscribe();
+    let d2 = d.clone();
     tokio::spawn(async move {
-        while let Some(e) = ev.next_event().await {
-            d2.emit(json!({"event": "route", "peer": n2, "text": e}));
+        loop {
+            let e = match ev.recv().await {
+                Ok(e) => e,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return,
+            };
+            match e {
+                NodeEvent::Connected { peer } | NodeEvent::Reconnected { peer } => {
+                    d2.emit(json!({"event": "connected", "peer": peer}));
+                    let d3 = d2.clone();
+                    tokio::spawn(async move {
+                        let host = hostname();
+                        if let Ok((mut send, _recv)) = d3.node.open(&peer, hp2p::node::APP).await {
+                            let mut buf = vec![HELLO];
+                            buf.extend_from_slice(&(host.len() as u16).to_be_bytes());
+                            buf.extend_from_slice(host.as_bytes());
+                            let _ = send.write_all(&buf).await;
+                            let _ = send.finish();
+                        }
+                    });
+                }
+                NodeEvent::Disconnected { peer, reason } => {
+                    d2.emit(json!({"event": "disconnected", "peer": peer, "reason": reason}));
+                }
+                NodeEvent::Retrying { error, failures, .. } => {
+                    // A peer that's simply offline fails every time; report an outage once,
+                    // on the third failure in a row.
+                    if failures == 3 {
+                        d2.report("session.reconnect", "relay", &error);
+                    }
+                }
+                NodeEvent::Route { peer, text } => d2.emit(json!({"event": "route", "peer": peer, "text": text})),
+                _ => {}
+            }
         }
     });
-    let hs = s.clone();
+    let mut incoming = d.node.handle(hp2p::node::APP);
     tokio::spawn(async move {
-        let host = hostname();
-        if let Ok((mut send, _recv)) = hs.open().await {
-            let mut buf = vec![HELLO];
-            buf.extend_from_slice(&(host.len() as u16).to_be_bytes());
-            buf.extend_from_slice(host.as_bytes());
-            let _ = send.write_all(&buf).await;
-            let _ = send.finish();
-        }
-    });
-    tokio::spawn(async move {
-        while let Some((send, recv)) = s.accept().await {
-            let (d, name) = (d.clone(), name.clone());
+        while let Some(i) = incoming.recv().await {
+            let d = d.clone();
             tokio::spawn(async move {
-                if let Err(e) = on_stream(d.clone(), &name, send, recv).await {
+                let name = i.peer;
+                if let Err(e) = on_stream(d.clone(), &name, i.send, i.recv).await {
                     d.report("stream.incoming", "stream", &e);
                     d.emit(json!({"event": "stream_error", "peer": name, "error": format!("{e:#}")}));
                 }
@@ -382,8 +330,8 @@ async fn on_stream(d: D, peer: &str, mut send: SendStream, mut recv: RecvStream)
             let changed = {
                 let mut peers = d.peers.lock().unwrap();
                 match peers.get_mut(peer) {
-                    Some(p) if p.file.hostname.as_deref() != Some(host.as_str()) => {
-                        p.file.hostname = Some(host.clone());
+                    Some(p) if p.hostname.as_deref() != Some(host.as_str()) => {
+                        p.hostname = Some(host.clone());
                         true
                     }
                     _ => false,
@@ -528,10 +476,18 @@ async fn daemon(worker: Option<String>, no_reports: Option<bool>) -> Result<()> 
     let d: D = Arc::new(Daemon {
         cfg: Mutex::new(cfg),
         peers: Mutex::new(HashMap::new()),
+        // An empty Worker means: the one each pairing was made on.
+        node: hp2p::Node::new(Options::new(String::new())),
         events,
         stop: tokio::sync::Notify::new(),
-        stopped: Mutex::new(HashSet::new()),
+        invites: Mutex::new(load_invites()),
     });
+    serve(d.clone());
+    // Keep each live invite's lobby open; drop the ones that ran out while hp2p was off.
+    let ids: Vec<u32> = d.invites.lock().unwrap().keys().copied().collect();
+    for id in ids {
+        tokio::spawn(serve_invite(d.clone(), id));
+    }
     // Load saved pairings and keep each one connected.
     let peers_dir = dir.join("peers");
     if let Ok(rd) = std::fs::read_dir(&peers_dir) {
@@ -543,11 +499,9 @@ async fn daemon(worker: Option<String>, no_reports: Option<bool>) -> Result<()> 
             match std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<PeerFile>(&b).ok()) {
                 Some(f) => {
                     let name = f.name.clone();
-                    d.peers.lock().unwrap().insert(
-                        name.clone(),
-                        Peer { file: f, session: None, state: "starting".into(), since: Instant::now(), last_error: None, connects: 0 },
-                    );
-                    tokio::spawn(peer_loop(d.clone(), name, None));
+                    let record = f.record.clone();
+                    d.peers.lock().unwrap().insert(name.clone(), f);
+                    d.node.add(&name, record);
                 }
                 None => eprintln!("skipping unreadable pairing {}", path.display()),
             }
@@ -604,7 +558,7 @@ async fn daemon(worker: Option<String>, no_reports: Option<bool>) -> Result<()> 
         }
     }
     let _ = std::fs::remove_file(&sock);
-    let sessions: Vec<Arc<Session>> = d.peers.lock().unwrap().values().filter_map(|p| p.session.clone()).collect();
+    let sessions: Vec<Arc<Session>> = d.node.peers().into_iter().filter_map(|p| p.session).collect();
     for s in sessions {
         s.conn.close(0u32.into(), b"daemon stopping");
         s.endpoint.close().await;
@@ -630,14 +584,52 @@ async fn handle(
             Ok(())
         }
         "pair" => pair(d, &req, reply).await,
+        "invite" => invite_cmd(d, &req, reply).await,
+        "invites" => {
+            let mut all: Vec<Invite> = d.invites.lock().unwrap().values().cloned().collect();
+            all.sort_by_key(|i| i.created_at);
+            if all.is_empty() {
+                return reply.msg("no invites; make one with `hp2p invite`").await;
+            }
+            let lines: Vec<String> =
+                all.iter().map(|i| format!("{}\n  code {}\n  link {}", describe_invite(i), i.code(), i.link())).collect();
+            reply.send(json!({"msg": lines.join("\n\n"), "invites": all.iter().map(|i| json!({"id": i.id, "code": i.code(), "link": i.link(), "expires_at": i.expires_at, "uses_left": i.uses_left, "used": i.used})).collect::<Vec<_>>()})).await
+        }
+        "revoke" => {
+            let id: u32 = str_arg(&req, "id").ok_or_else(|| anyhow!("usage: hp2p revoke ID"))?.parse().context("usage: hp2p revoke ID")?;
+            if !d.invites.lock().unwrap().contains_key(&id) {
+                bail!("no invite {id} here (`hp2p invites` lists them)");
+            }
+            drop_invite(&d, id, "withdrawn").await;
+            reply.msg(format!("withdrew invite {id}")).await
+        }
+        "allow" => {
+            let name = d.resolve(str_arg(&req, "peer").ok_or_else(|| anyhow!("which peer?"))?)?;
+            let grants = grants_arg(&req);
+            if str_arg(&req, "allow").is_none() {
+                bail!("usage: hp2p allow NAME all|PROTO,...");
+            }
+            d.node.set_grants(&name, grants.clone());
+            if let Some(f) = d.peers.lock().unwrap().get_mut(&name) {
+                f.record.grants = grants.clone();
+            }
+            d.save_peer(&name)?;
+            reply.msg(match grants {
+                None => format!("{name} may use everything here"),
+                Some(g) if g.is_empty() => format!("{name} may use nothing here"),
+                Some(g) => format!("{name} may use only: {}", g.join(", ")),
+            }).await
+        }
         "status" => {
             let cfg = d.cfg.lock().unwrap().clone();
+            let files = d.peers.lock().unwrap().clone();
             let mut peers: Vec<Value> = d
-                .peers
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(name, p)| {
+                .node
+                .peers()
+                .into_iter()
+                .map(|p| {
+                    let name = &p.name;
+                    let hostname = files.get(name).and_then(|f| f.hostname.clone());
                     let (route, rtt, report, public) = match &p.session {
                         Some(s) => {
                             let (r, rtt) = s.current_route();
@@ -646,10 +638,11 @@ async fn handle(
                         None => ("none".into(), None, None, Value::Null),
                     };
                     json!({
-                        "name": name, "hostname": p.file.hostname, "id": p.file.record.peer,
-                        "browser": p.file.record.peer_is_browser, "role": p.file.record.role,
-                        "state": p.state, "for_secs": p.since.elapsed().as_secs(), "connects": p.connects,
+                        "name": name, "hostname": hostname, "id": p.record.peer,
+                        "browser": p.record.peer_is_browser, "role": p.record.role,
+                        "state": p.state.as_str(), "for_secs": p.since.as_secs(), "connects": p.connects,
                         "route": route, "rtt_ms": rtt, "report": report, "last_error": p.last_error, "public": public,
+                        "grants": p.record.grants,
                     })
                 })
                 .collect();
@@ -774,11 +767,8 @@ async fn handle(
         }
         "forget" => {
             let name = d.resolve(str_arg(&req, "peer").ok_or_else(|| anyhow!("which peer?"))?)?;
-            d.stopped.lock().unwrap().insert(name.clone());
-            let p = d.peers.lock().unwrap().remove(&name);
-            if let Some(s) = p.and_then(|p| p.session) {
-                s.conn.close(0u32.into(), b"forgotten");
-            }
+            d.peers.lock().unwrap().remove(&name);
+            d.node.remove(&name);
             let _ = std::fs::remove_file(home().join("peers").join(format!("{name}.json")));
             reply.msg(format!("forgot {name}")).await
         }
@@ -803,62 +793,231 @@ async fn open_one(d: &D, name: &str, port: u16, tcp: TcpStream) -> Result<()> {
     Ok(())
 }
 
+/// `--allow a,b` as grants: None for all.
+fn grants_arg(req: &Value) -> Option<Vec<String>> {
+    let a = str_arg(req, "allow")?;
+    if a == "all" || a == "*" {
+        return None;
+    }
+    Some(a.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect())
+}
+
 async fn pair(d: D, req: &Value, reply: &mut Reply) -> Result<()> {
     let opts = d.opts()?;
-    let session = match str_arg(req, "code") {
+    let mut session = match str_arg(req, "code") {
         Some(code) => {
-            reply.msg(format!("joining with {code}...")).await?;
+            reply.msg("joining...").await?;
             hp2p::join(opts, code).await?
         }
         None => {
             let base = opts.base();
             let hosting = hp2p::host(opts).await?;
-            let code = hosting.code.to_string();
-            let link = format!("{base}/#{code}");
-            let qr = qrcode::QrCode::new(link.as_bytes())
-                .map(|q| q.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build())
-                .unwrap_or_default();
-            reply.send(json!({"msg": pair_instructions(&qr, &base, &code, &link), "code": code, "link": link})).await?;
+            let code = hosting.code.clone();
+            let link = hosting.link();
+            let msg = pair_instructions(&qr_text(&link), &base, &code, &link, "It works once, for 10 minutes.");
+            reply.send(json!({"msg": format!("{msg}\n\nWaiting for the other device..."), "code": code, "link": link})).await?;
             hosting.wait().await?
         }
     };
+    if let Some(g) = grants_arg(req) {
+        session.set_grants(Some(g));
+    }
+    let (route, _) = session.current_route();
+    let name = add_paired(&d, session, str_arg(req, "name"))?;
+    reply.send(json!({"msg": format!("paired with {name} (now on {route}); it reconnects by itself from now on"), "peer": name})).await
+}
+
+/// Keep a device that just paired: name it, save it and keep it connected.
+fn add_paired(d: &D, session: Session, want: Option<&str>) -> Result<String> {
     let record = session.pair_record();
     let name = {
         let mut peers = d.peers.lock().unwrap();
-        let want = str_arg(req, "name").map(String::from).unwrap_or_else(|| {
+        let want = want.map(String::from).unwrap_or_else(|| {
             if record.peer_is_browser { format!("browser-{}", &record.peer[..6]) } else { format!("peer-{}", &record.peer[..6]) }
         });
         let name = unique_name(&peers, &want);
-        peers.insert(
-            name.clone(),
-            Peer {
-                file: PeerFile { name: name.clone(), hostname: None, record: record.clone() },
-                session: None,
-                state: "connected".into(),
-                since: Instant::now(),
-                last_error: None,
-                connects: 0,
-            },
-        );
+        peers.insert(name.clone(), PeerFile { name: name.clone(), hostname: None, record: record.clone() });
         name
     };
     d.save_peer(&name)?;
-    let (route, _) = session.current_route();
-    tokio::spawn(peer_loop(d.clone(), name.clone(), Some(session)));
-    reply.send(json!({"msg": format!("paired with {name} (now on {route}); it reconnects by itself from now on"), "peer": name})).await
+    d.node.add_session(&name, session);
+    Ok(name)
+}
+
+fn qr_text(link: &str) -> String {
+    qrcode::QrCode::new(link.as_bytes())
+        .map(|q| q.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build())
+        .unwrap_or_default()
+}
+
+// ---------- invites ----------
+
+fn invites_path() -> PathBuf {
+    home().join("invites.json")
+}
+
+fn load_invites() -> HashMap<u32, Invite> {
+    let all: Vec<Invite> = std::fs::read(invites_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    all.into_iter().filter(|i| i.live()).map(|i| (i.id, i)).collect()
+}
+
+fn save_invites(d: &D) -> Result<()> {
+    let mut all: Vec<Invite> = d.invites.lock().unwrap().values().cloned().collect();
+    all.sort_by_key(|i| i.created_at);
+    write_private(&invites_path(), &serde_json::to_vec_pretty(&all)?)
+}
+
+/// Withdraw an invite here and on the Worker.
+async fn drop_invite(d: &D, id: u32, why: &str) {
+    let inv = d.invites.lock().unwrap().remove(&id);
+    let _ = save_invites(d);
+    if let Some(inv) = inv {
+        if let Ok(o) = d.opts() {
+            let _ = hp2p::invite::revoke(&o, &inv).await;
+        }
+        d.emit(json!({"event": "invite_closed", "id": id, "why": why}));
+    }
+}
+
+/// Answer the knocks on one invite until it's used up, expires or is withdrawn.
+async fn serve_invite(d: D, id: u32) {
+    let Some(inv) = d.invites.lock().unwrap().get(&id).cloned() else { return };
+    let Ok(opts) = d.opts() else { return };
+    let mut lobby = hp2p::Lobby::new(&opts, &inv);
+    loop {
+        let knock = match lobby.next().await {
+            Ok(k) => k,
+            Err(e) => {
+                if d.invites.lock().unwrap().remove(&id).is_some() {
+                    let _ = save_invites(&d);
+                    d.emit(json!({"event": "invite_closed", "id": id, "why": format!("{e:#}")}));
+                }
+                return;
+            }
+        };
+        // Take a use now, so knocks at once can't pair more devices than it allows, and
+        // count the run as a possible wrong guess until it ends.
+        let inv = {
+            let mut all = d.invites.lock().unwrap();
+            let Some(i) = all.get_mut(&id) else { return };
+            if !i.may_answer() {
+                continue;
+            }
+            if let Some(u) = i.uses_left.as_mut() {
+                *u -= 1;
+            }
+            i.inflight += 1;
+            i.clone()
+        };
+        let (d, opts) = (d.clone(), opts.clone());
+        tokio::spawn(async move {
+            let r = Box::pin(hp2p::invite::answer(&opts, &inv, &knock)).await;
+            let (closing, why) = {
+                let mut all = d.invites.lock().unwrap();
+                let Some(i) = all.get_mut(&id) else { return };
+                i.inflight -= 1;
+                i.record(&r);
+                if r.is_err() {
+                    if let Some(u) = i.uses_left.as_mut() {
+                        *u += 1;
+                    }
+                }
+                let why = if i.uses_left == Some(0) { "used up" } else { "" };
+                (!why.is_empty(), why)
+            };
+            let _ = save_invites(&d);
+            match r {
+                Ok(s) => {
+                    let (route, _) = s.current_route();
+                    match add_paired(&d, s, inv.name.as_deref()) {
+                        Ok(name) => d.emit(json!({"event": "paired", "peer": name, "invite": id, "route": route})),
+                        Err(e) => d.emit(json!({"event": "invite_error", "invite": id, "error": format!("{e:#}")})),
+                    }
+                }
+                Err(e) => {
+                    d.report("invite.answer", "pairing", &e);
+                    d.emit(json!({"event": "invite_failed", "invite": id, "error": format!("{e:#}")}));
+                }
+            }
+            if closing {
+                drop_invite(&d, id, why).await;
+            }
+        });
+    }
+}
+
+/// "30m", "24h", "7d", or seconds.
+fn parse_duration(s: &str) -> Result<Duration> {
+    let s = s.trim();
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: u64 = n.parse().with_context(|| format!("usage: a time like 30m, 24h or 7d, not {s}"))?;
+    let secs = match unit {
+        "" | "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        "d" => n * 86400,
+        "w" => n * 7 * 86400,
+        _ => bail!("usage: a time like 30m, 24h or 7d, not {s}"),
+    };
+    Ok(Duration::from_secs(secs))
+}
+
+fn describe_invite(inv: &Invite) -> String {
+    let left = (inv.expires_at.saturating_sub(now_secs())) / 60;
+    let left = if left >= 2 * 24 * 60 { format!("{} days", left / (24 * 60)) } else if left >= 120 { format!("{} hours", left / 60) } else { format!("{left} min") };
+    let uses = match inv.uses_left {
+        None => "any number of devices".to_string(),
+        Some(1) => "1 more device".to_string(),
+        Some(n) => format!("{n} more devices"),
+    };
+    let wrong = if inv.failures > 0 { format!(", {} wrong codes", inv.failures) } else { String::new() };
+    format!("invite {}: {uses}, for {left}; used {} times{wrong}", inv.id, inv.used)
+}
+
+async fn invite_cmd(d: D, req: &Value, reply: &mut Reply) -> Result<()> {
+    let opts = d.opts()?;
+    let mut spec = InviteSpec::default();
+    if let Some(u) = str_arg(req, "uses") {
+        spec.uses = if u == "unlimited" || u == "any" { 0 } else { u.parse().context("usage: --uses N (0 for no limit)")? };
+    }
+    if let Some(e) = str_arg(req, "expires") {
+        spec.ttl = parse_duration(e)?;
+        if spec.ttl > hp2p::invite::MAX_TTL {
+            bail!("usage: an invite lasts 30 days at most");
+        }
+    }
+    if let Some(w) = str_arg(req, "words") {
+        spec.words = w.parse().context("usage: --words N")?;
+        if spec.words < 4 {
+            bail!("usage: an invite has at least 4 words (--words 4 to 8)");
+        }
+    }
+    let mut inv = hp2p::invite::create(&opts, &spec).await?;
+    inv.name = str_arg(req, "name").map(String::from);
+    inv.grants = grants_arg(req);
+    let id = inv.id;
+    d.invites.lock().unwrap().insert(id, inv.clone());
+    save_invites(&d)?;
+    tokio::spawn(serve_invite(d.clone(), id));
+    let base = opts.base();
+    let msg = pair_instructions(&qr_text(&inv.link()), &base, &inv.code(), &inv.link(), &format!("{}.", describe_invite(&inv)));
+    reply
+        .send(json!({"msg": format!("{msg}\n\nhp2p pairs each device that uses it while hp2p runs here. `hp2p invites` lists invites; `hp2p revoke {id}` withdraws this one."),
+            "id": id, "code": inv.code(), "link": inv.link(), "expires_at": inv.expires_at}))
+        .await
 }
 
 /// Every way another device can join with `code`: the QR code and link for a phone or any
 /// browser, the code to type on the web page, and the commands for a Linux machine.
-fn pair_instructions(qr: &str, base: &str, code: &str, link: &str) -> String {
+fn pair_instructions(qr: &str, base: &str, code: &str, link: &str, lasts: &str) -> String {
     let site = base.trim_start_matches("https://").trim_start_matches("http://");
-    let mut m = format!("{qr}\nPair another device with code {code}. It works once, for 10 minutes.\n\n");
+    let mut m = format!("{qr}\nPair another device with code {code}\n{lasts}\n\n");
     m += &format!("  Phone or browser:  scan the QR code, or open {link}\n");
     m += &format!("                     (or open {site} and type {code})\n");
     if let Some(url) = INSTALL_URL {
         m += &format!("  New Linux machine: curl -fsSL {url} | sh -s -- pair {code}\n");
     }
-    m += &format!("  Has hp2p already:  hp2p pair {code}\n\nWaiting for the other device...");
+    m += &format!("  Has hp2p already:  hp2p pair {code}");
     m
 }
 
@@ -976,6 +1135,10 @@ fn print_status(v: &Value) {
             p["for_secs"],
             p["route"].as_str().unwrap_or("none")
         );
+        if let Some(g) = p["grants"].as_array() {
+            let g: Vec<&str> = g.iter().filter_map(|x| x.as_str()).collect();
+            println!("  may use only: {}", if g.is_empty() { "nothing".to_string() } else { g.join(", ") });
+        }
         if let Some(r) = p["report"].as_object() {
             let started = r.get("started_on").and_then(|v| v.as_str()).unwrap_or("?");
             let sel = r.get("selected").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1017,7 +1180,7 @@ fn opt(args: &[String], name: &str) -> Option<String> {
 
 /// Positional arguments after the command, skipping options and their values.
 fn positional(args: &[String]) -> Vec<String> {
-    let with_value = ["--worker", "--name", "--dir", "--listen"];
+    let with_value = ["--worker", "--name", "--dir", "--listen", "--uses", "--expires", "--words", "--allow"];
     let mut out = vec![];
     let mut i = 2;
     while i < args.len() {
@@ -1155,7 +1318,31 @@ async fn run(args: Vec<String>) -> Result<()> {
         }
         "doctor" => doctor().await?,
         "pair" => {
-            request(json!({"cmd": "pair", "code": pos.first(), "name": opt(&args, "--name")}), true).await?;
+            request(json!({"cmd": "pair", "code": pos.first(), "name": opt(&args, "--name"), "allow": opt(&args, "--allow")}), true).await?;
+        }
+        "invite" => {
+            if pos.first().map(String::as_str) == Some("revoke") {
+                let [_, id] = pos.as_slice() else { bail!("usage: hp2p revoke ID") };
+                request(json!({"cmd": "revoke", "id": id}), true).await?;
+                return Ok(());
+            }
+            request(
+                json!({"cmd": "invite", "uses": opt(&args, "--uses"), "expires": opt(&args, "--expires"),
+                    "words": opt(&args, "--words"), "name": opt(&args, "--name"), "allow": opt(&args, "--allow")}),
+                true,
+            )
+            .await?;
+        }
+        "invites" => {
+            request(json!({"cmd": "invites"}), true).await?;
+        }
+        "revoke" => {
+            let [id] = pos.as_slice() else { bail!("usage: hp2p revoke ID (`hp2p invites` lists them)") };
+            request(json!({"cmd": "revoke", "id": id}), true).await?;
+        }
+        "allow" => {
+            let [peer, what] = pos.as_slice() else { bail!("usage: hp2p allow NAME all|PROTO,...") };
+            request(json!({"cmd": "allow", "peer": peer, "allow": what}), true).await?;
         }
         "status" => {
             let out = request(json!({"cmd": "status"}), true).await?;
@@ -1243,7 +1430,7 @@ fn main() {
 
 /// Mistakes in what was typed (a wrong peer name, a missing file) aren't reported.
 fn is_user_slip(msg: &str) -> bool {
-    ["usage:", "unknown command", "can't find", "no peer called", "which peer", "hp2p is already running"].iter().any(|p| msg.starts_with(p))
+    ["usage:", "unknown command", "can't find", "no peer called", "which peer", "hp2p is already running", "no invite"].iter().any(|p| msg.starts_with(p))
 }
 
 /// Long error chains, said plainly: what went wrong first, then the detail.

@@ -1,0 +1,8 @@
+# The page keeps pairing keys, so it gets a strict Content Security Policy: only its own
+# scripts and the wasm they load, and network requests to this Worker alone ('self'
+# covers its WebSockets too; a browser too old for that falls back to HTTPS polling).
+# Injected markup can't run script or send a key anywhere else.
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff

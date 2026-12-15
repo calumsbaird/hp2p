@@ -62,6 +62,11 @@ function h(tag, attrs, ...kids) {
     if (k === "class") e.className = v;
     else if (k === "data") for (const [dk, dv] of Object.entries(v)) e.dataset[dk] = dv;
     else if (k.startsWith("on")) e[k] = v;
+    // Through the CSSOM: the page's CSP (style-src 'self') blocks style attributes.
+    else if (k === "style") for (const d of String(v).split(";")) {
+      const i = d.indexOf(":");
+      if (i > 0) e.style.setProperty(d.slice(0, i).trim(), d.slice(i + 1).trim());
+    }
     else e.setAttribute(k, v === true ? "" : v);
   }
   for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) e.append(kid instanceof Node ? kid : String(kid));
