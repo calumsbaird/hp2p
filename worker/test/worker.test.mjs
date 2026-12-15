@@ -72,8 +72,7 @@ class Queue {
   }
 }
 
-async function wsClient(room, { version = "iroh-relay-v3", badSig = false } = {}) {
-  const sk = ed25519.utils.randomPrivateKey();
+async function wsClient(room, { version = "iroh-relay-v3", badSig = false, sk = ed25519.utils.randomPrivateKey() } = {}) {
   const relayUrl = `${BASE}/p/${room}/`;
   const ws = new WebSocket(`${WS_BASE}/p/${room}/relay`, [version]);
   ws.binaryType = "arraybuffer";
@@ -93,8 +92,7 @@ async function wsClient(room, { version = "iroh-relay-v3", badSig = false } = {}
   return { ws, q, sk, id: ed25519.getPublicKey(sk), res };
 }
 
-async function pollClient(room) {
-  const sk = ed25519.utils.randomPrivateKey();
+async function pollClient(room, sk = ed25519.utils.randomPrivateKey()) {
   const open = await (await fetch(`${BASE}/p/${room}/poll/open`, { method: "POST" })).json();
   const recv = async (wait = 2000) => {
     const r = await fetch(`${BASE}/p/${room}/poll/recv?sid=${open.sid}&wait=${wait}`);
@@ -127,19 +125,48 @@ async function pollClient(room) {
 
 const datagram = (dst, bytes) => cat(varint(4), dst, Uint8Array.of(0), bytes);
 
+// A room exists only once a pairing completes: two sides of a mailbox report the same room
+// and each other's endpoint ids, and the mailbox mints it. Returns the room and both keys.
+async function mintRoom() {
+  const ska = ed25519.utils.randomPrivateKey();
+  const skb = ed25519.utils.randomPrivateKey();
+  const [a, b] = [hex(ed25519.getPublicKey(ska)), hex(ed25519.getPublicKey(skb))];
+  const room = randHex(16);
+  const { nameplate } = await (await fetch(`${BASE}/pair/allocate`, { method: "POST" })).json();
+  const side = async () => {
+    const ws = new WebSocket(`${WS_BASE}/pair/${nameplate}`);
+    const q = new Queue();
+    ws.onmessage = (ev) => q.push(JSON.parse(ev.data));
+    await new Promise((res, rej) => ((ws.onopen = res), (ws.onerror = rej)));
+    return { ws, q };
+  };
+  const x = await side();
+  const y = await side();
+  x.ws.send(JSON.stringify({ type: "outcome", result: "ok", room, me: a, peer: b }));
+  y.ws.send(JSON.stringify({ type: "outcome", result: "ok", room, me: b, peer: a }));
+  for (const s of [x, y]) {
+    let m;
+    do m = await s.q.next(); while (m.type !== "minted");
+  }
+  x.ws.close();
+  y.ws.close();
+  return { room, ska, skb };
+}
+
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
 test("WebSocket client authenticates (v3, bound to relay URL)", async () => {
-  const room = randHex(16);
-  const a = await wsClient(room);
+  const { room, ska } = await mintRoom();
+  const a = await wsClient(room, { sk: ska });
   assert.equal(a.res.type, 2, "ServerConfirmsAuth");
   assert.equal((await a.q.next()).type, 13, "then Status(Healthy)");
   a.ws.close();
 });
 
 test("v2 client authenticates (challenge not bound to URL)", async () => {
-  const a = await wsClient(randHex(16), { version: "iroh-relay-v2" });
+  const { room, ska } = await mintRoom();
+  const a = await wsClient(room, { version: "iroh-relay-v2", sk: ska });
   assert.equal(a.res.type, 2);
   a.ws.close();
 });
@@ -153,10 +180,10 @@ test("bad signature is denied", async () => {
 });
 
 test("datagrams route WebSocket <-> HTTPS polling, then EndpointGone", async () => {
-  const room = randHex(16);
-  const a = await wsClient(room);
+  const { room, ska, skb } = await mintRoom();
+  const a = await wsClient(room, { sk: ska });
   await a.q.next(); // status
-  const p = await pollClient(room);
+  const p = await pollClient(room, skb);
   assert.deepEqual(
     p.after.map((f) => f.type),
     [2, 13],
@@ -190,22 +217,28 @@ test("datagrams route WebSocket <-> HTTPS polling, then EndpointGone", async () 
   assert.deepEqual(gone[0].payload.slice(0, 32), a.id);
 });
 
-test("room admits at most 8 endpoints", async () => {
-  const room = randHex(16);
-  const clients = [];
-  for (let i = 0; i < 8; i++) {
-    const c = await wsClient(room);
-    assert.equal(c.res.type, 2);
-    clients.push(c);
-  }
-  const ninth = await wsClient(room);
-  assert.equal(ninth.res.type, 3, "ninth endpoint denied");
-  for (const c of [...clients, ninth]) c.ws.close();
+const denial = (res) => new TextDecoder().decode(res.payload.subarray(1, 1 + res.payload[0]));
+
+test("a room admits only the two devices that paired, and only once it's minted", async () => {
+  // Nobody paired into this room: it admits no one.
+  const stray = await wsClient(randHex(16));
+  assert.equal(stray.res.type, 3, "unminted room denied");
+  assert.match(denial(stray.res), /unknown room/);
+  stray.ws.close();
+  const { room, ska, skb } = await mintRoom();
+  const a = await wsClient(room, { sk: ska });
+  const b = await wsClient(room, { sk: skb });
+  assert.equal(a.res.type, 2);
+  assert.equal(b.res.type, 2);
+  const c = await wsClient(room);
+  assert.equal(c.res.type, 3, "a third endpoint is denied");
+  assert.match(denial(c.res), /not a member/);
+  for (const x of [a, b, c]) x.ws.close();
 });
 
 test("ICE servers only for room members with a fresh signature", async () => {
-  const room = randHex(16);
-  const a = await wsClient(room);
+  const { room, ska } = await mintRoom();
+  const a = await wsClient(room, { sk: ska });
   const ts = Math.floor(Date.now() / 1000);
   const sig = ed25519.sign(te.encode(`hp2p-ice:${BASE}/p/${room}/:${ts}`), a.sk);
   const ok = await fetch(`${BASE}/p/${room}/ice?id=${hex(a.id)}&ts=${ts}&sig=${hex(sig)}`);
@@ -242,8 +275,10 @@ test("pairing mailbox passes messages and records the outcome", async () => {
   assert.equal((await a.q.next()).type, "peer_joined");
   b.ws.send(JSON.stringify({ type: "msg", phase: "pake", body: "bb" }));
   assert.deepEqual(await a.q.next(), { type: "msg", phase: "pake", body: "bb" });
-  a.ws.send(JSON.stringify({ type: "outcome", result: "ok" }));
-  b.ws.send(JSON.stringify({ type: "outcome", result: "ok" }));
+  // Reports that don't agree mint nothing (and say nothing).
+  const [x, y] = [randHex(32), randHex(32)];
+  a.ws.send(JSON.stringify({ type: "outcome", result: "ok", room: randHex(16), me: x, peer: y }));
+  b.ws.send(JSON.stringify({ type: "outcome", result: "ok", room: randHex(16), me: y, peer: x }));
   await new Promise((r) => setTimeout(r, 300));
   const third = new WebSocket(`${WS_BASE}/pair/${nameplate}`);
   const opened = await new Promise((res) => {
@@ -251,6 +286,36 @@ test("pairing mailbox passes messages and records the outcome", async () => {
     third.onerror = () => res(false);
   });
   assert.equal(opened, false, "a used code can't be joined again");
+});
+
+test("invite: the inviter's lobby gets each knock with a fresh mailbox, until it's revoked", async () => {
+  const r = await fetch(`${BASE}/invite/allocate`, { method: "POST", body: JSON.stringify({ ttl_s: 600 }) });
+  const { id, token, expires_at } = await r.json();
+  assert.match(id, /^\d{4,8}$/);
+  assert.ok(expires_at > Date.now() / 1000 + 500);
+  // Nobody's hosting it yet: a knock says the inviter is offline.
+  const knock = () => fetch(`${BASE}/invite/${id}/knock`, { method: "POST", body: JSON.stringify({ kind: "words" }) });
+  assert.equal((await knock()).status, 409);
+  // A wrong token can't host it.
+  const wrong = await fetch(`${BASE}/invite/${id}/wait?token=nope&wait=0`);
+  assert.equal(wrong.status, 404);
+  const host = new WebSocket(`${WS_BASE}/invite/${id}/host?token=${token}`);
+  const q = new Queue();
+  host.onmessage = (ev) => q.push(JSON.parse(ev.data));
+  await new Promise((res, rej) => ((host.onopen = res), (host.onerror = rej)));
+  host.send('{"type":"ping"}');
+  assert.equal((await q.next()).type, "pong", "pings answered (without waking the lobby)");
+  const k1 = await (await knock()).json();
+  const got = await q.next();
+  assert.equal(got.type, "knock");
+  assert.equal(got.nameplate, k1.nameplate);
+  assert.equal(got.kind, "words");
+  const k2 = await (await knock()).json();
+  assert.notEqual(k2.nameplate, k1.nameplate, "each knock gets its own mailbox");
+  assert.equal((await q.next()).nameplate, k2.nameplate);
+  assert.equal((await fetch(`${BASE}/invite/${id}/revoke?token=${token}`, { method: "POST" })).status, 204);
+  assert.equal((await q.next()).type, "gone");
+  assert.equal((await knock()).status, 404, "a revoked invite is gone");
 });
 
 test("pairing mailbox works over HTTPS polling (WebSocket on the other side)", async () => {

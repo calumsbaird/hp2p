@@ -35,8 +35,13 @@ use crate::{Options, PairRecord, Session, platform};
 /// `hp2p` command and the web page still use them for ping, chat, files and ports.
 pub const APP: &str = "hp2p/app";
 
-/// Longest wait between tries to reach a peer that isn't answering.
+/// Longest wait between tries to reach a peer that isn't answering, at first.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// After this many failures in a row (about ten minutes), the peer is probably off for a
+/// while: try every [`SLOW_BACKOFF`] instead, so many sleeping peers behind one address
+/// don't use up its rate limit on the Worker.
+pub const SLOW_AFTER: u32 = 20;
+pub const SLOW_BACKOFF: Duration = Duration::from_secs(300);
 
 /// A stream the peer opened for a protocol this node handles.
 pub struct Incoming {
@@ -154,7 +159,9 @@ impl Node {
     }
 
     /// Take the streams peers open for `proto`. A later call for the same name replaces
-    /// the earlier handler. Streams for a protocol nobody handles are dropped.
+    /// the earlier handler. Only peers whose pairing grants `proto` reach it (see
+    /// [`PairRecord::grants`]); streams for a protocol nobody handles, or that the handler
+    /// is too far behind to take, are dropped.
     pub fn handle(&self, proto: &str) -> mpsc::Receiver<Incoming> {
         let (tx, rx) = mpsc::channel(64);
         self.0.streams.lock().unwrap().insert(proto.to_string(), tx);
@@ -324,7 +331,7 @@ impl Node {
                     }
                     self.emit(NodeEvent::Retrying { peer: name.clone(), error: Arc::new(e), failures });
                     platform::sleep(backoff).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    backoff = if failures >= SLOW_AFTER { SLOW_BACKOFF } else { (backoff * 2).min(MAX_BACKOFF) };
                 }
             }
         }
@@ -383,7 +390,7 @@ impl Node {
             let (node, name, s) = (self.clone(), name.to_string(), s.clone());
             platform::spawn(async move {
                 while let Some((send, recv)) = until_closed(&s, s.accept()).await.flatten() {
-                    node.deliver(&name, APP, send, recv).await;
+                    node.deliver(&name, APP, send, recv);
                 }
             });
         }
@@ -391,7 +398,7 @@ impl Node {
             let (node, name, s) = (self.clone(), name.to_string(), s.clone());
             platform::spawn(async move {
                 while let Some((proto, send, recv)) = until_closed(&s, s.accept_proto()).await.flatten() {
-                    node.deliver(&name, &proto, send, recv).await;
+                    node.deliver(&name, &proto, send, recv);
                 }
             });
         }
@@ -399,6 +406,9 @@ impl Node {
             let (node, name, s) = (self.clone(), name.to_string(), s.clone());
             platform::spawn(async move {
                 while let Some((proto, data)) = s.read_datagram().await {
+                    if !node.allows(&name, &proto) {
+                        continue;
+                    }
                     let tx = node.0.datagrams.lock().unwrap().get(&proto).cloned();
                     if let Some(tx) = tx {
                         let _ = tx.try_send(Datagram { peer: name.clone(), data });
@@ -416,11 +426,35 @@ impl Node {
         }
     }
 
-    async fn deliver(&self, name: &str, proto: &str, send: SendStream, recv: RecvStream) {
+    /// Whether `name`'s pairing lets it use `proto` here.
+    pub fn allows(&self, name: &str, proto: &str) -> bool {
+        self.0.peers.lock().unwrap().get(name).is_some_and(|s| s.record.allows(proto))
+    }
+
+    /// Set which protocols `name` may open here; None allows all. The new record comes as
+    /// [`NodeEvent::Record`], to save.
+    pub fn set_grants(&self, name: &str, grants: Option<Vec<String>>) -> bool {
+        let rec = {
+            let mut peers = self.0.peers.lock().unwrap();
+            let Some(s) = peers.get_mut(name) else { return false };
+            s.record.grants = grants;
+            s.record.clone()
+        };
+        self.emit(NodeEvent::Record { peer: name.to_string(), record: rec });
+        true
+    }
+
+    fn deliver(&self, name: &str, proto: &str, send: SendStream, recv: RecvStream) {
+        if !self.allows(name, proto) {
+            tracing::info!("{name} isn't allowed to open {proto} here; refused");
+            return;
+        }
         let tx = self.0.streams.lock().unwrap().get(proto).cloned();
         match tx {
             Some(tx) => {
-                let _ = tx.send(Incoming { peer: name.to_string(), send, recv }).await;
+                if tx.try_send(Incoming { peer: name.to_string(), send, recv }).is_err() {
+                    tracing::info!("the {proto} handler is behind; dropped a stream from {name}");
+                }
             }
             None => tracing::debug!("{name} opened a stream for {proto}, which nothing here handles"),
         }

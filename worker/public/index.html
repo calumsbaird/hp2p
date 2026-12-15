@@ -36,11 +36,12 @@
       <div class="pair-row">
         <button class="primary big" id="hostBtn">Show a code</button>
         <form class="join" id="joinForm">
-          <input id="codeIn" placeholder="42-maple-otter" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Pairing code">
+          <input id="codeIn" placeholder="42-maple-otter-tiger-pearl" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Pairing code, invite code or link">
           <button id="joinBtn">Join</button>
         </form>
       </div>
       <label class="check"><input type="checkbox" id="noWebrtc"> Stay on the relay</label>
+      <p class="small"><a href="#invites" id="inviteLink">Make an invite</a> <span class="muted">to pair a device you aren't next to.</span></p>
 
       <!-- The architecture in one picture: two devices, three paths, one session. -->
       <figure class="paths">
@@ -79,6 +80,17 @@
     <div id="savedWrap" hidden>
       <h3>Paired before</h3>
       <ul class="saved" id="saved"></ul>
+    </div>
+    <div id="invitesWrap" hidden>
+      <h3 id="invites">Invites</h3>
+      <p class="muted small">Six words to write down or send (email, Signal), and a link. Devices pair with it while this page is open, until it's used up or expires.</p>
+      <form class="row invites-new" id="inviteForm">
+        <label class="small">Devices <select id="inviteUses"><option value="1">1</option><option value="2">2</option><option value="5">5</option><option value="0">any number</option></select></label>
+        <label class="small">For <select id="inviteTtl"><option value="3600">1 hour</option><option value="86400" selected>1 day</option><option value="604800">7 days</option><option value="2592000">30 days</option></select></label>
+        <button id="inviteBtn">Make an invite</button>
+      </form>
+      <ul class="saved" id="inviteList"></ul>
+      <p class="muted small" id="vaultNote"></p>
     </div>
     <p class="error" id="pairError" hidden></p>
   </section>

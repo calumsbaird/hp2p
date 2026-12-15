@@ -207,10 +207,9 @@ async fn run() -> Result<()> {
     let secs: u64 = arg_value(&args, "--secs").unwrap_or("25".into()).parse()?;
     match args.get(1).map(String::as_str) {
         Some("host") => {
-            let base = opts.worker.trim_end_matches('/').to_string();
             let h = hp2p::host(opts).await?;
             println!("CODE {}", h.code);
-            println!("LINK {base}/#{}", h.code);
+            println!("LINK {}", h.link());
             let s = h.wait().await?;
             save(&save_to, &s)?;
             run_session(s, secs, trace).await

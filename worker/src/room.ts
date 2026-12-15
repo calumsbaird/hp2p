@@ -31,7 +31,11 @@ import { ed25519 } from "@noble/curves/ed25519";
 import type { Env } from "./index";
 import { telemetry } from "./telemetry";
 
-const MAX_MEMBERS = 8; // distinct endpoint ids allowed in one room
+const MAX_MEMBERS = 8; // distinct endpoint ids a room from before minting may hold
+// A room nobody has connected to for this long is deleted: its two devices pair again.
+// Each connection pushes it back (at most one storage write a day).
+const ROOM_IDLE_MS = 90 * 86400 * 1000;
+const SEEN_EVERY_MS = 86400 * 1000;
 const POLL_IDLE_MS = 45_000; // a polling session with no request for this long is dropped
 const POLL_MAX_WAIT_MS = 25_000; // longest a recv request is held open
 const MAX_POLL_QUEUE_BYTES = 4 * 1024 * 1024;
@@ -313,8 +317,14 @@ export class Room extends DurableObject<Env> {
         return [serverDeniesAuthFrame("signature invalid")];
       }
       const id = hex(auth.publicKey);
-      if (!(await this.admit(id))) {
-        return [serverDeniesAuthFrame("room is full")];
+      const admitted = await this.admit(id);
+      if (admitted !== "ok") {
+        await this.telemetry("relay_refused", { why: admitted });
+        return [
+          serverDeniesAuthFrame(
+            admitted === "unknown" ? "unknown room: pair the devices again" : "not a member of this room",
+          ),
+        ];
       }
       // One connection per endpoint id: the newest wins, as on iroh's own relay.
       for (const other of this.connectionsFor(id)) {
@@ -439,13 +449,64 @@ export class Room extends DurableObject<Env> {
     return ((await this.ctx.storage.get<string[]>("members")) ?? []).map((m) => m.slice(0, 8));
   }
 
-  private async admit(id: string): Promise<boolean> {
-    const members = (await this.ctx.storage.get<string[]>("members")) ?? [];
-    if (members.includes(id)) return true;
-    if (members.length >= MAX_MEMBERS) return false;
-    members.push(id);
-    await this.ctx.storage.put("members", members);
+  // A room exists only once a pairing has completed: the pairing mailbox mints it with the
+  // two endpoint ids both devices reported (mint, below), and from then on only those two
+  // may use its relay or get TURN credentials. Rooms from before minting keep the members
+  // they had, take a second one if they have only one, and are then pinned the same way.
+  // A room with nobody in it was never paired: it admits no one.
+
+  /** Called by the pairing mailbox when both sides reported the same pairing. */
+  async mint(members: string[]): Promise<boolean> {
+    if (members.length !== 2 || members.some((m) => !/^[0-9a-f]{64}$/.test(m)) || members[0] === members[1]) return false;
+    const cur = (await this.ctx.storage.get<string[]>("members")) ?? [];
+    if (cur.length) {
+      // Minted already (both mailboxes sides finishing twice is fine; another pair isn't).
+      return cur.length === 2 && members.every((m) => cur.includes(m));
+    }
+    await this.ctx.storage.put({ members, pinned: true });
+    await this.touch(true);
+    await this.telemetry("room_minted", {});
     return true;
+  }
+
+  private async admit(id: string): Promise<"ok" | "unknown" | "refused"> {
+    const members = (await this.ctx.storage.get<string[]>("members")) ?? [];
+    const pinned = (await this.ctx.storage.get<boolean>("pinned")) ?? false;
+    if (!members.length) return "unknown";
+    if (members.includes(id)) {
+      if (!pinned && members.length >= 2) await this.ctx.storage.put("pinned", true);
+      await this.touch();
+      return "ok";
+    }
+    if (pinned || members.length >= 2 || members.length >= MAX_MEMBERS) return "refused";
+    members.push(id);
+    await this.ctx.storage.put({ members, pinned: true });
+    await this.touch(true);
+    return "ok";
+  }
+
+  /** The room was used now: push its expiry back (written at most once a day). */
+  private async touch(force = false) {
+    const now = Date.now();
+    const seen = (await this.ctx.storage.get<number>("seen")) ?? 0;
+    if (!force && now - seen < SEEN_EVERY_MS) return;
+    await this.ctx.storage.put("seen", now);
+    await this.ctx.storage.setAlarm(now + ROOM_IDLE_MS);
+  }
+
+  async alarm() {
+    const seen = (await this.ctx.storage.get<number>("seen")) ?? 0;
+    if (Date.now() - seen < ROOM_IDLE_MS) {
+      await this.ctx.storage.setAlarm(seen + ROOM_IDLE_MS);
+      return;
+    }
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.close(1000, "room expired");
+      } catch {}
+    }
+    await this.ctx.storage.deleteAll();
+    await this.telemetry("room_expired", {});
   }
 
   // ---------------------------------------------------------------- ICE servers (STUN/TURN)

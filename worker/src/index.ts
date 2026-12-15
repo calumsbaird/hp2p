@@ -10,6 +10,9 @@
 //   POST /pair/allocate              -> {nameplate}: reserve a pairing mailbox
 //   GET  /pair/<nameplate>           WebSocket: pairing mailbox (SPAKE2 runs end to end)
 //   POST /pair/<n>/join, POST /pair/<n>/send, GET /pair/<n>/recv: the same over HTTPS polling
+//   POST /invite/allocate {ttl_s}    -> {id, token, expires_at}: an invite (mailbox.ts)
+//   GET  /invite/<id>/host, /wait    the inviting device's lobby (WebSocket, or polling)
+//   POST /invite/<id>/knock          -> {nameplate}: redeem it; POST /invite/<id>/revoke
 //   GET  /p/<room>/relay             WebSocket: iroh relay (iroh-relay v1-v3) for a room
 //   GET  /p/<room>/ping              relay probe (iroh's net report measures latency here)
 //   POST /p/<room>/poll/open|send    HTTPS long-polling variant of the relay
@@ -24,6 +27,7 @@
 
 export { Room } from "./room";
 export { Mailbox } from "./mailbox";
+import { allocateMailbox, allocateInvite } from "./mailbox";
 export { Telemetry } from "./telemetry";
 export type { TelemetryReader } from "./telemetry";
 import { telemetry } from "./telemetry";
@@ -93,13 +97,29 @@ async function route(request: Request, env: Env): Promise<Response> {
     const no = await limited(env, "pair", request);
     if (no) return no;
     // Short numbers first, longer ones if the short range is busy.
-    for (let attempt = 0; attempt < 24; attempt++) {
-      const max = attempt < 8 ? 100 : attempt < 16 ? 1000 : 100000;
-      const n = 1 + Math.floor(Math.random() * (max - 1));
-      const mb = env.MAILBOX.get(env.MAILBOX.idFromName(`np-${n}`));
-      if (await mb.claim()) return Response.json({ nameplate: String(n) });
-    }
+    const n = await allocateMailbox(env);
+    if (n) return Response.json({ nameplate: n });
     return new Response("no free pairing slot, try again", { status: 503 });
+  }
+
+  if (path === "/invite/allocate" && request.method === "POST") {
+    const no = await limited(env, "pair", request);
+    if (no) return no;
+    let ttl = 86400;
+    try {
+      ttl = Number((await request.json<{ ttl_s?: number }>()).ttl_s) || ttl;
+    } catch {}
+    const inv = await allocateInvite(env, ttl);
+    if (!inv) return new Response("no free invite slot, try again", { status: 503 });
+    return Response.json({ id: inv.id, token: inv.token, expires_at: Math.floor(inv.expires / 1000) });
+  }
+
+  const invite = path.match(/^\/invite\/(\d{4,8})\/(host|wait|knock|revoke)$/);
+  if (invite) {
+    // Knocks are capped per invite too (mailbox.ts), which is what limits guessing.
+    const no = await limited(env, "mailbox", request);
+    if (no) return no;
+    return env.MAILBOX.get(env.MAILBOX.idFromName(`inv-${invite[1]}`)).fetch(request);
   }
 
   const pair = path.match(/^\/pair\/(\d{1,6})(\/(join|send|recv))?$/);

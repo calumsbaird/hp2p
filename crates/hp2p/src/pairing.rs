@@ -1,7 +1,8 @@
 //! Short-code pairing, Magic Wormhole style.
 //!
-//! The host asks the Worker for a free nameplate (a small number) and shows a code like
-//! `42-maple-otter`. The other side types it in. Both join the nameplate's mailbox on the
+//! A code is a public number (the nameplate, or an invite's id) and secret words:
+//! `42-maple-otter-tiger-pearl`. The other side types it in (or opens a link that carries a
+//! long secret instead, see [`crate::invite`]). Both join the nameplate's mailbox on the
 //! Worker and run SPAKE2 with the whole code as the password, so the Worker (or anyone who
 //! sees the nameplate) learns nothing and gets one guess at most. From the shared key both
 //! sides derive the room id, and exchange their iroh endpoint ids encrypted, so each side
@@ -13,7 +14,6 @@ use chacha20poly1305::{
 };
 use hkdf::Hkdf;
 use iroh::EndpointId;
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
@@ -44,35 +44,60 @@ pub const WORDS: [&str; 256] = [
     "tundra", "turtle", "umbrella", "willow", "zebra",
 ];
 
-/// A pairing code: nameplate plus two words.
+/// Words in a code shown for pairing now: 4 words, 32 bits. An attacker gets one guess per
+/// try, and the device showing the code gives up after [`crate::invite::MAX_FAILURES`].
+pub const PAIR_WORDS: usize = 4;
+/// Words in an invite that lasts longer: 6 words, 48 bits.
+pub const INVITE_WORDS: usize = 6;
+pub const MIN_WORDS: usize = 2;
+pub const MAX_WORDS: usize = 8;
+
+/// A pairing code: a number, then secret words. Codes from before invites had two words
+/// and a nameplate from the Worker's short-code mailboxes (`/pair/<n>`); a code with more
+/// words is an invite (`/invite/<id>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Code {
     pub nameplate: u32,
-    pub words: [String; 2],
+    pub words: Vec<String>,
+}
+
+/// `n` random code words, joined by dashes.
+pub fn random_words(n: usize) -> Vec<String> {
+    use rand::RngCore;
+    let mut b = vec![0u8; n];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    b.iter().map(|i| WORDS[*i as usize].to_string()).collect()
 }
 
 impl Code {
-    pub fn random(nameplate: u32) -> Self {
-        let mut r = rand::thread_rng();
-        Self { nameplate, words: [WORDS[r.r#gen::<u8>() as usize].into(), WORDS[r.r#gen::<u8>() as usize].into()] }
+    pub fn random(nameplate: u32, words: usize) -> Self {
+        Self { nameplate, words: random_words(words) }
     }
     pub fn parse(s: &str) -> Result<Self> {
-        let parts: Vec<&str> = s.trim().split(['-', ' ']).filter(|p| !p.is_empty()).collect();
-        if parts.len() != 3 {
-            bail!("a code looks like 42-maple-otter");
+        let parts: Vec<&str> = s.trim().split(['-', ' ', '.', ',']).filter(|p| !p.is_empty()).collect();
+        if parts.len() < 1 + MIN_WORDS || parts.len() > 1 + MAX_WORDS {
+            bail!("a code looks like 42-maple-otter-tiger-pearl");
         }
         let nameplate = parts[0].parse().context("the code should start with a number")?;
         let w = |s: &str| -> Result<String> {
             let s = s.to_ascii_lowercase();
             if WORDS.contains(&s.as_str()) { Ok(s) } else { Err(anyhow!("'{s}' isn't one of the code words")) }
         };
-        Ok(Self { nameplate, words: [w(parts[1])?, w(parts[2])?] })
+        Ok(Self { nameplate, words: parts[1..].iter().map(|p| w(p)).collect::<Result<_>>()? })
+    }
+    /// A two-word code from a build before invites, for the Worker's `/pair/<n>` mailboxes.
+    pub fn is_legacy(&self) -> bool {
+        self.words.len() == 2
+    }
+    /// The words alone, the secret part.
+    pub fn secret(&self) -> String {
+        self.words.join("-")
     }
 }
 
 impl std::fmt::Display for Code {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}-{}-{}", self.nameplate, self.words[0], self.words[1])
+        write!(f, "{}-{}", self.nameplate, self.words.join("-"))
     }
 }
 
@@ -161,7 +186,20 @@ enum Wire {
     Welcome { side: u32, peer_present: bool },
     PeerJoined,
     Msg { phase: String, body: String },
-    Outcome { result: String },
+    /// `room`, `me` and `peer` (hex) let the Worker create the room for exactly these two
+    /// endpoints once both sides report the same pairing. The Worker sees all three in the
+    /// relay anyway.
+    Outcome {
+        result: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        me: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer: Option<String>,
+    },
+    /// The Worker created the room: its relay now admits the two endpoints, and only them.
+    Minted,
     Error { message: String },
 }
 
@@ -180,15 +218,20 @@ async fn send_msg<S: MailboxSocket>(s: &mut S, phase: &str, body: String) -> Res
     s.send(serde_json::to_string(&Wire::Msg { phase: phase.into(), body })?).await
 }
 
-/// Run the pairing protocol on an open mailbox socket.
+/// How long to wait for the Worker to confirm the room exists. A Worker from before rooms
+/// were minted never does: carry on after this.
+const MINT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run the pairing protocol on an open mailbox socket, with `password` the whole secret
+/// both sides know (a short code, or an invite's id and secret).
 pub async fn run<S: MailboxSocket>(
     sock: &mut S,
-    code: &Code,
+    password: &str,
     host: bool,
     me: EndpointId,
     me_is_browser: bool,
 ) -> Result<Paired> {
-    let pw = Password::new(code.to_string().as_bytes());
+    let pw = Password::new(password.as_bytes());
     let id = Identity::new(b"hp2p/pair/v1");
     let (state, outbound) = Spake2::<Ed25519Group>::start_symmetric(&pw, &id);
     send_msg(sock, "pake", data_encoding::HEXLOWER.encode(&outbound)).await?;
@@ -214,7 +257,9 @@ pub async fn run<S: MailboxSocket>(
     let opened = match k(theirs_label)?.decrypt(&nonce, Payload { msg: &body, aad: b"endpoint-id" }) {
         Ok(o) => o,
         Err(_) => {
-            let _ = sock.send(serde_json::to_string(&Wire::Outcome { result: "bad_code".into() })?).await;
+            let _ = sock
+                .send(serde_json::to_string(&Wire::Outcome { result: "bad_code".into(), room: None, me: None, peer: None })?)
+                .await;
             bail!("pairing failed: the code didn't match");
         }
     };
@@ -223,8 +268,23 @@ pub async fn run<S: MailboxSocket>(
     }
     let peer_bytes: [u8; 32] = opened[..32].try_into().context("bad endpoint id")?;
     let peer = EndpointId::from_bytes(&peer_bytes)?;
-    let _ = sock.send(serde_json::to_string(&Wire::Outcome { result: "ok".into() })?).await;
-    Ok(Paired { room: data_encoding::HEXLOWER.encode(&room), peer, role: if host { "host" } else { "join" }, peer_is_browser: opened[32] == 1 })
+    let room = data_encoding::HEXLOWER.encode(&room);
+    let ok = Wire::Outcome { result: "ok".into(), room: Some(room.clone()), me: Some(me.to_string()), peer: Some(peer.to_string()) };
+    let _ = sock.send(serde_json::to_string(&ok)?).await;
+    // Don't dial the room before the Worker has created it.
+    let minted = async {
+        loop {
+            match sock.recv().await.ok().and_then(|t| serde_json::from_str::<Wire>(&t).ok()) {
+                Some(Wire::Minted) => return true,
+                Some(Wire::Error { .. }) | None => return false,
+                _ => continue,
+            }
+        }
+    };
+    if crate::session::timeout(MINT_WAIT, minted).await != Some(true) {
+        tracing::info!("the Worker didn't confirm the room; carrying on");
+    }
+    Ok(Paired { room, peer, role: if host { "host" } else { "join" }, peer_is_browser: opened[32] == 1 })
 }
 
 #[cfg(test)]
@@ -239,9 +299,13 @@ mod tests {
     }
     #[test]
     fn code_roundtrip() {
-        let c = Code::random(42);
+        let c = Code::random(42, PAIR_WORDS);
+        assert_eq!(c.words.len(), 4);
         assert_eq!(Code::parse(&c.to_string()).unwrap(), c);
-        assert!(Code::parse("42 Maple otter").is_ok());
+        assert!(Code::parse("42 Maple otter").unwrap().is_legacy());
+        assert!(!Code::parse("42-maple-otter-tiger-pearl").unwrap().is_legacy());
         assert!(Code::parse("42-maple").is_err());
+        assert!(Code::parse("42-maple-otter-x").is_err());
+        assert!(Code::parse("1-acid-acid-acid-acid-acid-acid-acid-acid-acid").is_err());
     }
 }

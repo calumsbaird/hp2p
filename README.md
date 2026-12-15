@@ -33,7 +33,11 @@ It installs to `~/.local/bin` (set `HP2P_INSTALL_DIR` to change that). `HP2P_VER
 
 ```sh
 hp2p                          # start with the settings from last time, and show what's connected
-hp2p pair --name laptop       # a QR code, a link and a code; on the other device: hp2p pair CODE
+hp2p pair --name laptop       # a QR code, a link and a 4-word code (one device, 10 minutes);
+                              # on the other device: hp2p pair CODE (or the link)
+hp2p invite --uses 3 --expires 7d   # 6 words and a link to write down or send; devices pair while hp2p runs here
+hp2p invites                  # this device's invites; hp2p revoke ID withdraws one
+hp2p allow laptop 'rb/*'      # which protocols a paired device may use here (all by default)
 hp2p status                   # paired devices, the route each one uses, and why
 hp2p unpair laptop            # forget a paired device
 hp2p doctor                   # check this device's connection and say what to fix
@@ -49,6 +53,15 @@ Any command starts hp2p if it isn't running. A paired device that drops off reco
 
 `hp2p-node` is the older one-shot tool that the tests and the network bench use.
 
+## Pairing, invites and what the Worker can do
+
+- **Codes** are a public number and secret words: `482-maple-otter-tiger-pearl` (32 bits) to pair now, and six words (48 bits) for an invite. The words are the password for SPAKE2, which runs end to end through the Worker, so the Worker gets no more than one guess per try, and the device that made the code withdraws it after 10 wrong tries. Two-word codes from older builds still join.
+- **Links and QR codes** carry a 128-bit secret in the `#` fragment instead, which never reaches a server.
+- **Invites** (`hp2p invite`, or **Make an invite** on the page) last up to 30 days for any number of devices. The inviting device keeps a lobby open on the Worker (a hibernating WebSocket, or HTTPS polling) and pairs each device that knocks, with nobody at it. Knocks are capped at 30 an hour per invite.
+- **Rooms are created only by a completed pairing.** Both sides report the room and each other's endpoint ids to the mailbox, which creates the room for exactly those two. The relay and TURN credentials serve only them, and a room nobody has used for 90 days is deleted. Rooms from before this keep the members they had.
+- **Post-quantum only.** Sessions offer only X25519MLKEM768, so there's no classical fallback to downgrade to.
+- **In the browser**, saved pairings and invites are encrypted (AES-GCM) under a non-extractable WebCrypto key kept in IndexedDB, and the page has a strict Content Security Policy (`worker/public/_headers`). A browser without IndexedDB or WebCrypto keeps them unencrypted, as before, and the page says so.
+
 ## Build on the core
 
 Apps build on `hp2p::Node` (the same in a binary and, compiled to WebAssembly, in a browser). It keeps every paired device connected, reconnecting by itself, and routes streams and datagrams to the app by protocol name. Every protocol shares the pairing's one connection, so all of them move to a direct path together.
@@ -63,7 +76,7 @@ node.send_datagram("laptop", "rb/video/1", &frame)?;
 let mut events = node.subscribe();                    // connected, disconnected, route changes, records to save
 ```
 
-Saving pairings is the app's job: `NodeEvent::Record` says when one changed. The `hp2p` command is a Node plus its own protocols (ping, chat, files, ports). `HP2P_TEST_WORKER=http://127.0.0.1:8787 cargo test -p hp2p --lib node` checks named streams, datagrams and a reconnect against a local Worker.
+Saving pairings is the app's job: `NodeEvent::Record` says when one changed. A handler only gets streams from peers whose pairing grants its protocol (`PairRecord::grants`, all by default; `node.set_grants(name, Some(vec!["rb/*".into()]))`). The `hp2p` command is a Node plus its own protocols (ping, chat, files, ports). `HP2P_TEST_WORKER=http://127.0.0.1:8787 cargo test -p hp2p --lib node` checks named streams, datagrams and a reconnect against a local Worker.
 
 ## Try it locally
 
@@ -118,14 +131,14 @@ Your `wrangler.jsonc` needs, as in `worker/wrangler.jsonc`: the `ROOM` and `MAIL
 
 ## Post-quantum key exchange
 
-Every HP2P session is one iroh QUIC connection, whichever path carries it: the Worker relay, HTTPS polling, WebRTC or direct UDP. Its TLS 1.3 handshake offers the hybrid key exchange X25519MLKEM768 (X25519 plus ML-KEM-768) first, in the binaries and in the browser library alike, so two current builds agree on it. The session keys then stay safe even if X25519 is broken later, for example by recording traffic now and decrypting it with a quantum computer.
+Every HP2P session is one iroh QUIC connection, whichever path carries it: the Worker relay, HTTPS polling, WebRTC or direct UDP. Its TLS 1.3 handshake offers only the hybrid key exchange X25519MLKEM768 (X25519 plus ML-KEM-768), in the binaries and in the browser library alike, so two current builds agree on it. The session keys then stay safe even if X25519 is broken later, for example by recording traffic now and decrypting it with a quantum computer.
 
 What it doesn't change:
 
 - **Identities stay Ed25519.** Each device is still identified and authenticated by its Ed25519 key, so pairings and saved records keep working. An attacker with a quantum computer *at connection time* could still impersonate a device; recorded traffic stays private.
 - **Pairing codes use SPAKE2** (classical) to swap those Ed25519 keys once. Nothing sent later is encrypted with it.
 - **WebRTC's own DTLS layer** is the browser's and stays classical, but it only wraps the QUIC packets, which are already encrypted end to end as above.
-- **Older builds** still connect. A browser library from before this change only offers classical groups, so it and a current build settle on a classical one (`secp384r1` with ring's defaults). Binaries already offered the hybrid through iroh's defaults.
+- **No classical fallback.** Current builds offer X25519MLKEM768 and nothing else, so a session is never downgraded. A build from before the hybrid was offered can't connect to a current one: update it.
 
 `hp2p status`, `hp2p-node` and the connection report show which exchange a session used (`key exchange X25519MLKEM768`), and telemetry counts them when it's on.
 

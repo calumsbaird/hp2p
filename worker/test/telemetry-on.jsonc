@@ -19,7 +19,7 @@
   ],
   // Per client IP. Tight on purpose: a public instance is for demos and light use.
   "ratelimits": [
-    { "name": "RL_PAIR", "namespace_id": "4201", "simple": { "limit": 6, "period": 60 } },
+    { "name": "RL_PAIR", "namespace_id": "4201", "simple": { "limit": 60, "period": 60 } }, // 6 in production; the tests mint a room each
     { "name": "RL_MAILBOX", "namespace_id": "4202", "simple": { "limit": 60, "period": 60 } },
     { "name": "RL_RELAY", "namespace_id": "4203", "simple": { "limit": 30, "period": 60 } },
     { "name": "RL_REPORT", "namespace_id": "4204", "simple": { "limit": 20, "period": 60 } },
