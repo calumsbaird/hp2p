@@ -99,6 +99,18 @@ pub async fn http_post_bytes(url: &str, body: Vec<u8>) -> Result<Vec<u8>> {
     Ok(r.bytes().await?.to_vec())
 }
 
+/// The local UDP addresses WebRTC gathers host candidates from: every IPv4 interface, and
+/// every IPv6 one too where the system has IPv6 (webrtc-rs skips loopback and link-local),
+/// so two devices with global IPv6 addresses can connect directly with no NAT in the way,
+/// and an IPv6-only network (NAT64) still gets host candidates.
+fn udp_addrs() -> Vec<String> {
+    let mut a = vec!["0.0.0.0:0".to_string()];
+    if std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).is_ok() {
+        a.push("[::]:0".to_string());
+    }
+    a
+}
+
 pub struct Mailbox(
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 );
@@ -115,19 +127,42 @@ pub async fn mailbox_connect(url: &str) -> Result<Mailbox> {
             let host = u.host_str().ok_or_else(|| anyhow!("no host"))?.to_string();
             let port = u.port_or_known_default().unwrap_or(80);
             let pu = url::Url::parse(p)?;
-            let mut s = tokio::net::TcpStream::connect((pu.host_str().unwrap_or("127.0.0.1"), pu.port().unwrap_or(8080))).await?;
+            if pu.scheme() != "http" {
+                // reqwest and iroh speak TLS to a proxy; this socket doesn't, and polling will.
+                bail!("the pairing WebSocket needs an http:// proxy, not {}", pu.scheme());
+            }
+            let mut s = tokio::net::TcpStream::connect((pu.host_str().unwrap_or("127.0.0.1"), pu.port_or_known_default().unwrap_or(80))).await?;
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            s.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes()).await?;
-            let mut buf = [0u8; 1024];
-            let n = s.read(&mut buf).await?;
-            let head = String::from_utf8_lossy(&buf[..n]);
-            if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-                bail!("proxy refused CONNECT: {}", head.lines().next().unwrap_or(""));
+            s.write_all(connect_request(&host, port, &pu).as_bytes()).await?;
+            // Read the proxy's answer up to the end of its headers, a byte at a time so nothing
+            // of the TLS handshake that follows is swallowed.
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                if head.len() > 8192 || s.read_u8().await.map(|b| head.push(b)).is_err() {
+                    bail!("proxy closed the connection during CONNECT");
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            let status = head.lines().next().unwrap_or("");
+            if !status.starts_with("HTTP/1.1 200") && !status.starts_with("HTTP/1.0 200") {
+                bail!("proxy refused CONNECT: {status}");
             }
             tokio_tungstenite::client_async_tls(req, s).await.with_context(|| format!("joining {url}"))?.0
         }
     };
     Ok(Mailbox(ws))
+}
+
+/// A CONNECT request to `host:port`, with Basic proxy credentials when the proxy URL has
+/// them (`http://user:pass@proxy:3128`), as reqwest and iroh send for the other requests.
+fn connect_request(host: &str, port: u16, proxy: &url::Url) -> String {
+    let mut r = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    if !proxy.username().is_empty() {
+        let dec = |v: &str| percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned();
+        let creds = format!("{}:{}", dec(proxy.username()), dec(proxy.password().unwrap_or("")));
+        r += &format!("Proxy-Authorization: Basic {}\r\n", data_encoding::BASE64.encode(creds.as_bytes()));
+    }
+    r + "\r\n"
 }
 
 impl MailboxSocket for Mailbox {
@@ -207,7 +242,7 @@ impl RtcPeer {
             .with_configuration(config)
             .with_handler(Arc::new(Handler { gathered: gtx, channels: ctx }))
             .with_runtime(default_runtime().ok_or_else(|| anyhow!("no webrtc runtime"))?)
-            .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+            .with_udp_addrs(udp_addrs())
             .build()
             .await
             .map_err(|e| anyhow!("webrtc: {e}"))?;
@@ -344,5 +379,18 @@ impl RtcPeer {
     /// The pair carrying the channel in full: not available from webrtc-rs either.
     pub async fn path_detail(&self) -> Option<serde_json::Value> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn connect_request_credentials() {
+        let plain = super::connect_request("w.example", 443, &url::Url::parse("http://proxy:3128").unwrap());
+        assert_eq!(plain, "CONNECT w.example:443 HTTP/1.1\r\nHost: w.example:443\r\n\r\n");
+        let auth = super::connect_request("w.example", 443, &url::Url::parse("http://me:p%40ss@proxy:3128").unwrap());
+        // base64("me:p@ss")
+        assert!(auth.contains("Proxy-Authorization: Basic bWU6cEBzcw==\r\n"), "{auth}");
+        assert!(auth.ends_with("\r\n\r\n"));
     }
 }

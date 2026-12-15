@@ -111,9 +111,38 @@ pub struct Hosting {
 /// pairing included.
 pub(crate) fn use_proxy(_opts: &Options) {
     #[cfg(not(target_family = "wasm"))]
-    if let Some(p) = &_opts.proxy {
-        platform::set_proxy(p);
+    if let Some(p) = proxy_for(_opts) {
+        platform::set_proxy(&p);
     }
+}
+
+/// The HTTP proxy for the Worker: the one given, or else the system's (HTTPS_PROXY, then
+/// ALL_PROXY) unless NO_PROXY names the Worker's host, as on most company networks.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn proxy_for(opts: &Options) -> Option<String> {
+    if opts.proxy.is_some() {
+        return opts.proxy.clone();
+    }
+    let base = opts.base();
+    let host = url::Url::parse(&base).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+    let no_proxy = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
+    if no_proxy_matches(&no_proxy, &host) { None } else { system_proxy() }
+}
+
+/// Whether `host` is excluded by a NO_PROXY list: `*`, exact names, and domain suffixes
+/// (`example.com`, `.example.com`), the way curl reads it.
+#[cfg(not(target_family = "wasm"))]
+fn no_proxy_matches(list: &str, host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    list.split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).any(|e| {
+        // `host:port` names the host; a bare IPv6 address has more than one colon.
+        let e = match e.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => e.as_str(),
+        };
+        let e = e.trim_start_matches("*.").trim_start_matches('.');
+        e == "*" || host == e || host.ends_with(&format!(".{e}"))
+    })
 }
 
 /// `path` is the mailbox under the Worker, e.g. `pair/42`.
@@ -584,7 +613,7 @@ impl Session {
         let proxy: Option<String> = {
             #[cfg(not(target_family = "wasm"))]
             {
-                opts.proxy.clone().or_else(system_proxy)
+                proxy_for(&opts)
             }
             #[cfg(target_family = "wasm")]
             {
@@ -637,8 +666,12 @@ impl Session {
                         )
                         .map_err(|e| anyhow!("{e}"))?;
                 }
-                // An HTTP proxy for everything that goes to the Worker: the one given, or else
-                // the system's (HTTPS_PROXY, then ALL_PROXY), as on most company networks.
+                // Trust the system's certificate store for the relay, as reqwest does for every
+                // other request: a company proxy that inspects TLS signs with its own CA, which
+                // iroh's built-in Mozilla roots don't know, and the relay WebSocket then failed
+                // and fell back to polling. The session itself is end-to-end QUIC either way.
+                b = b.ca_tls_config(iroh::tls::CaTlsConfig::system());
+                // An HTTP proxy for everything that goes to the Worker (see proxy_for).
                 if let Some(p) = proxy.as_ref() {
                     b = b.proxy_url(p.parse()?);
                     platform::set_proxy(p);
@@ -2058,6 +2091,21 @@ fn key_exchange(conn: &Connection) -> Option<String> {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_proxy_list() {
+        let l = "localhost, 127.0.0.1,.corp.example,internal.example:8443";
+        assert!(no_proxy_matches(l, "localhost"));
+        assert!(no_proxy_matches(l, "127.0.0.1"));
+        assert!(no_proxy_matches(l, "hp2p.corp.example"));
+        assert!(no_proxy_matches(l, "corp.example"));
+        assert!(no_proxy_matches(l, "internal.example"));
+        assert!(!no_proxy_matches(l, "worker.example.org"));
+        assert!(!no_proxy_matches(l, "notcorp.example"));
+        assert!(no_proxy_matches("*", "anything"));
+        assert!(no_proxy_matches("::1", "[::1]"));
+        assert!(!no_proxy_matches("", "host"));
+    }
 
     async fn endpoint(sk: SecretKey) -> Endpoint {
         Endpoint::builder(presets::Minimal)

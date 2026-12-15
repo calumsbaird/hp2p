@@ -12,7 +12,7 @@ Pairing happens once per kind of client. Each test then reconnects from the save
 | full cone | symmetric | direct |
 | cone | symmetric | TURN |
 | symmetric | symmetric | TURN |
-| cone | no UDP | Worker relay |
+| cone | no UDP | TURN over TCP (installed app), Worker relay (browser stand-in) |
 
 `cone` is Linux's MASQUERADE: it keeps the port, and lets in only replies from where the client has sent (port-restricted). `full` also forwards anything arriving on the WAN to the client. `symmetric` uses a new port for each destination (`--random-fully`). `no-udp` drops UDP. "Direct" means connected within 30 s and still direct at the end. The other rows must stay where they are, with every ping answered. youros expects its relay where hp2p expects TURN, because youros has no TURN.
 

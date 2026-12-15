@@ -24,9 +24,9 @@ Like [Happy Eyeballs](https://www.rfc-editor.org/rfc/rfc8305), HP2P races every 
 Install it on Linux (static x86_64 and aarch64 builds of each change to main; the download's SHA-256 is checked):
 
 ```sh
-curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh
-curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair            # also start it and show a code
-curl -fsSL https://hp2p-dist.csbaird.workers.dev/hp2p/install.sh | sh -s -- pair CODE       # also start it and join
+curl -fsSL https://dl.hp2p.csbaird.com/hp2p/install.sh | sh
+curl -fsSL https://dl.hp2p.csbaird.com/hp2p/install.sh | sh -s -- pair            # also start it and show a code
+curl -fsSL https://dl.hp2p.csbaird.com/hp2p/install.sh | sh -s -- pair CODE       # also start it and join
 ```
 
 It installs to `~/.local/bin` (set `HP2P_INSTALL_DIR` to change that). `HP2P_VERSION=<commit>` installs the build of one commit, by its first 12 characters, and `hp2p --version` shows which commit you have. Or build it from source with `cargo install --git https://github.com/calumsbaird/hp2p hp2p --bin hp2p`.
@@ -185,6 +185,14 @@ What it doesn't change:
 - **No classical fallback.** Current builds offer X25519MLKEM768 and nothing else, so a session is never downgraded. A build from before the hybrid was offered can't connect to a current one: update it.
 
 `hp2p status`, `hp2p-node` and the connection report show which exchange a session used (`key exchange X25519MLKEM768`), and telemetry counts them when it's on.
+
+## Company networks and proxies
+
+- **HTTP proxies.** The CLI sends everything for the Worker through `--proxy URL`, or else `HTTPS_PROXY` (then `ALL_PROXY`), unless `NO_PROXY` names the Worker's host. `http://user:pass@proxy:3128` sends Basic credentials. NTLM, Kerberos and PAC files aren't supported: point hp2p at a local helper such as `px` or `cntlm`. A browser uses its own proxy settings, PAC and sign-in included.
+- **Proxies that inspect TLS** sign with the company's own root certificate. The CLI trusts the system certificate store (and `SSL_CERT_FILE`), so it keeps the relay WebSocket; a browser trusts whatever the machine trusts. The proxy sees only the session's QUIC ciphertext either way: sessions are end to end encrypted inside it, and pairing is SPAKE2, so a proxy that tampers makes pairing fail.
+- **Proxies that break WebSockets** get HTTPS polling, for pairing and for the session.
+- **UDP blocked.** Sessions start on the Worker relay, then try TURN over TCP (ports 80 and 3478); browsers also use TURN over TLS on 443. The CLI's WebRTC library doesn't do TURN over TLS yet, so where only 443 gets out it stays on the Worker relay.
+- **IPv6.** Installed apps offer their IPv6 addresses for direct paths (iroh and WebRTC), and browsers do already.
 
 ## Telemetry and error reports (optional)
 
