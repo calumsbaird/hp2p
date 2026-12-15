@@ -40,6 +40,10 @@ hp2p invites                  # this device's invites; hp2p revoke ID withdraws 
 hp2p key enroll --name home   # with a YubiKey: touch it here once; any device you touch it on
                               # later can reach this one, with no code (needs fido2-tools)
 hp2p key connect              # touch the key and pair with the key's other devices
+hp2p group                    # this device's group: pair a device once and all of them trust it
+hp2p group add-key            # add a YubiKey as a root of the group (it can sign devices in)
+hp2p group retire file        # retire the key file, so only your security keys can sign
+hp2p group revoke phone       # cut a device off from every device in the group
 hp2p allow laptop 'rb/*'      # which protocols a paired device may use here (all by default)
 hp2p status                   # paired devices, the route each one uses, and why
 hp2p unpair laptop            # forget a paired device
@@ -62,6 +66,7 @@ Any command starts hp2p if it isn't running. A paired device that drops off reco
 - **Links and QR codes** carry a 128-bit secret in the `#` fragment instead, which never reaches a server.
 - **Invites** (`hp2p invite`, or **Make an invite** on the page) last up to 30 days for any number of devices. The inviting device keeps a lobby open on the Worker (a hibernating WebSocket, or HTTPS polling) and pairs each device that knocks, with nobody at it. Knocks are capped at 30 an hour per invite.
 - **Security keys** (a YubiKey, or any FIDO2 key with `hmac-secret`) are the other way in: from any computer, touch the key and reach every device you enrolled with it. See [Security keys](#security-keys).
+- **Device groups** mean you pair a new device once, with any device of yours, and every device in the group trusts it. Codes, invites and security keys are all front doors to the group. See [Device groups](#device-groups).
 - **Rooms are created only by a completed pairing.** Both sides report the room and each other's endpoint ids to the mailbox, which creates the room for exactly those two. The relay and TURN credentials serve only them, and a room nobody has used for 90 days is deleted. Rooms from before this keep the members they had.
 - **Post-quantum only.** Sessions offer only X25519MLKEM768, so there's no classical fallback to downgrade to.
 - **In the browser**, saved pairings and invites are encrypted (AES-GCM) under a non-extractable WebCrypto key kept in IndexedDB, and the page has a strict Content Security Policy (`worker/public/_headers`). A browser without IndexedDB or WebCrypto keeps them unencrypted, as before, and the page says so.
@@ -79,9 +84,25 @@ How it works, and why the Worker doesn't have to be trusted:
 - The key's PRF turns a fixed input (`hp2p identity v1`) into 32 bytes that are the same in every browser and in the CLI, for that credential, and only come out after the PIN and a touch. User verification is required everywhere, because a key gives a different secret without it.
 - From those bytes (HKDF-SHA256): a **token** whose SHA-256 is the group's public id, so only key holders can list the group's devices or knock; a **SPAKE2 password** per device (256 bits of secret, bound to the group and the device id); and a **name key** that seals device names before the Worker keeps them.
 - A knock gets a fresh pairing mailbox and runs the same SPAKE2 as a code, so the result is an ordinary pairing: pinned keys, a minted room, post-quantum QUIC. The Worker sees the token, never the password, so it can't pair with a device or sit between two.
-- Anyone who has had the secret (a device you enrolled, a computer you touched the key on) can pair with your enrolled devices. Touch the key only where you'd type a pairing code. Per-device certificates signed by the key, so one device can be revoked alone, are a later step; for now `hp2p key leave` on a device takes it out of the group, and `hp2p unpair` ends pairings already made.
+- Anyone who has had the secret (a device you enrolled, a computer you touched the key on) can pair with your enrolled devices. Touch the key only where you'd type a pairing code. To revoke one device alone, use a [device group](#device-groups) with the key as a root; here, `hp2p key leave` on a device takes it out of the key's list, and `hp2p unpair` ends pairings already made.
 - The relying party comes from the Worker's `KEY_RP_ID` (default: its own host name). Set it to a parent domain (`example.com`) so every site under it (the HP2P page, a remote browser's client) uses the same credential.
 - The CLI talks to the key through libfido2's tools (`sudo apt install fido2-tools`, `brew install libfido2`). Browsers: Chrome and Edge on desktop and Android, and recent Firefox, return PRF values from security keys; Safari's support for security keys (as opposed to passkeys) is new and has been reported to return wrong values, so check before relying on it there.
+
+## Device groups
+
+Pair a new device once, with any device you have, and every device in your group trusts it, with no more pairing. Revoke one and every device drops it. Sessions stay pairwise: each connection is still its own post-quantum session between two devices. A group only changes who a device is willing to trust.
+
+- **No extra steps.** The first time an installed app pairs with a device that has no group, one of the two quietly makes a group, with a **key file** (`roots/` in its state directory) as its root, and signs both in. Every device paired with a member after that is signed in by a member that holds a root, gets the group, and connects to the other members by itself. `hp2p group off` keeps a device out of groups; pairing then works exactly as before. Browsers join groups but never make one or hold a key file.
+- **Roots** sign devices in. A root is a hybrid key, **Ed25519 and ML-DSA-65** (FIPS 204), and both signatures must verify, so a quantum computer later can't forge a member. A root comes from 32 secret bytes: the key file, or a **security key**'s PRF (the same touch as [Security keys](#security-keys)). A YubiKey can't sign ML-DSA, so the device you touch it on derives the root, signs and forgets it.
+- **Several roots, and retiring one.** `hp2p group add-key` adds a YubiKey (run it again for a backup key). `hp2p group retire file` retires the key file so only your security keys can sign: the retiring root re-signs every member the key file had signed, so nobody drops out. Changing the root list is signed by a root that's on it already, and each device checks the chain for itself.
+- **Members.** A member's cert names its group key, the iroh key it connects to other members with, so the QUIC handshake proves who it is. A member paired with a device that holds no root joins *pending*: touch a security key that is a root on it (**Sign in with my security key** on the page, or `hp2p group admit me`), or run `hp2p group admit NAME` on a device with a root.
+- **Revocation.** `hp2p group revoke NAME` signs a revocation. Members swap what they know on every connection, and pass news on to the members they're connected to, so a revoked device is dropped everywhere within a moment, its pairings by code included. Revocations only grow, so any two members merge theirs without conflict, and one signed by a root that has since retired still stands.
+- **Long offline spells.** A cert doesn't expire, so a device can come back after months and connect at once. It picks up the newest root list and revocations from the first member it reaches, or from the copy on the Worker. Everything in that copy is signed by the group's roots, so the Worker can't forge it, only hold it back; a device that stays offline learns of a revocation once it's back, while the others refuse the revoked device at once.
+- **Finding each other.** Members keep a lobby on the Worker under a token from the group secret, the same lobby as security keys, and connect by knocking on it: SPAKE2 on the group secret, then the cert check. The token keeps strangers off the list; the cert check decides. A revoked device still has the group secret, so it can see the group's (sealed) device list and knock, but every member refuses it.
+- **What's on disk:** `group.json` (the group secret, this device's group key and the signed state), `member.key`, and `roots/*.key` for key files, all 0600. In a browser the group is kept in the encrypted vault with the pairings.
+- **Limits.** A root list that forks (two roots changing it at the same time, from devices that hadn't heard of each other's change) keeps the first one each device saw. A key file that has been copied can still sign until it's retired. Grants per device are left to the apps built on hp2p.
+
+`test/group-e2e.mjs` runs it end to end: two daemons and Chromium with a virtual security key, through making the group, adding the key, retiring the key file, signing the browser in, connecting with no code and revoking.
 
 ## Build on the core
 
@@ -156,7 +177,7 @@ Every HP2P session is one iroh QUIC connection, whichever path carries it: the W
 
 What it doesn't change:
 
-- **Identities stay Ed25519.** Each device is still identified and authenticated by its Ed25519 key, so pairings and saved records keep working. An attacker with a quantum computer *at connection time* could still impersonate a device; recorded traffic stays private.
+- **Identities stay Ed25519.** Each device is still identified and authenticated by its Ed25519 key, so pairings and saved records keep working. An attacker with a quantum computer *at connection time* could still impersonate a device; recorded traffic stays private. What lasts in a [device group](#device-groups), its root list, member certs and revocations, is signed with Ed25519 and ML-DSA-65 together, so a forgery needs both broken.
 - **Pairing codes use SPAKE2** (classical) to swap those Ed25519 keys once. Nothing sent later is encrypted with it.
 - **WebRTC's own DTLS layer** is the browser's and stays classical, but it only wraps the QUIC packets, which are already encrypted end to end as above.
 - **No classical fallback.** Current builds offer X25519MLKEM768 and nothing else, so a session is never downgraded. A build from before the hybrid was offered can't connect to a current one: update it.

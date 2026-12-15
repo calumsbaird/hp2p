@@ -27,6 +27,7 @@ pub mod wasm_api;
 
 pub mod demo;
 pub mod errors;
+pub mod group;
 
 /// The HP2P Worker used when none is given: an `HP2P_DEFAULT_WORKER` set at build time,
 /// else the public one. `--worker`, `HP2P_WORKER` or `Options::new(url)` override it.

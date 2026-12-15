@@ -514,3 +514,160 @@ impl Hp2pKey {
         self.id.group()
     }
 }
+
+// ---------- device groups (see crate::group) ----------
+
+/// This browser's side of device groups: its group key, and its group once it has one.
+/// A browser never makes a group or holds a root; it joins one a member offers, and a
+/// security key touched here can sign it in.
+#[wasm_bindgen]
+pub struct Hp2pGroup {
+    local: Rc<RefCell<crate::group::Local>>,
+    worker: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GroupSaved {
+    key: String,
+    #[serde(default)]
+    membership: Option<crate::group::Membership>,
+}
+
+fn group_err(e: anyhow::Error) -> JsError {
+    err(e)
+}
+
+/// From what `to_json()` gave last time (or "" for a browser that has none yet). `name`
+/// is what other devices see this browser as ("" for "Chrome 158 on Mac" and the like).
+#[wasm_bindgen]
+pub fn group_from_json(worker: String, name: String, json: String) -> Result<Hp2pGroup, JsError> {
+    let saved: Option<GroupSaved> = if json.trim().is_empty() { None } else { Some(serde_json::from_str(&json).map_err(|e| JsError::new(&e.to_string()))?) };
+    let key = match saved.as_ref().and_then(|s| hex::decode(&s.key).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
+        Some(b) => iroh::SecretKey::from_bytes(&b),
+        None => iroh::SecretKey::generate(),
+    };
+    let name = if name.trim().is_empty() { crate::platform::device_description() } else { name };
+    let local = crate::group::Local {
+        membership: saved.and_then(|s| s.membership),
+        key,
+        name,
+        browser: true,
+        roots: vec![],
+        auto: false,
+        wants: true,
+        worker: worker.clone(),
+    };
+    Ok(Hp2pGroup { local: Rc::new(RefCell::new(local)), worker })
+}
+
+#[wasm_bindgen]
+impl Hp2pGroup {
+    /// Everything to keep (it holds secrets: keep it like the pairings).
+    pub fn to_json(&self) -> String {
+        let l = self.local.borrow();
+        serde_json::to_string(&GroupSaved { key: hex::encode(l.key.to_bytes()), membership: l.membership.clone() }).unwrap_or_default()
+    }
+
+    /// The group as JSON: `{group, me, certified, revoked, roots: [{id, label, kind}],
+    /// members: [{member, name, browser}], revoked_count}`, or `null` with no group.
+    pub fn status(&self) -> String {
+        let l = self.local.borrow();
+        let Some(m) = &l.membership else { return "null".into() };
+        let Ok(st) = m.state() else { return "null".into() };
+        let me = m.me().to_string();
+        serde_json::json!({
+            "group": st.group,
+            "me": me,
+            "certified": st.members.contains_key(&me),
+            "revoked": st.revoked.contains_key(&me),
+            "roots": st.roster.roots.iter().map(|r| serde_json::json!({"id": r.key.id(), "label": r.label, "kind": r.kind})).collect::<Vec<_>>(),
+            "members": st.members.values().map(|c| serde_json::json!({"member": c.member, "device": crate::group::device_id(&c.member), "name": c.name, "browser": c.browser})).collect::<Vec<_>>(),
+            "revoked_count": st.revoked.len(),
+        })
+        .to_string()
+    }
+
+    /// Swap group hellos on a session that just came up (call it for every session).
+    /// Resolves to JSON `{outcome, member, name, not_member, error}`: `not_member` means the
+    /// other device is out of the group (revoked): close the session and forget it.
+    pub async fn hello(&self, session: &Hp2pSession) -> String {
+        let mut local = self.local.borrow().clone_for_hello();
+        let r = crate::group::exchange_on(&session.s, &mut local, None).await;
+        self.adopt(local);
+        match r {
+            Ok((o, h)) => serde_json::json!({"outcome": format!("{o:?}").split([' ', '{']).next().unwrap_or(""), "member": h.member, "name": h.name}).to_string(),
+            Err(e) => serde_json::json!({"not_member": crate::group::is_not_member(&e), "error": format!("{e:#}")}).to_string(),
+        }
+    }
+
+    /// The group's devices on the Worker: JSON `[{id, name, online, seen}]`.
+    pub async fn devices(&self) -> Result<String, JsError> {
+        let m = self.local.borrow().membership.clone().ok_or_else(|| JsError::new("not in a group"))?;
+        let list = crate::group::devices(&opts(self.worker.clone(), None), &m).await.map_err(group_err)?;
+        Ok(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+    }
+
+    /// Connect to member `dev` (an id from `devices()`), checking its cert.
+    pub async fn connect(&self, dev: String, on_event: Function, webrtc: Option<bool>) -> Result<Hp2pSession, JsError> {
+        let mut local = self.local.borrow().clone_for_hello();
+        let r = crate::group::connect(opts(self.worker.clone(), webrtc), &mut local, &dev).await;
+        self.adopt(local);
+        let (s, _, _) = r.map_err(|e| reported(&self.worker, "group.connect", "pairing", e))?;
+        Ok(wrap(s, on_event))
+    }
+
+    /// Sign this browser in with a security key that is a root of the group: the 32 bytes
+    /// WebAuthn's `prf` gave. The root is derived here, used once and dropped.
+    pub async fn admit_self(&self, prf: Vec<u8>) -> Result<(), JsError> {
+        let root = crate::group::RootKey::from_prf(&prf).map_err(group_err)?;
+        {
+            let mut l = self.local.borrow_mut();
+            let name = l.name.clone();
+            let m = l.membership.as_mut().ok_or_else(|| JsError::new("not in a group"))?;
+            let me = m.me().to_string();
+            m.admit(&root, &me, &name, true).map_err(group_err)?;
+        }
+        self.sync().await
+    }
+
+    /// Merge the Worker's copy of the group and give it this browser's.
+    pub async fn sync(&self) -> Result<(), JsError> {
+        let Some(mut m) = self.local.borrow().membership.clone() else { return Ok(()) };
+        crate::group::store_state(&opts(self.worker.clone(), None), &mut m).await.map_err(group_err)?;
+        let mut local = self.local.borrow().clone_for_hello();
+        local.membership = Some(m);
+        self.adopt(local);
+        Ok(())
+    }
+
+    /// Leave the group on this browser (a new group key, so it can be let in again).
+    pub fn leave(&self) {
+        let mut l = self.local.borrow_mut();
+        l.membership = None;
+        l.key = iroh::SecretKey::generate();
+    }
+
+    /// Whether `member` (a group key, hex) is revoked in this browser's view of the group.
+    pub fn is_revoked(&self, member: String) -> bool {
+        self.local.borrow().membership.as_ref().and_then(|m| m.state().ok()).is_some_and(|s| s.revoked.contains_key(&member))
+    }
+}
+
+impl Hp2pGroup {
+    /// Take what a hello taught a copy of this browser's state.
+    fn adopt(&self, after: crate::group::Local) {
+        let mut l = self.local.borrow_mut();
+        match (l.membership.as_mut(), after.membership) {
+            (Some(cur), Some(new)) if cur.group() == new.group() => {
+                let _ = cur.merge(&new.bundle);
+            }
+            (None, Some(new)) => l.membership = Some(new),
+            _ => {}
+        }
+        // Revoked: leave, with a new key.
+        if l.membership.as_ref().is_some_and(|m| m.revoked()) {
+            l.membership = None;
+            l.key = iroh::SecretKey::generate();
+        }
+    }
+}

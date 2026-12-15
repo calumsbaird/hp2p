@@ -8,14 +8,22 @@
 //   GET  /key/<group>/devices?token=         -> [{id, name, online, seen}]
 //   POST /key/<group>/knock?token= {dev, from?, temp?} -> {nameplate}: a fresh mailbox
 //   POST /key/<group>/forget?token= {dev}    take a device off the list
+//   GET  /key/<group>/state?token=           -> a device group's signed state (crates/hp2p/src/group.rs)
+//   POST /key/<group>/state?token=           keep it (the body, as is)
 //
 // The group id is the first 16 bytes of SHA-256(token), so index.ts checks the token without
 // storing anything. The token only keeps strangers out of the list: the pairing that
 // follows a knock is SPAKE2 with a password derived from the key, which this Worker never
 // sees, so it can neither pair with a device nor sit between two of them. Names arrive
 // sealed by the devices; to this Worker they are opaque.
+//
+// A device group (group.rs) uses the same lobby under a token from its group secret, and
+// keeps a copy of its signed state here so a device that was off for months finds the
+// newest root list and revocations. Every statement in it is signed by the group's roots
+// and checked by the devices: this Worker can hold a newer copy back, but can't forge one.
+// It is kept in chunks, since one Durable Object value holds at most 128 KiB.
 
-export const KEY_GROUP = /^\/key\/([0-9a-f]{32})\/(host|wait|devices|knock|forget)$/;
+export const KEY_GROUP = /^\/key\/([0-9a-f]{32})\/(host|wait|devices|knock|forget|state)$/;
 const DEV = /^[0-9a-f]{16}$/;
 const NAME = /^[A-Za-z0-9_-]{1,400}$/;
 export const MAX_DEVICES = 32;
@@ -23,6 +31,8 @@ export const KNOCKS_PER_HOUR = 120; // per group
 const POLL_ONLINE_MS = 40_000;
 const POLL_MAX_WAIT_MS = 25_000;
 const IDLE_DAYS = 180; // a device not seen for this long is dropped
+export const MAX_STATE_BYTES = 2 * 1024 * 1024;
+const STATE_CHUNK = 100 * 1024;
 
 export interface KeyDeviceState {
   name: string;
@@ -104,6 +114,37 @@ export async function keyGroup(host: KeyHost, url: URL, request: Request): Promi
       })),
       { headers: { "cache-control": "no-store" } },
     );
+  }
+
+  if (action === "state" && request.method === "GET") {
+    const n = (await ctx.storage.get<number>("state:n")) ?? 0;
+    if (!n) return new Response("no state yet", { status: 404 });
+    const parts = await ctx.storage.get<string>([...Array(n).keys()].map((i) => `state:${i}`));
+    let text = "";
+    for (let i = 0; i < n; i++) text += parts.get(`state:${i}`) ?? "";
+    return new Response(text, { headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  }
+
+  if (action === "state" && request.method === "POST") {
+    const len = Number(request.headers.get("content-length") ?? 0);
+    if (len > MAX_STATE_BYTES) return new Response("too large", { status: 413 });
+    const text = await request.text();
+    if (text.length > MAX_STATE_BYTES) return new Response("too large", { status: 413 });
+    try {
+      const v = JSON.parse(text);
+      if (!v || !Array.isArray(v.rosters)) throw new Error();
+    } catch {
+      return new Response("expected a group bundle", { status: 400 });
+    }
+    const old = (await ctx.storage.get<number>("state:n")) ?? 0;
+    const entries: Record<string, string | number> = {};
+    let n = 0;
+    for (let i = 0; i < text.length; i += STATE_CHUNK) entries[`state:${n++}`] = text.slice(i, i + STATE_CHUNK);
+    entries["state:n"] = n;
+    await ctx.storage.put(entries);
+    if (old > n) await ctx.storage.delete([...Array(old - n).keys()].map((i) => `state:${n + i}`));
+    if (!(await ctx.storage.getAlarm())) await ctx.storage.setAlarm(Date.now() + 86400_000);
+    return new Response(null, { status: 204 });
   }
 
   if (action === "knock" && request.method === "POST") {

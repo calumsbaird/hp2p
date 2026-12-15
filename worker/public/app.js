@@ -1,7 +1,7 @@
 // Demo page glue. All networking, pairing and encryption is the Rust library compiled to
 // WebAssembly (pkg/hp2p.js); this file only draws the page, keeps saved pairings and
 // builds the debug report.
-import init, { host, join, reconnect, qr_svg, version, report_error, set_error_reports, create_invite, invite_from_json, key_webauthn, key_rp_id, key_from_prf } from "./pkg/hp2p.js";
+import init, { host, join, reconnect, qr_svg, version, report_error, set_error_reports, create_invite, invite_from_json, key_webauthn, key_rp_id, key_from_prf, group_from_json } from "./pkg/hp2p.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => {
@@ -14,6 +14,7 @@ const params = new URLSearchParams(location.search);
 const WORKER = params.get("worker") ?? location.origin;
 const STORE = "hp2p.pairings"; // plain JSON: only where the vault below can't be used
 const INVITE_STORE = "hp2p.invites";
+const GROUP_STORE = "hp2p.group";
 
 // ---------- the vault: saved pairings and invites hold private keys ----------
 // They're kept in localStorage encrypted with AES-GCM under a key that WebCrypto made
@@ -21,10 +22,15 @@ const INVITE_STORE = "hp2p.invites";
 // script that dumps it) gets ciphertext, and not even this page's own script can read the
 // key out. Where IndexedDB or WebCrypto aren't there (some private windows, plain HTTP on
 // another host) it falls back to plain localStorage, as before, and says so.
-const SEALED = { [STORE]: "hp2p.vault.pairings", [INVITE_STORE]: "hp2p.vault.invites" };
+const SEALED = { [STORE]: "hp2p.vault.pairings", [INVITE_STORE]: "hp2p.vault.invites", [GROUP_STORE]: "hp2p.vault.group" };
 let vaultKey = null;
 let unreadable = false;
-const b64 = (u8) => btoa(String.fromCharCode(...u8));
+// In slices: a group's state is too big to spread into one call.
+const b64 = (u8) => {
+  let s = "";
+  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000));
+  return btoa(s);
+};
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 function idb(mode, fn) {
   return new Promise((resolve, reject) => {
@@ -787,7 +793,7 @@ function attach(s, name, keep = true) {
   const rec = JSON.parse(session.pair_record());
   if (keep) savePairing(rec, name);
   history.replaceState(null, "", location.pathname + location.search); // drop the used code
-  $("pairStart").hidden = $("hosting").hidden = $("savedWrap").hidden = true;
+  $("pairStart").hidden = $("hosting").hidden = $("savedWrap").hidden = $("groupWrap").hidden = true;
   $("pairedInfo").hidden = false;
   $("peer").textContent = session.peer().slice(0, 16);
   if (lastPeer !== rec.peer) lastHeard = 0;
@@ -798,6 +804,7 @@ function attach(s, name, keep = true) {
   $("tryCard").dataset.live = "true";
   document.body.classList.add("live");
   session.serve(onChat, onFile);
+  if (keep) groupHello(session, rec);
   pingLoop(session);
   refresh();
   clearInterval(refresh.timer);
@@ -861,6 +868,7 @@ async function resume(why) {
   log("gave up reconnecting; tap the saved pairing to try again");
   $("pairStart").hidden = false;
   renderSaved();
+  renderGroup();
 }
 const nudgeResume = () => wakeResume?.();
 addEventListener("online", nudgeResume);
@@ -925,6 +933,9 @@ function keyError(e) {
 const webauthn = () => JSON.parse(key_webauthn());
 
 async function touchKey() {
+  return key_from_prf(WORKER, keyRp, await touchKeyPrf());
+}
+async function touchKeyPrf() {
   if (!window.PublicKeyCredential || !navigator.credentials) throw new Error("This browser can't use security keys.");
   const k = webauthn();
   const cred = await navigator.credentials.get({
@@ -939,7 +950,7 @@ async function touchKey() {
   });
   const out = cred.getClientExtensionResults().prf?.results?.first;
   if (!out) throw new Error("This browser didn't get a secret from the key (no PRF support). Try Chrome, Edge or Firefox, or the hp2p app.");
-  return key_from_prf(WORKER, keyRp, new Uint8Array(out));
+  return new Uint8Array(out);
 }
 
 async function showKeyDevices() {
@@ -1023,6 +1034,102 @@ $("keyMake").onclick = async () => {
   } finally {
     $("keyMake").disabled = false;
   }
+};
+
+// ---------- device groups ----------
+// Pair once with a device of your group and every device in it trusts this browser (see
+// crates/hp2p/src/group.rs). On every connection the two swap a group hello: a member that
+// holds a root signs this browser in; one without hands over the group, and a security key
+// that is a root of it signs this browser in here. A revoked device is dropped everywhere.
+
+let GROUP = null; // Hp2pGroup
+window.hp2pGroupStatus = () => GROUP?.status() ?? "null"; // for tests and the console
+function saveGroup() {
+  if (GROUP) sealedWrite(GROUP_STORE, GROUP.to_json());
+}
+async function groupHello(s, rec) {
+  if (!GROUP) return;
+  const r = JSON.parse(await GROUP.hello(s));
+  saveGroup();
+  if (r.not_member) {
+    log(`group: ${r.error}; forgetting this pairing`);
+    toast("That device was revoked from your group");
+    storePairings(pairings().filter((p) => p.rec.peer !== rec.peer));
+    userClosed = true;
+    s.close().catch(() => {});
+    return;
+  }
+  if (r.error) return log(`group: ${r.error}`);
+  // Pin the other device's group key: if the group revokes it, this pairing goes too.
+  const all = pairings();
+  const p = all.find((x) => x.rec.peer === rec.peer);
+  if (p && !p.member) {
+    p.member = r.member;
+    storePairings(all);
+  }
+  if (r.outcome && r.outcome !== "Nothing" && r.outcome !== "Synced") log(`group: ${r.outcome.toLowerCase()} (${r.name})`);
+  renderGroup();
+}
+async function renderGroup() {
+  if (!GROUP) return;
+  const st = JSON.parse(GROUP.status());
+  $("groupWrap").hidden = !st || !!session;
+  if (!st) return;
+  // Pairings with devices the group revoked go.
+  const kept = pairings().filter((p) => !(p.member && GROUP.is_revoked(p.member)));
+  if (kept.length !== PAIRS.length) {
+    storePairings(kept);
+    renderSaved();
+  }
+  const keys = st.roots.filter((r) => r.kind === "security-key").length;
+  $("groupNote").textContent = st.certified
+    ? `Every device here trusts the others: connect to any of them with no code. Group ${st.group.slice(0, 8)}, ${st.roots.length} root${st.roots.length === 1 ? "" : "s"}.`
+    : keys
+      ? "This browser has joined, and waits for a root to sign it in: touch a security key that is one, or run `hp2p group admit` on a device that holds one."
+      : "This browser has joined, and waits for a root to sign it in: run `hp2p group admit` on a device that holds one.";
+  $("groupKeyBtn").hidden = st.certified || !keys;
+  const ul = $("groupList");
+  ul.textContent = "";
+  let online = {};
+  try {
+    for (const d of JSON.parse(await GROUP.devices())) online[d.id] = d;
+  } catch {}
+  for (const m of st.members) {
+    if (m.member === st.me) continue;
+    const li = el("li");
+    const d = online[m.device];
+    const who = el("div");
+    who.append(el("span", null, m.name), el("div", "muted small", `${m.browser ? "a browser" : "the hp2p app"} · ${d?.online ? "online" : d ? `offline · last seen ${ago(d.seen * 1000)}` : "offline"}`));
+    const go = el("button", "small", "Connect");
+    go.disabled = !st.certified || !d?.online || !!session;
+    go.onclick = () => start(() => GROUP.connect(m.device, log, options.webrtc), m.name);
+    li.append(who, go);
+    ul.append(li);
+  }
+  if (!st.members.some((m) => m.member !== st.me)) ul.append(el("li", "muted small", "No other devices signed in yet."));
+}
+$("groupKeyBtn").onclick = async () => {
+  $("pairError").hidden = true;
+  try {
+    setStatus("pairing", "Touch your security key");
+    const prf = await touchKeyPrf();
+    await GROUP.admit_self(prf);
+    saveGroup();
+    toast("Signed in to your group");
+    log("group: signed this browser in with the security key");
+  } catch (e) {
+    keyError(e);
+  } finally {
+    setStatus("idle", "Not connected");
+    renderGroup();
+  }
+};
+$("groupLeaveBtn").onclick = () => {
+  GROUP.leave();
+  saveGroup();
+  renderGroup();
+  $("groupWrap").hidden = true;
+  toast("Left the group (pairings made with a code stay)");
 };
 
 // ---------- invites ----------
@@ -1373,6 +1480,17 @@ $("vaultNote").textContent = vaultKey
   : "This browser can't keep a private key store here, so pairings and invites are kept unencrypted in its local storage.";
 if (unreadable) $("vaultNote").textContent += " Pairings saved before couldn't be decrypted (this browser's key store was cleared), so pair those devices again.";
 renderSaved();
+{
+  const g = await sealedRead(GROUP_STORE);
+  try {
+    GROUP = group_from_json(WORKER, "", typeof g === "string" ? g : "");
+  } catch (e) {
+    log(`group: couldn't read this browser's group (${e.message ?? e}); starting without one`);
+    GROUP = group_from_json(WORKER, "", "");
+  }
+  saveGroup();
+  GROUP.sync().then(saveGroup, () => {}).finally(renderGroup);
+}
 for (const j of INVITES) {
   try {
     const inv = invite_from_json(j);
