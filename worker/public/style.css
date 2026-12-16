@@ -280,6 +280,7 @@ button.big { padding: .75rem 1.4rem; font-size: 1rem; }
 }
 @media (max-width: 560px) {
   .tabs { order: 3; flex-basis: 100%; gap: 1rem; }
+  .tabs .wide-only { display: none; }
   header .bar-in { flex-wrap: wrap; row-gap: 0; }
   .brand { margin-right: auto; }
   #pairCard:has(#pairStart:not([hidden])) { padding-top: 1.8rem; }

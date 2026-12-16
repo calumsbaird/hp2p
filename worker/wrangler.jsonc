@@ -20,13 +20,16 @@
     // Telemetry is declared even while unbound, so turning it on later needs no migration.
     { "tag": "v1", "new_sqlite_classes": ["Room", "Mailbox", "Telemetry"] }
   ],
-  // Per client IP. Tight on purpose: a public instance is for demos and light use.
+  // Per client IP, per minute. Defaults for your own devices: loose enough that a household
+  // or office behind one address doesn't hit them, while still stopping a runaway client.
+  // A shared public instance should set its own, tighter numbers in its own config.
+  // The period can only be 10 or 60 seconds (Cloudflare's rate limiting binding).
   "ratelimits": [
-    { "name": "RL_PAIR", "namespace_id": "4201", "simple": { "limit": 6, "period": 60 } },
-    { "name": "RL_MAILBOX", "namespace_id": "4202", "simple": { "limit": 60, "period": 60 } },
-    { "name": "RL_RELAY", "namespace_id": "4203", "simple": { "limit": 30, "period": 60 } },
-    { "name": "RL_REPORT", "namespace_id": "4204", "simple": { "limit": 20, "period": 60 } },
-    { "name": "RL_ICE", "namespace_id": "4205", "simple": { "limit": 20, "period": 60 } }
+    { "name": "RL_PAIR", "namespace_id": "4201", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RL_MAILBOX", "namespace_id": "4202", "simple": { "limit": 300, "period": 60 } },
+    { "name": "RL_RELAY", "namespace_id": "4203", "simple": { "limit": 150, "period": 60 } },
+    { "name": "RL_REPORT", "namespace_id": "4204", "simple": { "limit": 100, "period": 60 } },
+    { "name": "RL_ICE", "namespace_id": "4205", "simple": { "limit": 100, "period": 60 } }
   ],
   // Workers Logs: keeps the Worker's console output and exceptions, readable in the
   // dashboard and through the Cloudflare API.

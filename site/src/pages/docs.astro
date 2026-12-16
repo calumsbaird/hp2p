@@ -1,0 +1,7 @@
+---
+import Page from "../layouts/Page.astro";
+import body from "../partials/docs.html?raw";
+---
+<Page title="HP2P: how it works" description="How HP2P pairs devices, keeps them encrypted end to end, and moves a live session from the relay to a direct path. How to use it from Linux, Rust and the browser." current="docs" css={["docs.css"]} mainClass="doc">
+  <Fragment set:html={body} />
+</Page>

@@ -1,0 +1,25 @@
+name: Site
+
+# The page's HTML in worker/public is built from site/ (Astro) and committed, because the
+# package ships worker/public as it is. This checks that it was rebuilt, and that nothing
+# in it is inline, which the page's Content-Security-Policy would block.
+on:
+  pull_request:
+    paths: ["site/**", "worker/public/**", "INTENT.md", "ROADMAP.md", ".github/workflows/site.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build, and fail if worker/public differs
+        working-directory: site
+        run: |
+          npm ci
+          npm run check || { echo "::error::Run 'cd site && npm run build' and commit worker/public"; exit 1; }

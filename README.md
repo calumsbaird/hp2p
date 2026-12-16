@@ -128,6 +128,7 @@ Needs Rust, Node 22, `rustup target add wasm32-unknown-unknown` and `cargo insta
 
 ```sh
 scripts/build-web.sh                  # Rust -> WebAssembly into worker/public/pkg
+(cd site && npm ci && npm run build)  # only after changing site/, INTENT.md or ROADMAP.md
 cd worker && npm install && npm run dev   # Worker + demo page on http://127.0.0.1:8787
 ```
 
@@ -154,6 +155,7 @@ npm test
 
 - `crates/hp2p`: the library (sessions, pairing, WebRTC and HTTPS-polling transports for iroh, connection reports) and `hp2p-node`. The same crate compiles to WebAssembly for browsers; `src/wasm_api.rs` is the JavaScript API.
 - `worker`: the connection manager as a Cloudflare Worker template: pairing mailboxes, an iroh relay per room (WebSocket and HTTPS polling), ICE servers, rate limits, telemetry, and the demo page. Import it from your own Worker or deploy it as is; account, limits and TURN credentials come from your config and secrets.
+- `site`: the page's HTML (Overview, Docs, Status), built with Astro into `worker/public` and committed. The page's scripts and styles are hand-written in `worker/public`; nothing is inline, because its Content Security Policy would block it. The Status page is `INTENT.md` and `ROADMAP.md`.
 - `dist`: the download server for Linux builds (see Builds below).
 - `vendor/iroh`: iroh 1.7.0 with a small patch. See `vendor/README.md`.
 - `test`: Worker tests are in `worker/test`; `test/browser-in-node.mjs` runs the browser build in Node with a WebRTC polyfill; `test/key-e2e.mjs` pairs Chromium (with a virtual security key) and a daemon through a key.
@@ -233,13 +235,13 @@ When something fails, the `hp2p` daemon and CLI, `hp2p-node`, the browser librar
 
 With telemetry on, `errors()` above lists them by code. Exceptions in the Worker itself are recorded the same way (`worker.exception`), and always logged to Workers Logs when `observability` is enabled.
 
-## Limits on a public instance
+## Rate limits
 
-Per client IP, per minute: 6 new pairing codes, 60 pairing mailbox requests, 30 relay connections, 20 connection and error reports together, and 20 ICE requests. Each pair's room may relay 1 GB a day; direct paths don't count. All set in `worker/wrangler.jsonc`.
+Per client IP, per minute, the template's defaults are 30 new pairing codes, 300 pairing mailbox requests, 150 relay connections, 100 connection and error reports together, and 100 ICE requests. Each pair's room may relay `RELAY_DAILY_MB` (1 GB) a day; direct paths don't count. They are sized for your own devices, a household or an office behind one address. A shared public instance should set tighter numbers in its own `wrangler.jsonc`; https://hp2p.csbaird.com does.
 
 ## Intent
 
-See [INTENT.md](INTENT.md). Future goals, such as billing past the rate limits and a mesh through group members, are in [ROADMAP.md](ROADMAP.md).
+See [INTENT.md](INTENT.md). Its Status section says which goals are built. Future goals, such as a mesh through group members, are in [ROADMAP.md](ROADMAP.md).
 
 
 ## Builds

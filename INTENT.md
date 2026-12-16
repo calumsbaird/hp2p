@@ -27,9 +27,26 @@ Connect any two endpoints, binary or browser, by the fastest path that works, en
 
 ## Project split
 
-- **HP2P is a standalone service** with its own Worker and tight rate limits, usable alone and for demos.
+- **HP2P is a standalone service** with its own Worker, usable alone and for demos. Each deployment sets its own rate limits; a shared public instance keeps them tight.
 - **It ships libraries, not a shared instance.** A Rust crate, the same crate compiled to WebAssembly for browsers, and a Worker template. Other projects, such as a remote browser, import them and deploy their own Worker.
 - **Rust first.** Browser code is the Rust crate compiled to WebAssembly, with only a thin JavaScript layer.
+
+## Status
+
+Where each goal and constraint stands. **Built** means it works and a test in this repository checks it; **partial** says what is missing; **planned** is in [ROADMAP.md](ROADMAP.md). Change this table in the same pull request that changes the answer.
+
+| Goal or constraint | Status | What shows it |
+|---|---|---|
+| Connects from anywhere | Built | Relay on 443 over WebSocket or HTTPS polling, TURN over UDP, TCP and TLS, the system CA and proxies on company networks. `test/nat` runs each kind of NAT. |
+| Takes the best path | Built | Relay first, then LAN, direct, hole punched or TURN, moved under a live session. `test/nat` checks the path and how fast direct comes back. |
+| Nobody in the middle can read it | Built | QUIC with TLS 1.3 and X25519MLKEM768 only, SPAKE2 pairing, pinned keys, groups signed with Ed25519 + ML-DSA-65. `cargo test -p hp2p --lib`, `test/group-e2e.mjs`. |
+| Anyone can run it | Partial | The Worker template deploys to any Cloudflare account and domain. There is no equivalent yet for running it without Cloudflare. |
+| Shows what the network allowed | Built | The Connection page (routes, NAT type, TURN check, sequence), connection reports and `hp2p doctor`. |
+| Every pairing: binary and browser, either end | Partial | All three work. Binary to binary and binary to browser are tested (`test/nat` runs the browser build in Node; `test/group-e2e.mjs` in Chromium). Browser to browser is checked by hand only. |
+| The browser side is a plain web page | Built | No install; the page has a strict Content Security Policy. |
+| Third parties only for setup, relay and debugging | Built | The Worker and TURN see ciphertext and metadata only. |
+| Binaries for every desktop | Partial | Linux builds (x86_64, aarch64) install with one line; macOS and Windows build from source only. |
+| Mesh through group members | Planned | [ROADMAP.md](ROADMAP.md). |
 
 ## Open questions
 
