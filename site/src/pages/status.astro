@@ -1,13 +1,13 @@
 ---
-// INTENT.md and ROADMAP.md, as they are on main: what HP2P is for, which goals are built,
-// and what's next. Edit the markdown files, not this page.
-import Page from "../layouts/Page.astro";
+// INTENT.md and ROADMAP.md as they are on main. Edit those files, not this page.
+import Base from "../layouts/Base.astro";
 import { Content as Intent } from "../../../INTENT.md";
 import { Content as Roadmap } from "../../../ROADMAP.md";
+import { site } from "../site.mjs";
 ---
-<Page title="HP2P: intent and status" description="What HP2P is for, which of its goals are built, and what's next." current="status" css={["docs.css"]} mainClass="doc">
+<Base page="status" title="HP2P: intent and status" description="What HP2P is for, which of its goals are built, and what's next." css={["docs.css"]}>
   <h1>Intent and status</h1>
-  <p class="lede">What HP2P is for, which of its goals are built, and what comes next. This page is built from <a href="https://github.com/calumsbaird/hp2p/blob/main/INTENT.md">INTENT.md</a> and <a href="https://github.com/calumsbaird/hp2p/blob/main/ROADMAP.md">ROADMAP.md</a>.</p>
+  <p class="lede">What HP2P is for, which of its goals are built, and what comes next. This page is built from <a href={`${site.repo}/blob/main/INTENT.md`}>INTENT.md</a> and <a href={`${site.repo}/blob/main/ROADMAP.md`}>ROADMAP.md</a>.</p>
   <article id="intent"><Intent /></article>
   <article id="roadmap"><Roadmap /></article>
-</Page>
+</Base>

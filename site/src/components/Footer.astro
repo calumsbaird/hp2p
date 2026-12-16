@@ -1,0 +1,7 @@
+---
+import { site } from "../site.mjs";
+const { app = false } = Astro.props;
+---
+<footer class="muted small">
+  <a href="docs.html#alternatives">Alternatives</a> · <a href="status.html">Status</a> · <a href={site.repo}>Source</a>{app && <> · <span class="mono" id="version"></span></>}
+</footer>

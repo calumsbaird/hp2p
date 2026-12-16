@@ -1,15 +1,15 @@
-// The HP2P page's HTML, built into ../worker/public by `npm run build` (copy.mjs).
-// Static output only, and nothing inline: the page's Content-Security-Policy
-// (worker/public/_headers) allows styles and scripts from files alone, so a <style>,
-// an inline <script> or a style="" attribute would be blocked in production.
+// The HP2P site: static HTML only, written into ../worker/public by src/integration.mjs.
+// The page's scripts and styles are hand-written files in worker/public; nothing is inline,
+// because its Content-Security-Policy would block it.
 import { defineConfig } from "astro/config";
+import { hp2pPage } from "./src/integration.mjs";
 
 export default defineConfig({
   output: "static",
-  outDir: "./dist",
-  publicDir: "./no-public", // the page's own files stay in worker/public
+  publicDir: "./public-none", // worker/public is the output, not an input
   build: { format: "file", inlineStylesheets: "never" },
   compressHTML: false, // the built HTML is committed: keep its diffs readable
   devToolbar: { enabled: false },
   markdown: { syntaxHighlight: false }, // highlighting writes style=""
+  integrations: [hp2pPage()],
 });

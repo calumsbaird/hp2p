@@ -25,7 +25,7 @@
 </header>
 <main>
 
-    <!-- Pair -->
+  
   <section class="card" id="pairCard">
     <div id="pairStart" class="hero">
       <h1>Any two devices.<br>Any network.</h1>
@@ -44,19 +44,18 @@
       <label class="check"><input type="checkbox" id="noWebrtc"> Stay on the relay</label>
       <p class="small"><a href="#invites" id="inviteLink">Make an invite</a> <span class="muted">to pair a device you aren't next to.</span></p>
 
-      <!-- The architecture in one picture: two devices, three paths, one session. -->
       <figure class="paths">
-        <div class="paths-grid">
-          <div class="dev"><b>Device A</b><span>app or browser</span></div>
-          <div class="lanes">
-            <div class="lane relay"><span><b>1 · Relay</b> · your Worker on 443, connected at once</span></div>
-            <div class="lane direct"><span><b>2 · Direct</b> · LAN, hole punched UDP or WebRTC</span></div>
-            <div class="lane turn"><span><b>3 · TURN</b> · when nothing direct gets through</span></div>
-          </div>
-          <div class="dev"><b>Device B</b><span>app or browser</span></div>
-        </div>
-        <figcaption>One <a href="https://www.iroh.computer/">iroh</a> QUIC session runs over all of them, encrypted with TLS 1.3 and a <a href="docs.html#security">post-quantum key exchange</a>. The path changes underneath; open streams carry on.</figcaption>
-      </figure>
+  <div class="paths-grid">
+    <div class="dev"><b>Device A</b><span>app or browser</span></div>
+    <div class="lanes">
+      <div class="lane relay"><span><b>1 · Relay</b> · your Worker on 443, connected at once</span></div>
+      <div class="lane direct"><span><b>2 · Direct</b> · LAN, hole punched UDP or WebRTC</span></div>
+      <div class="lane turn"><span><b>3 · TURN</b> · when nothing direct gets through</span></div>
+    </div>
+    <div class="dev"><b>Device B</b><span>app or browser</span></div>
+  </div>
+  <figcaption>One <a href="https://www.iroh.computer/">iroh</a> QUIC session runs over all of them, encrypted with TLS 1.3 and a <a href="docs.html#security">post-quantum key exchange</a>. The path changes underneath; open streams carry on.</figcaption>
+</figure>
 
       <div class="install">
         <span class="os">Linux</span>
@@ -118,7 +117,7 @@
     <p class="error" id="pairError" hidden></p>
   </section>
 
-  <!-- Connection: the summary up top, everything else folded away. -->
+  
   <section class="card" id="connCard">
     <ol class="steps" id="steps" aria-label="Connection steps">
       <li data-k="pair" data-s="doing">Pair</li>
@@ -127,7 +126,7 @@
     </ol>
     <div class="stats">
       <div class="stat"><div class="label">Route</div><div class="value" id="sRoute">–</div><div class="hint mono" id="sRouteRtt">&nbsp;</div></div>
-      <div class="stat"><div class="label">Ping</div><div class="value mono" id="sPing">–</div><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><polyline id="sparkLine" points=""/></svg></div>
+      <div class="stat"><div class="label">Ping</div><div class="value mono" id="sPing">–</div><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><polyline id="sparkLine" points=""></polyline></svg></div>
       <div class="stat"><div class="label">Connected in</div><div class="value mono" id="sFirst">–</div><div class="hint">over the relay</div></div>
       <div class="stat"><div class="label">Upgraded after</div><div class="value mono" id="sUpgrade">–</div><div class="hint" id="sUpgradeHint">to a direct path</div></div>
     </div>
@@ -142,7 +141,7 @@
 
   </section>
 
-  <!-- Try it -->
+  
   <section class="card" id="tryCard" data-live="false">
     <h2>Try it</h2>
     <p class="muted small" id="tryNote">Connect a device first. Then send files or chat, and watch the route they take.</p>
@@ -170,7 +169,7 @@
       </div>
     </div>
   </section>
-  <!-- The Connection page: Summary, Sequence, Traffic and the event log (conn-view.js). -->
+  
   <section id="connView" hidden aria-label="Connection details"></section>
   <div id="logWrap" hidden>
     <div class="cv-card">
@@ -178,17 +177,13 @@
       <pre id="log"></pre>
     </div>
   </div>
-
   
 
 </main>
-
 <footer class="muted small">
   <a href="docs.html#alternatives">Alternatives</a> · <a href="status.html">Status</a> · <a href="https://github.com/calumsbaird/hp2p">Source</a> · <span class="mono" id="version"></span>
 </footer>
-
-    <div class="toast" id="toast" role="status" hidden></div>
-    <script type="module" src="app.js"></script>
-  
+<div class="toast" id="toast" role="status" hidden></div>
+<script type="module" src="app.js"></script>
 </body>
 </html>
