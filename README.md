@@ -151,6 +151,10 @@ npm run reader:test &  # test/reader: reads telemetry by script name, :8790
 npm test
 ```
 
+### Before merging
+
+`scripts/check.sh` is the gate, run locally; CI runs only a cheap subset. It runs the Rust library tests, the Worker tests against its own `wrangler dev`, the download server tests, and the site build when the site changed (about 15 seconds once built). `scripts/check.sh nat` adds the NAT suite (network namespaces, needs sudo; `nat cut` runs only the tests named with "cut"); run it for any change to how sessions connect. `scripts/check.sh setup` installs what that needs on Debian or Ubuntu. GitHub runs the NAT suite nightly, as a backstop.
+
 ## Layout
 
 - `crates/hp2p`: the library (sessions, pairing, WebRTC and HTTPS-polling transports for iroh, connection reports) and `hp2p-node`. The same crate compiles to WebAssembly for browsers; `src/wasm_api.rs` is the JavaScript API.

@@ -2,11 +2,12 @@ name: NAT tests
 
 # test/nat: which path a session lands on behind each kind of NAT, and how fast it gets
 # back to direct after its direct path is cut. Network namespaces, so it needs sudo, which
-# GitHub's Linux runners have. About 15 minutes, so it runs apart from the quick library
-# tests, on pull requests that change how sessions connect.
+# GitHub's Linux runners have. About 15 minutes, so it doesn't hold up pull requests: the
+# gate is `scripts/check.sh nat`, run locally before merging a change to how sessions
+# connect. This is the nightly backstop, and runs by hand from the Actions tab.
 on:
-  pull_request:
-    paths: ["crates/**", "vendor/**", "worker/src/**", "bench/net.sh", "test/**", "Cargo.lock", ".github/workflows/nat.yml"]
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:
