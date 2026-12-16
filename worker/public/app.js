@@ -4,6 +4,8 @@
 import init, { host, join, reconnect, qr_svg, version, report_error, set_error_reports, create_invite, invite_from_json, key_webauthn, key_rp_id, key_from_prf, group_from_json } from "./pkg/hp2p.js";
 import { createConnView } from "./conn-view.js";
 import { checkNat, checkTurn } from "./netcheck.js";
+import { openVault, sealedRead, sealedWrite, STORE, INVITE_STORE, GROUP_STORE } from "./vault.js";
+import { ms, bytes, rate, ago, sinceShort } from "./format.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => {
@@ -14,95 +16,7 @@ const el = (tag, cls, text) => {
 };
 const params = new URLSearchParams(location.search);
 const WORKER = params.get("worker") ?? location.origin;
-const STORE = "hp2p.pairings"; // plain JSON: only where the vault below can't be used
-const INVITE_STORE = "hp2p.invites";
-const GROUP_STORE = "hp2p.group";
 
-// ---------- the vault: saved pairings and invites hold private keys ----------
-// They're kept in localStorage encrypted with AES-GCM under a key that WebCrypto made
-// non-extractable and IndexedDB keeps, so a copy of localStorage (a backup, a sync, a
-// script that dumps it) gets ciphertext, and not even this page's own script can read the
-// key out. Where IndexedDB or WebCrypto aren't there (some private windows, plain HTTP on
-// another host) it falls back to plain localStorage, as before, and says so.
-const SEALED = { [STORE]: "hp2p.vault.pairings", [INVITE_STORE]: "hp2p.vault.invites", [GROUP_STORE]: "hp2p.vault.group" };
-let vaultKey = null;
-let unreadable = false;
-// In slices: a group's state is too big to spread into one call.
-const b64 = (u8) => {
-  let s = "";
-  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000));
-  return btoa(s);
-};
-const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-function idb(mode, fn) {
-  return new Promise((resolve, reject) => {
-    const open = indexedDB.open("hp2p", 1);
-    open.onupgradeneeded = () => open.result.createObjectStore("keys");
-    open.onerror = () => reject(open.error);
-    open.onsuccess = () => {
-      const tx = open.result.transaction("keys", mode);
-      const req = fn(tx.objectStore("keys"));
-      tx.oncomplete = () => (open.result.close(), resolve(req.result));
-      tx.onerror = () => (open.result.close(), reject(tx.error));
-    };
-  });
-}
-async function openVault() {
-  try {
-    if (!globalThis.indexedDB || !crypto?.subtle) return null;
-    let key = await idb("readonly", (s) => s.get("vault"));
-    if (!key) {
-      key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-      await idb("readwrite", (s) => s.put(key, "vault"));
-      key = await idb("readonly", (s) => s.get("vault")); // make sure it really was kept
-    }
-    return key ?? null;
-  } catch {
-    return null;
-  }
-}
-async function sealedRead(store) {
-  if (vaultKey) {
-    const blob = localStorage.getItem(SEALED[store]);
-    if (blob) {
-      try {
-        const { iv, ct } = JSON.parse(blob);
-        const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(iv) }, vaultKey, unb64(ct));
-        return JSON.parse(new TextDecoder().decode(pt));
-      } catch {
-        // Keep the blob aside rather than let the next save write over it: it may yet be
-        // readable with the key it was sealed under (a restored profile, say).
-        const aside = `${SEALED[store]}.unreadable`;
-        if (!localStorage.getItem(aside)) localStorage.setItem(aside, blob);
-        unreadable = true;
-        log(`saved data couldn't be decrypted here (the browser's key store was cleared?); kept it aside as ${aside}`);
-        return [];
-      }
-    }
-  }
-  try {
-    return JSON.parse(localStorage.getItem(store) ?? "[]");
-  } catch {
-    return [];
-  }
-}
-const writes = {};
-function sealedWrite(store, value) {
-  // Writes go in order, so a slow encryption never lands after a newer one.
-  writes[store] = (writes[store] ?? Promise.resolve()).then(async () => {
-    if (vaultKey) {
-      try {
-        const iv = crypto.getRandomValues(new Uint8Array(12));
-        const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, vaultKey, new TextEncoder().encode(JSON.stringify(value)));
-        localStorage.setItem(SEALED[store], JSON.stringify({ v: 1, iv: b64(iv), ct: b64(new Uint8Array(ct)) }));
-        localStorage.removeItem(store); // a plain copy from before the vault
-        return;
-      } catch {}
-    }
-    localStorage.setItem(store, JSON.stringify(value));
-  });
-  return writes[store];
-}
 let PAIRS = [];
 let INVITES = [];
 
@@ -145,16 +59,6 @@ let netThis = null; // this browser's network, from checkNat()
 let turnCheck = null; // {at, rows, running}
 let peerAddrs = null;
 let lastPath = null;
-
-const ms = (x) => (x == null ? "–" : x < 1000 ? `${Math.round(x)} ms` : `${(x / 1000).toFixed(2)} s`);
-const bytes = (n) =>
-  n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`;
-const rate = (n, millis) => {
-  if (!millis) return "";
-  const mbit = (n * 8) / 1e6 / (millis / 1000);
-  const mbyte = n / (1 << 20) / (millis / 1000);
-  return `${mbyte.toFixed(1)} MB/s · ${mbit.toFixed(0)} Mbit/s`;
-};
 
 function toast(m) {
   const t = $("toast");
@@ -554,12 +458,6 @@ function heard() {
     }
   }
 }
-const sinceShort = (t) => {
-  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
-  if (s < 60) return `${s} s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60 ? `${s % 60} s ` : ""}ago`;
-  return ago(t);
-};
 function drawSeen() {
   const line = $("seenLine");
   const st = $("status").dataset.state;
@@ -594,15 +492,6 @@ function savePairing(rec, name) {
   storePairings(all.slice(0, 20));
 }
 
-const ago = (t) => {
-  if (!t) return "never";
-  const s = Math.max(0, (Date.now() - t) / 1000);
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.round(s / 60)} min ago`;
-  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
-  if (s < 86400 * 14) return `${Math.round(s / 86400)} days ago`;
-  return new Date(t).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
-};
 const LAST_HOW = { direct: "direct", turn: "via TURN", relay: "on the relay", "relay-only": "on the relay", upgrading: "on the relay" };
 
 // What a saved pairing shows: what the other device is, when it last connected and how,
@@ -1375,14 +1264,14 @@ await init();
 wasmReady = true;
 if (params.has("noreports")) set_error_reports(false);
 $("version").textContent = `v${version()}`;
-vaultKey = await openVault();
+const vault = await openVault(log);
 PAIRS = await sealedRead(STORE);
 INVITES = await sealedRead(INVITE_STORE);
-if (vaultKey && localStorage.getItem(STORE)) storePairings(PAIRS); // seal a plain copy from before
-$("vaultNote").textContent = vaultKey
+if (vault.sealed && localStorage.getItem(STORE)) storePairings(PAIRS); // seal a plain copy from before
+$("vaultNote").textContent = vault.sealed
   ? "Pairings and invites are kept encrypted, under a key this browser keeps and won't hand out."
   : "This browser can't keep a private key store here, so pairings and invites are kept unencrypted in its local storage.";
-if (unreadable) $("vaultNote").textContent += " Pairings saved before couldn't be decrypted (this browser's key store was cleared), so pair those devices again.";
+if (vault.unreadable) $("vaultNote").textContent += " Pairings saved before couldn't be decrypted (this browser's key store was cleared), so pair those devices again.";
 renderSaved();
 {
   const g = await sealedRead(GROUP_STORE);
