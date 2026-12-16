@@ -1,0 +1,36 @@
+---
+// Every page: the head, the top bar, the content and the footer. Styles are files in
+// worker/public (style.css, plus `css`); `app` loads app.js and the status badge.
+import Header from "../components/Header.astro";
+import Footer from "../components/Footer.astro";
+interface Props {
+  page: "home" | "docs" | "status";
+  title: string;
+  description: string;
+  css?: string[];
+  app?: boolean;
+}
+const { page, title, description, css = [], app = false } = Astro.props;
+---
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{title}</title>
+<meta name="description" content={description}>
+<meta name="theme-color" content="#0e1014" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
+<link rel="stylesheet" href="style.css">
+{css.map((href) => <link rel="stylesheet" href={href}>)}
+</head>
+<body>
+<Header page={page} app={app} />
+<main class={page === "home" ? undefined : "doc"}>
+<slot />
+</main>
+<Footer app={app} />
+<slot name="end" />
+{app && <script is:inline type="module" src="app.js"></script>}
+</body>
+</html>

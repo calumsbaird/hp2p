@@ -1,0 +1,23 @@
+---
+// The top bar. On the app page (app=true) the Overview and Connection tabs carry data-view,
+// which app.js uses to switch views without a reload, and the status badge is shown.
+import GitHubIcon from "./GitHubIcon.astro";
+import { site, tabs } from "../site.mjs";
+const { page, app = false } = Astro.props;
+---
+<header class="bar">
+  <div class="bar-in">
+    <a class="brand" href="./">HP2P</a>
+    <nav class="tabs" aria-label="Site">
+      {tabs.map((t) => (
+        <a href={t.href} id={t.id} class={t.wide ? "wide-only" : undefined} data-view={app ? t.view : undefined} aria-current={t.page === page ? "page" : undefined}>{t.label}</a>
+      ))}
+    </nav>
+    {app && (
+      <div class="status" id="status" data-state="idle" role="status" aria-live="polite">
+        <span class="dot"></span><span id="statusText">Not connected</span>
+      </div>
+    )}
+    <a class="gh" href={site.repo} aria-label="HP2P on GitHub"><GitHubIcon /></a>
+  </div>
+</header>

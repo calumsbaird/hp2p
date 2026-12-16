@@ -1,0 +1,76 @@
+---
+// A diagram on the Docs page. Colours come from docs.css, which follows the page theme.
+---
+<figure>
+  <div class="scroll">
+  <svg viewBox="0 0 680 640" role="img" aria-labelledby="seqTitle seqDesc" class="seq">
+    <title id="seqTitle">Session sequence: pairing, handshake, relay and the upgrade</title>
+    <desc id="seqDesc">Device A reserves a code at the Worker. Both devices run SPAKE2 through the Worker's mailbox and swap keys. Both connect to the room relay; QUIC and TLS 1.3 run through it. Then WebRTC signaling goes over the session, the devices connect directly or through TURN, and the session moves onto the new path.</desc>
+    <defs>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0 0L10 5L0 10z"/></marker>
+      <marker id="aha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head acc2" d="M0 0L10 5L0 10z"/></marker>
+      <marker id="ahk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head ok2" d="M0 0L10 5L0 10z"/></marker>
+      <marker id="ahd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head dim" d="M0 0L10 5L0 10z"/></marker>
+    </defs>
+    <!-- lanes: A 70, Worker 260, TURN 450, B 610 -->
+    <rect class="box" x="15" y="10" width="110" height="40" rx="10"/><text class="th" x="70" y="35" text-anchor="middle">Device A</text>
+    <rect class="box" x="185" y="10" width="150" height="40" rx="10"/><text class="th" x="260" y="30" text-anchor="middle">Worker</text><text class="ts" x="260" y="44" text-anchor="middle">Durable Object</text>
+    <rect class="box" x="395" y="10" width="110" height="40" rx="10"/><text class="th" x="450" y="35" text-anchor="middle">TURN</text>
+    <rect class="box" x="555" y="10" width="110" height="40" rx="10"/><text class="th" x="610" y="35" text-anchor="middle">Device B</text>
+    <line class="life" x1="70" y1="50" x2="70" y2="630"/>
+    <line class="life" x1="260" y1="50" x2="260" y2="630"/>
+    <line class="life" x1="450" y1="50" x2="450" y2="630"/>
+    <line class="life" x1="610" y1="50" x2="610" y2="630"/>
+
+    <!-- pairing -->
+    <text class="tm" x="8" y="76">PAIR</text>
+    <line class="arr" x1="70" y1="88" x2="256" y2="88" marker-end="url(#ah)"/>
+    <text class="ts" x="80" y="82">reserve a code: nameplate 42</text>
+    <text class="ts" x="606" y="112" text-anchor="end">types 42-maple-otter-tiger-pearl</text>
+    <line class="arr" x1="70" y1="132" x2="256" y2="132" marker-end="url(#ah)"/>
+    <line class="arr" x1="610" y1="132" x2="264" y2="132" marker-end="url(#ah)"/>
+    <text class="ts" x="80" y="126">SPAKE2 msg</text>
+    <text class="ts" x="600" y="126" text-anchor="end">SPAKE2 msg</text>
+    <text class="ts" x="260" y="150" text-anchor="middle">mailbox /pair/42 passes them on, learns nothing</text>
+    <line class="arr acc2" x1="70" y1="172" x2="606" y2="172" marker-start="url(#aha)" marker-end="url(#aha)"/>
+    <text class="ts" x="340" y="166" text-anchor="middle">device keys, encrypted with the SPAKE2 key</text>
+    <rect class="okb" x="20" y="184" width="640" height="26" rx="8"/>
+    <text class="t" x="340" y="202" text-anchor="middle">Both derive the room id and pin each other's Ed25519 key</text>
+
+    <!-- relay + handshake -->
+    <text class="tm" x="8" y="236">RELAY</text>
+    <line class="arr" x1="70" y1="250" x2="256" y2="250" marker-end="url(#ah)"/>
+    <line class="arr" x1="610" y1="250" x2="264" y2="250" marker-end="url(#ah)"/>
+    <text class="ts" x="80" y="244">WebSocket /p/room/relay</text>
+    <text class="ts" x="600" y="244" text-anchor="end">or HTTPS polling</text>
+    <line class="arr acc2" x1="70" y1="282" x2="606" y2="282" marker-start="url(#aha)" marker-end="url(#aha)"/>
+    <text class="ts" x="340" y="276" text-anchor="middle">QUIC + TLS 1.3 handshake through the relay</text>
+    <text class="ts" x="340" y="298" text-anchor="middle">X25519MLKEM768 · only the pinned key is accepted · Worker forwards ciphertext</text>
+    <rect class="acc" x="20" y="308" width="640" height="26" rx="8"/>
+    <text class="t" x="340" y="326" text-anchor="middle">Connected on the relay: files and chat already work</text>
+
+    <!-- upgrade -->
+    <text class="tm" x="8" y="360">UPGRADE</text>
+    <line class="arr" x1="610" y1="372" x2="264" y2="372" marker-end="url(#ah)"/>
+    <text class="ts" x="600" y="366" text-anchor="end">signed request for STUN and TURN credentials</text>
+    <line class="arr acc2" x1="610" y1="404" x2="74" y2="404" marker-end="url(#aha)"/>
+    <line class="arr acc2" x1="70" y1="424" x2="606" y2="424" marker-end="url(#aha)"/>
+    <text class="ts" x="340" y="398" text-anchor="middle">WebRTC offer, inside the encrypted session</text>
+    <text class="ts" x="340" y="440" text-anchor="middle">answer, inside the encrypted session</text>
+    <line class="arr ok2" x1="70" y1="470" x2="606" y2="470" marker-start="url(#ahk)" marker-end="url(#ahk)"/>
+    <text class="ts" x="340" y="464" text-anchor="middle">ICE checks: direct pairs first (host, then STUN addresses)</text>
+    <path class="arr dim" d="M70 506 H446" marker-end="url(#ahd)"/>
+    <path class="arr dim" d="M610 506 H454" marker-end="url(#ahd)"/>
+    <text class="ts" x="340" y="500" text-anchor="middle">if blocked: through TURN (UDP, TCP or TLS)</text>
+    <rect class="okb" x="20" y="520" width="640" height="26" rx="8"/>
+    <text class="t" x="340" y="538" text-anchor="middle">Data channel opens: the same QUIC session adds it as a path</text>
+    <line class="arr ok2" x1="70" y1="572" x2="606" y2="572" marker-start="url(#ahk)" marker-end="url(#ahk)"/>
+    <text class="ts" x="340" y="566" text-anchor="middle">traffic moves onto the faster path mid-flight</text>
+    <line class="arr dim" x1="70" y1="604" x2="256" y2="604"/>
+    <line class="arr dim" x1="610" y1="604" x2="264" y2="604"/>
+    <text class="ts" x="340" y="598" text-anchor="middle">the relay stays open as a backup path</text>
+    <text class="ts" x="340" y="624" text-anchor="middle">Two installed apps also try raw UDP between themselves (iroh), the same way.</text>
+  </svg>
+  </div>
+  <figcaption>Device A hosts the code; B joins. After pairing, reconnecting skips the first block: both go straight to the room with their pinned keys.</figcaption>
+</figure>

@@ -159,7 +159,7 @@ npm test
 
 - `crates/hp2p`: the library (sessions, pairing, WebRTC and HTTPS-polling transports for iroh, connection reports) and `hp2p-node`. The same crate compiles to WebAssembly for browsers; `src/wasm_api.rs` is the JavaScript API.
 - `worker`: the connection manager as a Cloudflare Worker template: pairing mailboxes, an iroh relay per room (WebSocket and HTTPS polling), ICE servers, rate limits, telemetry, and the demo page. Import it from your own Worker or deploy it as is; account, limits and TURN credentials come from your config and secrets.
-- `site`: the page's HTML (Overview, Docs, Status), built with Astro into `worker/public` and committed. The page's scripts and styles are hand-written in `worker/public`; nothing is inline, because its Content Security Policy would block it. The Status page is `INTENT.md` and `ROADMAP.md`.
+- `site`: the site's pages (Overview, Docs, Status), built with Astro into `worker/public` and committed; see `site/README.md`. The page's scripts and styles are hand-written in `worker/public`, and nothing is inline because its Content Security Policy would block it.
 - `dist`: the download server for Linux builds (see Builds below).
 - `vendor/iroh`: iroh 1.7.0 with a small patch. See `vendor/README.md`.
 - `test`: Worker tests are in `worker/test`; `test/browser-in-node.mjs` runs the browser build in Node with a WebRTC polyfill; `test/key-e2e.mjs` pairs Chromium (with a virtual security key) and a daemon through a key.
