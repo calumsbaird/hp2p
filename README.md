@@ -2,7 +2,7 @@
 
 Connect any two devices over the internet, whatever network each one is on, end-to-end encrypted with a short PAKE pairing code. Binary or browser, on either end.
 
-> **Status: early prototype.** Pairing, relay start, upgrade to a direct path, reconnect and telemetry work locally. Not yet deployed or tested in a real browser.
+> **Status: early.** A public instance runs at https://hp2p.csbaird.com, and the Linux builds below use it. The API, wire format and saved pairings can still change between commits.
 
 Like [Happy Eyeballs](https://www.rfc-editor.org/rfc/rfc8305), HP2P races every route it can and keeps the winner. Unlike it, the race carries on after the session starts, so a connection that began on a relay moves to a faster path as soon as one opens.
 

@@ -1,0 +1,37 @@
+/* The docs page's own styles. A file, not a <style> block: the page's CSP (style-src 'self') blocks inline styles. */
+.doc h1 { margin-top: .4rem; }
+.doc h2 { font-size: 1.15rem; margin: 2rem 0 .6rem; scroll-margin-top: 4rem; }
+.doc h3 { margin-top: 1.3rem; }
+.doc p, .doc li { color: var(--text); }
+.doc ul, .doc ol { padding-left: 1.2rem; }
+.doc li { margin: .25rem 0; }
+.doc pre { font: 12.5px/1.55 var(--mono); background: var(--soft); border-radius: 10px; padding: .75rem .85rem; overflow-x: auto; }
+.doc code { font-family: var(--mono); font-size: .9em; background: var(--soft); padding: .05rem .3rem; border-radius: 5px; }
+.doc pre code { background: none; padding: 0; }
+.toc { display: flex; flex-wrap: wrap; gap: .4rem; margin: .8rem 0 0; padding: 0; list-style: none; }
+.toc a { display: inline-block; padding: .2rem .65rem; border-radius: 99px; background: var(--soft); font-size: .85rem; }
+figure { margin: 1rem 0; }
+figure svg { width: 100%; height: auto; display: block; }
+figcaption { font-size: .82rem; color: var(--muted); margin-top: .4rem; }
+.doc table { border-collapse: collapse; width: 100%; font-size: .88rem; }
+.doc th, .doc td { text-align: left; padding: .3rem .4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+.doc th { color: var(--muted); font-weight: 500; }
+.scroll { overflow-x: auto; }
+.alt { min-width: 860px; } .alt tbody th { color: var(--text); font-weight: 600; white-space: nowrap; }
+.alt tbody tr:first-child { background: var(--accent-soft); }
+/* diagram colours follow the page theme */
+svg .t { fill: var(--text); font: 13px system-ui, sans-serif; }
+svg .ts { fill: var(--muted); font: 11.5px system-ui, sans-serif; }
+svg .tm { fill: var(--muted); font: 11px var(--mono); }
+svg .th { fill: var(--text); font: 600 13px system-ui, sans-serif; }
+svg .box { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+svg .soft { fill: var(--soft); stroke: var(--line); stroke-width: 1; }
+svg .acc { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.5; }
+svg .okb { fill: color-mix(in srgb, var(--ok) 12%, transparent); stroke: var(--ok); stroke-width: 1.5; }
+svg .warnb { fill: color-mix(in srgb, var(--warn) 12%, transparent); stroke: var(--warn); stroke-width: 1.5; }
+svg .life { stroke: var(--line); stroke-width: 1.5; stroke-dasharray: 4 4; }
+svg .arr { stroke: var(--text); stroke-width: 1.4; fill: none; }
+svg .arr.acc2 { stroke: var(--accent); }
+svg .arr.ok2 { stroke: var(--ok); }
+svg .arr.dim { stroke: var(--muted); stroke-dasharray: 5 4; }
+svg .head { fill: var(--text); } svg .head.acc2 { fill: var(--accent); } svg .head.ok2 { fill: var(--ok); } svg .head.dim { fill: var(--muted); }
