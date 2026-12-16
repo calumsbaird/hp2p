@@ -1,0 +1,13 @@
+{
+  "name": "hp2p-site",
+  "private": true,
+  "type": "module",
+  "description": "The HP2P page's HTML, built with Astro into ../worker/public (static, no client JavaScript from Astro). The page's scripts and styles stay hand-written in worker/public.",
+  "scripts": {
+    "build": "astro build && node copy.mjs",
+    "check": "npm run build && git diff --exit-code -- ../worker/public"
+  },
+  "devDependencies": {
+    "astro": "7.5.2"
+  }
+}

@@ -1,6 +1,7 @@
-// Rate limits. A public HP2P instance is meant for demos and light use, so every route that
-// creates state or carries traffic is limited per client IP (Cloudflare's rate limiting
-// binding), and each room has a daily relay byte budget (see room.ts).
+// Rate limits. Every route that creates state or carries traffic is limited per client IP
+// (Cloudflare's rate limiting binding), and each room has a daily relay byte budget (see
+// room.ts). The numbers are the deployment's: wrangler.jsonc has defaults for your own
+// devices, and a shared public instance sets tighter ones in its own config.
 //
 // The binding counts per Cloudflare location and is eventually consistent: it stops abuse,
 // it is not exact accounting. Missing bindings (e.g. a self-hosted runtime) mean no limit.

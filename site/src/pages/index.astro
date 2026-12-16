@@ -1,0 +1,11 @@
+---
+import Page from "../layouts/Page.astro";
+import body from "../partials/home.html?raw";
+---
+<Page title="HP2P: any two devices, any network" description="Connect any two devices over the internet, whatever network each one is on, end-to-end encrypted with a short PAKE pairing code." current="home" css={["conn-view.css"]} status>
+  <Fragment set:html={body} />
+  <Fragment slot="end">
+    <div class="toast" id="toast" role="status" hidden></div>
+    <script is:inline type="module" src="app.js"></script>
+  </Fragment>
+</Page>
