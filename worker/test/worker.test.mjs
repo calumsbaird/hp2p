@@ -306,9 +306,12 @@ test("invite: the inviter's lobby gets each knock with a fresh mailbox, until it
   const { id, token, expires_at } = await r.json();
   assert.match(id, /^\d{4,8}$/);
   assert.ok(expires_at > Date.now() / 1000 + 500);
-  // Nobody's hosting it yet: a knock says the inviter is offline.
+  // A joiner can be quicker than the lobby: a knock on a fresh invite, before the inviter's
+  // lobby connects, is held for it rather than turned away as offline.
   const knock = () => fetch(`${BASE}/invite/${id}/knock`, { method: "POST", body: JSON.stringify({ kind: "words" }) });
-  assert.equal((await knock()).status, 409);
+  const early = await knock();
+  assert.equal(early.status, 200, "a knock just after the invite is made waits for the lobby");
+  const k0 = await early.json();
   // A wrong token can't host it.
   const wrong = await fetch(`${BASE}/invite/${id}/wait?token=nope&wait=0`);
   assert.equal(wrong.status, 404);
@@ -316,6 +319,7 @@ test("invite: the inviter's lobby gets each knock with a fresh mailbox, until it
   const q = new Queue();
   host.onmessage = (ev) => q.push(JSON.parse(ev.data));
   await new Promise((res, rej) => ((host.onopen = res), (host.onerror = rej)));
+  assert.equal((await q.next()).nameplate, k0.nameplate, "the early knock reaches the lobby when it opens");
   host.send('{"type":"ping"}');
   assert.equal((await q.next()).type, "pong", "pings answered (without waking the lobby)");
   const k1 = await (await knock()).json();
