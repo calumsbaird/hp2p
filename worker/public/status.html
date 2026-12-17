@@ -15,7 +15,7 @@
   <div class="bar-in">
     <a class="brand" href="./">HP2P</a>
     <nav class="tabs" aria-label="Site">
-      <a href="./">Overview</a><a href="./?view=connection" id="navConn">Connection</a><a href="docs.html">Docs</a><a href="status.html" aria-current="page">Status</a><a href="docs.html#security" class="wide-only">Security</a><a href="docs.html#clients">Install</a>
+      <a href="./">Overview</a><a href="./?view=connection" id="navConn">Connection</a><a href="docs.html">Docs</a><a href="status.html" aria-current="page">Status</a>
     </nav>
     
     <a class="gh" href="https://github.com/calumsbaird/hp2p" aria-label="HP2P on GitHub"><svg width="22" height="22" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg></a>
@@ -24,10 +24,16 @@
 <main class="doc">
 
   <h1>Intent and status</h1>
-  <p class="lede">What HP2P is for, which of its goals are built, and what comes next. This page is built from <a href="https://github.com/calumsbaird/hp2p/blob/main/INTENT.md">INTENT.md</a> and <a href="https://github.com/calumsbaird/hp2p/blob/main/ROADMAP.md">ROADMAP.md</a>.</p>
-  <article id="intent"><h1 id="intent">Intent</h1>
+  <p class="lede">What HP2P is for, which of its goals are built, and what comes next. Built from <a href="https://github.com/calumsbaird/hp2p/blob/main/INTENT.md">INTENT.md</a> and <a href="https://github.com/calumsbaird/hp2p/blob/main/ROADMAP.md">ROADMAP.md</a>.</p>
+  <ul class="toc">
+    <li><a href="#goals">Goals</a></li>
+    <li><a href="#status">Status</a></li>
+    <li><a href="#open-questions">Open questions</a></li>
+    <li><a href="#roadmap">Roadmap</a></li>
+  </ul>
+  <section><h2 id="intent">Intent</h2>
 <p>Connect any two endpoints, binary or browser, by the fastest path that works, end to end encrypted whatever the path.</p>
-<h2 id="goals">Goals</h2>
+<h3 id="goals">Goals</h3>
 <ol>
 <li><strong>Connects from anywhere.</strong> Home, mobile data, office, hotel, HTTPS-only networks.</li>
 <li><strong>Takes the best path.</strong> Same LAN, then direct, then hole punched, then relayed.</li>
@@ -35,13 +41,13 @@
 <li><strong>Anyone can run it.</strong> On your own domain, with or without Cloudflare.</li>
 <li><strong>Shows what the network allowed.</strong> Each session reports which routes worked and why others didn’t.</li>
 </ol>
-<h2 id="constraints">Constraints</h2>
+<h3 id="constraints">Constraints</h3>
 <ul>
 <li>Every pairing: binary to binary, binary to browser, browser to browser.</li>
 <li>The browser side is a plain web page.</li>
 <li>Third parties only for setup, encrypted relay and debugging.</li>
 </ul>
-<h2 id="key-decisions">Key decisions</h2>
+<h3 id="key-decisions">Key decisions</h3>
 <ul>
 <li><strong>Start at once, upgrade quietly.</strong> Every session starts through a Worker over HTTPS on 443, then moves to a faster path with no pause.</li>
 <li><strong>Cloudflare Worker and Durable Object</strong> manage connections by default; a self-hosted equivalent can replace them.</li>
@@ -50,13 +56,13 @@
 <li><strong>Pair with a short code or one-time link, or a security key you carry</strong>, then pin keys. No accounts.</li>
 <li><strong>Pair a device once for all your devices.</strong> A group’s roots (a key file, or security keys) sign its members with hybrid Ed25519 + ML-DSA-65; sessions stay pairwise.</li>
 </ul>
-<h2 id="project-split">Project split</h2>
+<h3 id="project-split">Project split</h3>
 <ul>
 <li><strong>HP2P is a standalone service</strong> with its own Worker, usable alone and for demos. Each deployment sets its own rate limits; a shared public instance keeps them tight.</li>
 <li><strong>It ships libraries, not a shared instance.</strong> A Rust crate, the same crate compiled to WebAssembly for browsers, and a Worker template. Other projects, such as a remote browser, import them and deploy their own Worker.</li>
 <li><strong>Rust first.</strong> Browser code is the Rust crate compiled to WebAssembly, with only a thin JavaScript layer.</li>
 </ul>
-<h2 id="status">Status</h2>
+<h3 id="status">Status</h3>
 <p>Where each goal and constraint stands. <strong>Built</strong> means it works and a test in this repository checks it; <strong>partial</strong> says what is missing; <strong>planned</strong> is in <a href="#roadmap">ROADMAP.md</a>. Change this table in the same pull request that changes the answer.</p>
 <table>
 <thead>
@@ -119,25 +125,25 @@
 </tr>
 </tbody>
 </table>
-<h2 id="open-questions">Open questions</h2>
+<h3 id="open-questions">Open questions</h3>
 <ul>
 <li>How long an invite lasts, and whether a new device needs approval on an existing one.</li>
 <li>Whether email invites are worth the risk of a compromised inbox.</li>
 <li>How much of iroh’s custom transport API will stay stable.</li>
 </ul>
-</article>
-  <article id="roadmap"><h1 id="roadmap">Roadmap</h1>
+</section>
+  <section><h2 id="roadmap">Roadmap</h2>
 <p>Future goals for the library. Nothing here is built yet; each needs a design before work starts. Where each current goal stands is in <a href="#status">INTENT.md</a>.</p>
 <p>Plans for one deployment (its rate limits, whether it charges) belong with that deployment’s config, not here.</p>
-<h2 id="mesh-through-group-members">Mesh through group members</h2>
+<h3 id="mesh-through-group-members">Mesh through group members</h3>
 <p>Let a group’s members, small embedded devices included, relay for each other: a device with no internet hops over a local link (LAN, Bluetooth, Wi-Fi Direct) to a member that has internet, and on from there. It fits the path ladder as one more rung between direct and relayed.</p>
 <p>Encryption stays end to end. A member that forwards sees only ciphertext, as the Worker relay and TURN do today, and the session keys stay between the two endpoints.</p>
 <p>Open questions: which local links an embedded device can speak (it may not run the full iroh stack), how a member opts in to forwarding and how much it will carry, and how routes are found without a central server.</p>
-</article>
+</section>
 
 </main>
 <footer class="muted small">
-  <a href="docs.html#alternatives">Alternatives</a> · <a href="status.html">Status</a> · <a href="https://github.com/calumsbaird/hp2p">Source</a>
+  <a href="docs.html#clients">Install</a> · <a href="docs.html#security">Security</a> · <a href="docs.html#alternatives">Alternatives</a> · <a href="https://github.com/calumsbaird/hp2p">Source</a>
 </footer>
 
 

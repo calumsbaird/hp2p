@@ -1,13 +1,21 @@
 ---
-// INTENT.md and ROADMAP.md as they are on main. Edit those files, not this page.
+// INTENT.md and ROADMAP.md as they are on main. Edit those files, not this page. Their
+// headings move down a level, so the page has one h1 and each file is a section.
 import Base from "../layouts/Base.astro";
-import { Content as Intent } from "../../../INTENT.md";
-import { Content as Roadmap } from "../../../ROADMAP.md";
+import { compiledContent as intent } from "../../../INTENT.md";
+import { compiledContent as roadmap } from "../../../ROADMAP.md";
 import { site } from "../site.mjs";
+const demote = async (html) => (await html()).replace(/<(\/?)h([1-5])\b/g, (_, close, n) => `<${close}h${+n + 1}`);
 ---
 <Base page="status" title="HP2P: intent and status" description="What HP2P is for, which of its goals are built, and what's next." css={["docs.css"]}>
   <h1>Intent and status</h1>
-  <p class="lede">What HP2P is for, which of its goals are built, and what comes next. This page is built from <a href={`${site.repo}/blob/main/INTENT.md`}>INTENT.md</a> and <a href={`${site.repo}/blob/main/ROADMAP.md`}>ROADMAP.md</a>.</p>
-  <article id="intent"><Intent /></article>
-  <article id="roadmap"><Roadmap /></article>
+  <p class="lede">What HP2P is for, which of its goals are built, and what comes next. Built from <a href={`${site.repo}/blob/main/INTENT.md`}>INTENT.md</a> and <a href={`${site.repo}/blob/main/ROADMAP.md`}>ROADMAP.md</a>.</p>
+  <ul class="toc">
+    <li><a href="#goals">Goals</a></li>
+    <li><a href="#status">Status</a></li>
+    <li><a href="#open-questions">Open questions</a></li>
+    <li><a href="#roadmap">Roadmap</a></li>
+  </ul>
+  <section set:html={await demote(intent)} />
+  <section set:html={await demote(roadmap)} />
 </Base>
