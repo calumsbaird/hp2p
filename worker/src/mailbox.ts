@@ -36,6 +36,10 @@ const HEX64 = /^[0-9a-f]{64}$/;
 const INVITE_MAX_TTL_S = 30 * 86400;
 const KNOCKS_PER_HOUR = 30; // per invite; each knock costs the inviting device a pairing run
 const POLL_HOST_ONLINE_MS = 40_000; // a polling inviter counts as online this long after a poll
+// A device shows its code the moment the invite exists, a moment before its lobby connects,
+// and a quick joiner can knock in between. Until then a fresh invite counts as online: the
+// knock waits in `pending` and reaches the lobby when it opens.
+const FRESH_INVITE_MS = 15_000;
 
 interface InviteState {
   token: string;
@@ -43,6 +47,7 @@ interface InviteState {
   knocks: number[]; // times of recent knocks, for the hourly limit
   pending: string[]; // knocks for an inviter that polls, until it next asks
   polled: number; // when the inviter last polled
+  created?: number; // absent on invites made before it was kept
 }
 
 // One side of the mailbox: a WebSocket, or an HTTPS polling session.
@@ -273,7 +278,7 @@ export class Mailbox extends DurableObject<Env> {
     if (claimed && now - claimed < MAILBOX_TTL_MS) return null;
     const ttl = Math.max(60, Math.min(INVITE_MAX_TTL_S, Math.round(ttlS || 86400))) * 1000;
     const token = randomHex(16);
-    const st: InviteState = { token, expires: now + ttl, knocks: [], pending: [], polled: 0 };
+    const st: InviteState = { token, expires: now + ttl, knocks: [], pending: [], polled: 0, created: now };
     await this.ctx.storage.put("invite", st);
     await this.ctx.storage.setAlarm(st.expires);
     await this.telemetry("invite", { event: "created", ttl_h: Math.round(ttl / 3600000) });
@@ -292,7 +297,10 @@ export class Mailbox extends DurableObject<Env> {
         kind = (await request.json<{ kind?: string }>()).kind === "link" ? "link" : "words";
       } catch {}
       const now = Date.now();
-      const online = this.ctx.getWebSockets("host").length > 0 || now - st.polled < POLL_HOST_ONLINE_MS;
+      const online =
+        this.ctx.getWebSockets("host").length > 0 ||
+        now - st.polled < POLL_HOST_ONLINE_MS ||
+        now - (st.created ?? 0) < FRESH_INVITE_MS;
       if (!online) return new Response("the inviting device isn't online", { status: 409 });
       st.knocks = st.knocks.filter((t) => now - t < 3600_000);
       if (st.knocks.length >= KNOCKS_PER_HOUR) {

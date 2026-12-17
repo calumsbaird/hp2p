@@ -115,7 +115,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     // Knocks are capped per invite too (mailbox.ts), which is what limits guessing.
     const no = await limited(env, "mailbox", request);
     if (no) return no;
-    return env.MAILBOX.get(env.MAILBOX.idFromName(`inv-${invite[1]}`)).fetch(request);
+    return toObject(env.MAILBOX, `inv-${invite[1]}`, request);
   }
 
   if (path === "/key/config" && request.method === "GET") {
@@ -129,14 +129,14 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (!(await tokenMatches(key[1], url.searchParams.get("token")))) {
       return new Response("this token isn't for that group", { status: 403 });
     }
-    return env.MAILBOX.get(env.MAILBOX.idFromName(`key-${key[1]}`)).fetch(request);
+    return toObject(env.MAILBOX, `key-${key[1]}`, request);
   }
 
   const pair = path.match(/^\/pair\/(\d{1,6})(\/(join|send|recv))?$/);
   if (pair) {
     const no = await limited(env, "mailbox", request);
     if (no) return no;
-    return env.MAILBOX.get(env.MAILBOX.idFromName(`np-${pair[1]}`)).fetch(request);
+    return toObject(env.MAILBOX, `np-${pair[1]}`, request);
   }
 
   const room = path.match(ROOM_RE);
@@ -150,7 +150,7 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (no) return no;
     }
     if (sub === "report" && request.method === "POST") return report(request, env);
-    return env.ROOM.get(env.ROOM.idFromName(roomId)).fetch(request);
+    return toObject(env.ROOM, roomId, request);
   }
 
   if (path === "/errors" && request.method === "POST") {
@@ -162,6 +162,26 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (env.ASSETS) return env.ASSETS.fetch(request);
   return new Response("not found", { status: 404 });
+}
+
+// A Durable Object restarts when a new version deploys or the runtime moves it, and a request
+// it held (a long poll above all) fails with a retryable error. That's routine, not a bug: a
+// GET (no body, so safe to send again) is retried once on a fresh stub, and otherwise the
+// caller gets a 503 to retry, which every client does with backoff.
+async function toObject(ns: DurableObjectNamespace, name: string, request: Request): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await ns.get(ns.idFromName(name)).fetch(request);
+    } catch (e) {
+      const x = (e ?? {}) as { retryable?: unknown; overloaded?: unknown; message?: unknown };
+      const overloaded = x.overloaded === true;
+      const restarted = x.retryable === true || /reset because its code was updated|no longer active/i.test(String(x.message));
+      if (!restarted && !overloaded) throw e;
+      if (request.method === "GET" && !overloaded && attempt === 0) continue;
+      console.warn(JSON.stringify({ hp2p_warn: overloaded ? "object.overloaded" : "object.restarted", route: new URL(request.url).pathname.split("/")[1], message: String(x.message) }));
+      return new Response("the server is restarting, try again", { status: 503, headers: { "retry-after": "1" } });
+    }
+  }
 }
 
 // A connection report from a client: which routes it tried and what happened. Only the
