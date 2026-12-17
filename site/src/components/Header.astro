@@ -10,7 +10,7 @@ const { page, app = false } = Astro.props;
     <a class="brand" href="./">HP2P</a>
     <nav class="tabs" aria-label="Site">
       {tabs.map((t) => (
-        <a href={t.href} id={t.id} class={t.wide ? "wide-only" : undefined} data-view={app ? t.view : undefined} aria-current={t.page === page ? "page" : undefined}>{t.label}</a>
+        <a href={t.href} id={t.id} data-view={app ? t.view : undefined} aria-current={t.page === page ? "page" : undefined}>{t.label}</a>
       ))}
     </nav>
     {app && (

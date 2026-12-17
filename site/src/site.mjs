@@ -7,12 +7,11 @@ export const site = {
   repo: "https://github.com/calumsbaird/hp2p",
 };
 
-// The top bar. `wide` tabs are hidden on phones, where Docs' own contents link to them.
+// The top bar: one tab per page, the same on every page and every screen size. (Overview
+// and Connection are two views of the app page; app.js switches between them in place.)
 export const tabs = [
   { page: "home", href: "./", label: "Overview", view: "home" },
   { href: "./?view=connection", label: "Connection", view: "connection", id: "navConn" },
   { page: "docs", href: "docs.html", label: "Docs" },
   { page: "status", href: "status.html", label: "Status" },
-  { href: "docs.html#security", label: "Security", wide: true },
-  { href: "docs.html#clients", label: "Install" },
 ];

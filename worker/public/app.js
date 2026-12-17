@@ -107,7 +107,6 @@ const STATE_TEXT = {
   "relay-only": "Relay only",
   closed: "Disconnected",
 };
-const STATE_SHORT = { relay: "relay", upgrading: "trying direct", direct: "direct", turn: "TURN", "relay-only": "relay only", closed: "closed" };
 
 // Which ladder rows are in use right now. iroh sees WebRTC as one route; the report's
 // webrtc-direct and webrtc-turn rows say which kind carried it.
@@ -1260,6 +1259,11 @@ $("copyReport").onclick = () => copy(JSON.stringify(debugReport(), null, 2), "De
 
 // ---------- start ----------
 
+// The handlers above need the library. Until it has loaded (a second or more on a slow
+// phone), a tap on them would fail with a wasm error, so their buttons stay off until then.
+const GATED = ["inviteBtn", "keyMake"];
+busy(true);
+for (const id of GATED) $(id).disabled = true;
 await init();
 wasmReady = true;
 if (params.has("noreports")) set_error_reports(false);
@@ -1293,6 +1297,8 @@ for (const j of INVITES) {
 if (liveInvites.size) $("invitesWrap").hidden = false;
 saveInvites();
 setView(view, params.get("tab"));
+busy(false);
+for (const id of GATED) $(id).disabled = false;
 const fromLink = decodeURIComponent(location.hash.slice(1)).trim();
 if (fromLink === "invites") $("invitesWrap").hidden = false;
 else if (fromLink) {
